@@ -1,0 +1,40 @@
+# cargo-deny configuration: `cargo deny check`
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = false
+
+[advisories]
+ignore = [
+    # basic-toml is unmaintained. It is only used at compile time by askama's derive macro to read
+    # the template configuration; no newer askama drops it yet.
+    { id = "RUSTSEC-2026-0374", reason = "build-time only, via askama_derive; no maintained alternative upstream yet" },
+]
+
+[licenses]
+# Permissive licenses only; everything here is compatible with notario's MIT license.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace crates depend on each other by path.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

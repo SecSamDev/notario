@@ -1,0 +1,14 @@
+{%- if d.test -%}
+This is a test from Notario ({{ d.base }}). Notifications for {{ d.audience() }} will arrive this way.
+{%- else -%}
+{%- if !d.certs.is_empty() %}Certificates expiring:
+{% for c in d.certs %}- {{ c.name }} ({{ c.profile }}): {{ c.days_left }} days left, until {{ c.not_after }}
+  {{ c.url }}
+{% endfor %}{% endif -%}
+{%- if !d.endpoints.is_empty() %}
+Endpoints needing attention:
+{% for e in d.endpoints %}- {{ e.endpoint }}: {{ e.status }}{% if !e.detail.is_empty() %} ({{ e.detail }}){% endif %}
+{% endfor %}  {{ d.base }}/endpoints
+{% endif %}
+Renew in the web UI or with `notario renew SERIAL`; ACME clients renew by themselves.
+{%- endif %}

@@ -1,0 +1,8 @@
+{% extends "web/base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="actions small" style="margin-bottom: 12px">
+  {% for (slug, label) in topics %}<a href="/docs/{{ slug }}" class="btn {% if current.as_str() != *slug %}secondary{% endif %}">{{ label }}</a>{% endfor %}
+</div>
+<article class="card doc">{{ body|safe }}</article>
+{% endblock %}

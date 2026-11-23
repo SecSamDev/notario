@@ -1,0 +1,71 @@
+{% extends "web/base.html" %}
+{% block title %}ACME{% endblock %}
+{% block content %}
+<h1>ACME</h1>
+<div class="card">
+  <dl class="kv">
+    <dt>Directory URL</dt><dd><code>{{ directory }}</code></dd>
+    <dt>Status</dt><dd>{% if enabled %}<span class="badge valid">enabled</span>{% else %}<span class="badge revoked">disabled</span>{% endif %}</dd>
+    <dt>External account binding</dt><dd>{% if require_eab %}required{% else %}optional{% endif %}</dd>
+    <dt>Allowed names</dt><dd>{{ allowed }}</dd>
+    <dt>Certificate lifetime</dt><dd>{{ days }} days</dd>
+  </dl>
+  <p class="small muted">Client recipes (Caddy, Traefik, certbot, acme.sh, OPNsense, cert-manager): <a href="/docs/acme">ACME docs</a>. Settings live in <code>[acme]</code> of <code>config.toml</code>.</p>
+</div>
+
+<h2>External account binding keys</h2>
+{% if let Some(k) = new_eab %}
+<div class="card secret">
+  <h3 style="margin-top:0">New EAB key "{{ k.0 }}" (HMAC shown once)</h3>
+  <dl class="kv"><dt>Key ID</dt><dd><code>{{ k.1 }}</code></dd><dt>HMAC key</dt><dd><code>{{ k.2 }}</code></dd></dl>
+  <pre><code>certbot certonly --server {{ directory }} --eab-kid {{ k.1 }} --eab-hmac-key {{ k.2 }} -d myhost.lan --standalone</code></pre>
+</div>
+{% endif %}
+<p class="small muted">Accounts registered with a team's key can only order names of that team; their certificates are capped to its maximum validity.</p>
+<form method="post" action="/acme-admin/eab" class="card actions">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="text" name="label" placeholder="Label, e.g. opnsense or traefik" required style="max-width: 360px">
+  <select name="team" style="width:auto" aria-label="Team">
+    {% if ctx.is_admin %}<option value="">No team (global)</option>{% endif %}
+    {% for (id, name) in teams %}<option value="{{ id }}">{{ name }}</option>{% endfor %}
+  </select>
+  <button type="submit">Create EAB key</button>
+</form>
+{% if eab.is_empty() %}<p class="muted">No EAB keys.</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Label</th><th>Team</th><th>Key ID</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+  <tbody>
+  {% for k in eab %}
+  <tr>
+    <td>{{ k.label }}</td><td class="small">{{ k.team_name.as_deref().unwrap_or("global") }}</td><td class="mono small">{{ k.kid }}</td>
+    <td class="small">{{ crate::db::fmt_ts(k.created_at) }}</td>
+    <td class="small">{% if let Some(u) = k.last_used_at %}{{ crate::db::fmt_ts(*u) }}{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td><form method="post" action="/acme-admin/eab/{{ k.kid }}/delete" class="inline" data-confirm="Delete EAB key {{ k.label }}? Accounts registered with it are deactivated."><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Delete</button></form></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+
+<h2>Accounts</h2>
+{% if accounts.is_empty() %}<p class="muted">No ACME accounts yet.</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>ID</th><th>Team</th><th>Contact</th><th>EAB</th><th>Orders</th><th>Certificates</th><th>Created</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for a in accounts %}
+  <tr>
+    <td>{{ a.id }}</td><td class="small">{{ a.team_name.as_deref().unwrap_or("global") }}</td><td class="small">{{ a.contact }}</td><td class="small">{% if let Some(kid) = a.eab_kid %}{{ a.eab_label.as_deref().unwrap_or("(deleted key)") }}<div class="mono muted">{{ kid }}</div>{% else %}-{% endif %}</td>
+    <td>{{ a.orders }}</td><td><a href="/certs?acme_account={{ a.id }}">{{ a.certs }}</a></td>
+    <td class="small">{{ crate::db::fmt_ts(a.created_at) }}</td>
+    <td><span class="badge {% if a.status == "valid" %}valid{% else %}revoked{% endif %}">{{ a.status }}</span></td>
+    <td>{% if a.status == "valid" %}<form method="post" action="/acme-admin/accounts/{{ a.id }}/deactivate" class="inline" data-confirm="Deactivate account {{ a.id }}?"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Deactivate</button></form>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endblock %}

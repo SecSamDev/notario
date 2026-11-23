@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<body style="font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; color: #1c2330;">
+{% if d.test %}
+<p>This is a test from <a href="{{ d.base }}">Notario</a>. Notifications for {{ d.audience() }} will arrive this way.</p>
+{% else %}
+{% if !d.certs.is_empty() %}
+<h3 style="margin: 0 0 8px">Certificates expiring</h3>
+<table cellpadding="6" style="border-collapse: collapse; margin-bottom: 16px">
+  <tr style="text-align: left; color: #5d6879"><th>Certificate</th><th>Profile</th><th>Days left</th><th>Expires</th></tr>
+  {% for c in d.certs %}
+  <tr style="border-top: 1px solid #dde1e7">
+    <td><a href="{{ c.url }}">{{ c.name }}</a>{% if c.sans.len() > 1 %}<br><span style="color: #5d6879">{{ c.sans.join(", ") }}</span>{% endif %}</td>
+    <td>{{ c.profile }}</td>
+    <td style="{% if c.days_left <= 7 %}color: #c53030; font-weight: 600{% endif %}">{{ c.days_left }}</td>
+    <td>{{ c.not_after }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% if !d.endpoints.is_empty() %}
+<h3 style="margin: 0 0 8px">Endpoints needing attention</h3>
+<table cellpadding="6" style="border-collapse: collapse; margin-bottom: 16px">
+  {% for e in d.endpoints %}
+  <tr style="border-top: 1px solid #dde1e7"><td><a href="{{ e.url }}">{{ e.endpoint }}</a></td><td>{{ e.status }}</td><td style="color: #5d6879">{{ e.detail }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+<p style="color: #5d6879">Renew in the web UI or with <code>notario renew SERIAL</code>; ACME clients renew by themselves.</p>
+{% endif %}
+</body>
+</html>

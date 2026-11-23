@@ -1,0 +1,7 @@
+/target
+*.key
+*.pfx
+*.p12
+/data/
+# Local build settings (e.g. target-dir)
+.cargo/config.toml

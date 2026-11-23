@@ -1,0 +1,51 @@
+{% extends "web/base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+<div class="grid stats">
+  <div class="card"><div class="muted small">Active certificates</div><div class="stat">{{ stats.active }}</div></div>
+  <div class="card"><div class="muted small">Expiring within 30 days</div><div class="stat" style="color: var(--warn)">{{ stats.expiring }}</div></div>
+  <div class="card"><div class="muted small">Expired</div><div class="stat">{{ stats.expired }}</div></div>
+  <div class="card"><div class="muted small">Revoked</div><div class="stat">{{ stats.revoked }}</div></div>
+</div>
+
+<div class="grid">
+  <div class="card">
+    <h3 style="margin-top:0">Root CA (offline)</h3>
+    <dl class="kv small">
+      <dt>Subject</dt><dd>{{ root.subject }}</dd>
+      <dt>Expires</dt><dd>{{ root_expires }}</dd>
+      <dt>SHA-256</dt><dd class="mono">{{ root.sha256 }}</dd>
+    </dl>
+    <p class="actions small"><a class="btn secondary" href="/ca/root.crt">root.crt</a><a class="btn secondary" href="/install">Install on a machine</a></p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Intermediate CA (this server)</h3>
+    <dl class="kv small">
+      <dt>Subject</dt><dd>{{ int.subject }}</dd>
+      <dt>Expires</dt><dd>{{ int_expires }}{% if int_days_left < 180 %} <span class="badge expiring">{{ int_days_left }} days left</span>{% endif %}</dd>
+      <dt>SHA-256</dt><dd class="mono">{{ int.sha256 }}</dd>
+      <dt>CRL</dt><dd>#{{ crl_number }}, next update {{ crl_next }}</dd>
+    </dl>
+    <p class="actions small"><a class="btn secondary" href="/ca/intermediate.crt">intermediate.crt</a><a class="btn secondary" href="/crl/intermediate.crl">CRL</a></p>
+  </div>
+</div>
+
+{% if !endpoint_problems.is_empty() %}
+<h2>Endpoints needing attention</h2>
+{% let endpoints = endpoint_problems %}{% let manage = false %}
+{% include "web/endpoint_table.html" %}
+<p><a href="/endpoints">All endpoints →</a></p>
+{% endif %}
+
+<h2>Expiring soon</h2>
+{% if expiring.is_empty() %}
+<p class="muted">Nothing expires in the next 30 days.</p>
+{% else %}
+{% let certs = expiring %}{% include "web/cert_table.html" %}
+{% endif %}
+
+<h2>Recently issued</h2>
+{% let certs = recent %}{% include "web/cert_table.html" %}
+<p><a href="/certs">All certificates →</a></p>
+{% endblock %}

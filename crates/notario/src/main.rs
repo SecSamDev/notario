@@ -1,0 +1,265 @@
+//! notario: the Notario command line tool.
+
+mod client;
+mod root;
+mod trust;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use notario_core::KeyAlgorithm;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "notario", version, about = "Notario: offline root operations, certificates, trust")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Offline root CA operations (run on the air-gapped machine).
+    Root {
+        #[command(subcommand)]
+        cmd: RootCmd,
+    },
+    /// Save the server URL and API token, and pin the server's root CA.
+    Login {
+        /// e.g. https://ca.lan
+        #[arg(long)]
+        server: String,
+        #[arg(long, env = "NOTARIO_TOKEN")]
+        token: String,
+        /// Expected root SHA-256 fingerprint (skips the interactive confirmation).
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Issue a certificate with a key generated on the server.
+    Issue {
+        /// Common name; for TLS profiles also the first DNS name / IP.
+        name: String,
+        /// Additional DNS names or IPs.
+        #[arg(long = "san", short = 's')]
+        sans: Vec<String>,
+        /// tls-server, tls-client or code-signing.
+        #[arg(long, default_value = "tls-server")]
+        profile: String,
+        #[arg(long)]
+        days: Option<u32>,
+        /// ecdsa-p256, ecdsa-p384, rsa2048, rsa3072, rsa4096.
+        #[arg(long)]
+        key_type: Option<String>,
+        #[arg(long)]
+        org: Option<String>,
+        /// Also allow TLS client authentication (tls-server only).
+        #[arg(long)]
+        client_auth: bool,
+        /// Also write a PFX/PKCS#12 protected with this password.
+        #[arg(long)]
+        pfx_password: Option<String>,
+        #[arg(long, short = 'o', default_value = ".")]
+        out: PathBuf,
+    },
+    /// Sign a CSR (the private key never leaves this machine).
+    SignCsr {
+        csr: PathBuf,
+        #[arg(long, default_value = "tls-server")]
+        profile: String,
+        #[arg(long)]
+        days: Option<u32>,
+        /// Override the CSR's SANs.
+        #[arg(long = "san", short = 's')]
+        sans: Vec<String>,
+        #[arg(long, short = 'o', default_value = ".")]
+        out: PathBuf,
+    },
+    /// List certificates.
+    List {
+        /// valid, active, expiring, expired, revoked
+        #[arg(long)]
+        status: Option<String>,
+        /// Search name / SAN / serial.
+        #[arg(long, short = 'q')]
+        query: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one certificate.
+    Show { serial: String },
+    /// Download a certificate (and its key, when stored on the server).
+    Fetch {
+        serial: String,
+        #[arg(long, short = 'o', default_value = ".")]
+        out: PathBuf,
+    },
+    /// Renew a certificate (same names and key, new validity and serial).
+    Renew {
+        serial: String,
+        #[arg(long)]
+        days: Option<u32>,
+        #[arg(long, short = 'o', default_value = ".")]
+        out: PathBuf,
+    },
+    /// Revoke a certificate.
+    Revoke {
+        serial: String,
+        /// unspecified, key-compromise, superseded, cessation-of-operation, affiliation-changed, privilege-withdrawn
+        #[arg(long, default_value = "unspecified")]
+        reason: String,
+    },
+    /// Show the TLS endpoints the server checks and what they serve.
+    Endpoints {
+        /// Only endpoints that need attention.
+        #[arg(long)]
+        problems: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what the configured API token may do.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the audit log (needs a token with the `audit` scope).
+    Audit {
+        /// Only events newer than this: 7d, 12h, 2026-01-31 or RFC 3339.
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// Action prefix, e.g. cert. or auth.login
+        #[arg(long)]
+        action: Option<String>,
+        /// Actor substring, e.g. token:ci
+        #[arg(long)]
+        actor: Option<String>,
+        /// Exact target, e.g. a certificate serial.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install the root CA into this machine's trust store (needs root / Administrator).
+    Trust {
+        #[command(subcommand)]
+        cmd: TrustCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RootCmd {
+    /// Create the root CA key (passphrase-encrypted) and self-signed certificate.
+    Init {
+        #[arg(long, default_value = "./root")]
+        dir: PathBuf,
+        #[arg(long, default_value = "Homelab Root CA")]
+        cn: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long, default_value = "ecdsa-p384")]
+        key_type: KeyAlgorithm,
+        /// Validity in days (default 20 years).
+        #[arg(long)]
+        days: Option<u32>,
+    },
+    /// Sign the intermediate CA CSR produced by `notario-server init`.
+    SignIntermediate {
+        #[arg(long, default_value = "./root")]
+        dir: PathBuf,
+        #[arg(long)]
+        csr: PathBuf,
+        #[arg(long, default_value = "intermediate.crt")]
+        out: PathBuf,
+        /// Validity in days (default 5 years).
+        #[arg(long, default_value_t = notario_core::profiles::INTERMEDIATE_DAYS)]
+        days: u32,
+        /// Restrict the intermediate to these DNS suffixes (name constraints), e.g. --permit-dns lan.
+        #[arg(long)]
+        permit_dns: Vec<String>,
+        /// Restrict the intermediate to these IP ranges, e.g. --permit-ip 10.0.0.0/8.
+        #[arg(long)]
+        permit_ip: Vec<String>,
+    },
+    /// Write a root CRL, e.g. to revoke a compromised intermediate.
+    Crl {
+        #[arg(long, default_value = "./root")]
+        dir: PathBuf,
+        #[arg(long, default_value = "root.crl")]
+        out: PathBuf,
+        /// Serial(s) of intermediates to revoke.
+        #[arg(long)]
+        revoke: Vec<String>,
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// CRL number (increase it every time).
+        #[arg(long, default_value_t = 1)]
+        number: u64,
+    },
+    /// Show the root certificate and the intermediates it signed.
+    Info {
+        #[arg(long, default_value = "./root")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCmd {
+    /// Download the root from the server, check its fingerprint and install it.
+    Install {
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Remove the root from the trust store.
+    Uninstall,
+    /// Show whether the root is installed.
+    Status {
+        #[arg(long)]
+        server: Option<String>,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Root { cmd } => match cmd {
+            RootCmd::Init { dir, cn, org, key_type, days } => root::init(&dir, &cn, org, key_type, days),
+            RootCmd::SignIntermediate { dir, csr, out, days, permit_dns, permit_ip } => {
+                root::sign_intermediate(&dir, &csr, &out, days, permit_dns, permit_ip)
+            }
+            RootCmd::Crl { dir, out, revoke, days, number } => root::crl(&dir, &out, revoke, days, number),
+            RootCmd::Info { dir } => root::info(&dir),
+        },
+        Cmd::Login { server, token, fingerprint } => client::login(&server, &token, fingerprint.as_deref()),
+        Cmd::Issue { name, sans, profile, days, key_type, org, client_auth, pfx_password, out } => {
+            client::issue(client::IssueArgs {
+                name,
+                sans,
+                profile,
+                days,
+                key_type,
+                org,
+                client_auth,
+                out,
+                pfx_password,
+            })
+        }
+        Cmd::SignCsr { csr, profile, days, sans, out } => client::sign_csr(&csr, &profile, days, sans, &out),
+        Cmd::List { status, query, json } => client::list(status, query, json),
+        Cmd::Show { serial } => client::show(&serial),
+        Cmd::Fetch { serial, out } => client::fetch(&serial, &out),
+        Cmd::Renew { serial, days, out } => client::renew(&serial, days, &out),
+        Cmd::Revoke { serial, reason } => client::revoke(&serial, &reason),
+        Cmd::Whoami { json } => client::whoami(json),
+        Cmd::Endpoints { problems, json } => client::endpoints(problems, json),
+        Cmd::Audit { since, action, actor, target, limit, json } => {
+            client::audit(client::AuditArgs { since: Some(since), action, actor, target, limit, json })
+        }
+        Cmd::Trust { cmd } => match cmd {
+            TrustCmd::Install { server, fingerprint } => trust::install(server, fingerprint),
+            TrustCmd::Uninstall => trust::uninstall(),
+            TrustCmd::Status { server } => trust::status(server),
+        },
+    }
+}

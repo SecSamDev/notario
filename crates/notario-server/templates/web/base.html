@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Notario{% endblock %} · Notario</title>
+<link rel="stylesheet" href="/static/app.css?v={{ ctx.version }}">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f6fde' stroke-width='2'%3E%3Cpath d='M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6z'/%3E%3C/svg%3E">
+<script src="/static/app.js?v={{ ctx.version }}" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l8 4v6c0 5-3.5 9-8 10-4.5-1-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
+      Notario
+    </a>
+    <nav class="main">
+      {% if ctx.user.is_some() %}
+      <a href="/" class="{% if ctx.active == "dash" %}active{% endif %}">Dashboard</a>
+      <a href="/certs" class="{% if ctx.active == "certs" %}active{% endif %}">Certificates</a>
+      {% if ctx.can_issue %}<a href="/certs/new" class="{% if ctx.active == "new" %}active{% endif %}">Issue</a>{% endif %}
+      {% if ctx.can_acme %}<a href="/acme-admin" class="{% if ctx.active == "acme" %}active{% endif %}">ACME</a>{% endif %}
+      {% if ctx.can_tokens %}<a href="/tokens" class="{% if ctx.active == "tokens" %}active{% endif %}">API tokens</a>{% endif %}
+      <a href="/endpoints" class="{% if ctx.active == "endpoints" %}active{% endif %}">Endpoints</a>
+      {% if ctx.can_audit %}<a href="/audit" class="{% if ctx.active == "audit" %}active{% endif %}">Audit</a>{% endif %}
+      {% if ctx.can_teams %}<a href="/teams" class="{% if ctx.active == "teams" %}active{% endif %}">Teams</a>{% endif %}
+      {% if ctx.is_admin %}<a href="/admin/users" class="{% if ctx.active == "users" %}active{% endif %}">Users</a>{% endif %}
+      {% endif %}
+      <a href="/install" class="{% if ctx.active == "install" %}active{% endif %}">Install</a>
+      <a href="/docs" class="{% if ctx.active == "docs" %}active{% endif %}">Docs</a>
+    </nav>
+    {% if let Some(u) = ctx.user %}
+    <div class="actions small user-actions">
+      <a href="/settings" class="muted">{{ u }}</a>
+      <form method="post" action="/logout" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="secondary" type="submit">Log out</button></form>
+    </div>
+    {% else %}
+    <a href="/login" class="btn secondary user-actions">Log in</a>
+    {% endif %}
+  </div>
+</header>
+<main class="wrap">
+{% if let Some(f) = ctx.flash %}<div class="flash {{ f.0 }}">{{ f.1 }}</div>{% endif %}
+{% block content %}{% endblock %}
+</main>
+<footer>Notario {{ ctx.version }}</footer>
+</body>
+</html>

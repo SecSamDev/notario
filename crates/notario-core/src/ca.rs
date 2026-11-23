@@ -1,0 +1,366 @@
+//! Root creation, intermediate signing and leaf issuance.
+
+use crate::csr::ParsedCsr;
+use crate::der;
+use crate::inspect::{self, CertInfo};
+use crate::keys::KeyAlgorithm;
+use crate::names::San;
+use crate::profiles::{INTERMEDIATE_DAYS, Profile, ROOT_DAYS};
+use crate::{Error, Result};
+use rand::RngCore;
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet, CrlDistributionPoint,
+    CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, NameConstraints, PublicKeyData, RevocationReason, RevokedCertParams, SerialNumber,
+    SubjectPublicKeyInfo,
+};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use time::{Duration, OffsetDateTime};
+
+/// Clock-skew allowance applied to `notBefore`.
+const BACKDATE: Duration = Duration::minutes(5);
+
+/// Subject distinguished name fields we support.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subject {
+    pub common_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizational_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+}
+
+impl Subject {
+    pub fn cn(cn: impl Into<String>) -> Self {
+        Subject { common_name: cn.into(), ..Default::default() }
+    }
+
+    fn to_dn(&self) -> DistinguishedName {
+        let mut dn = DistinguishedName::new();
+        let nonempty = |o: &Option<String>| o.as_ref().filter(|s| !s.trim().is_empty()).cloned();
+        if let Some(c) = nonempty(&self.country) {
+            dn.push(DnType::CountryName, c);
+        }
+        if let Some(o) = nonempty(&self.organization) {
+            dn.push(DnType::OrganizationName, o);
+        }
+        if let Some(ou) = nonempty(&self.organizational_unit) {
+            dn.push(DnType::OrganizationalUnitName, ou);
+        }
+        dn.push(DnType::CommonName, self.common_name.clone());
+        dn
+    }
+}
+
+/// URLs embedded in issued leaf certificates.
+#[derive(Debug, Clone, Default)]
+pub struct CaUrls {
+    /// Where the issuing (intermediate) certificate can be downloaded (AIA caIssuers).
+    pub issuer_cert_url: Option<String>,
+    /// Where the CRL can be downloaded (CRL distribution point).
+    pub crl_url: Option<String>,
+}
+
+/// A request for a leaf certificate.
+#[derive(Debug, Clone)]
+pub struct LeafRequest {
+    pub profile: Profile,
+    pub subject: Subject,
+    pub sans: Vec<San>,
+    pub days: u32,
+    /// Also add the clientAuth EKU to a tls-server certificate.
+    pub client_auth: bool,
+}
+
+/// Options for signing an intermediate CA.
+#[derive(Debug, Clone)]
+pub struct IntermediateOptions {
+    pub days: u32,
+    /// Permitted DNS subtrees (e.g. "lan", "internal"). Empty = no DNS constraint.
+    pub permitted_dns: Vec<String>,
+    /// Permitted IP subnets. Empty = no IP constraint.
+    pub permitted_ips: Vec<(IpAddr, u8)>,
+}
+
+impl Default for IntermediateOptions {
+    fn default() -> Self {
+        IntermediateOptions { days: INTERMEDIATE_DAYS, permitted_dns: vec![], permitted_ips: vec![] }
+    }
+}
+
+/// An issued certificate.
+#[derive(Debug, Clone)]
+pub struct Issued {
+    pub pem: String,
+    pub der: Vec<u8>,
+    pub info: CertInfo,
+}
+
+impl Issued {
+    fn from_cert(cert: rcgen::Certificate) -> Result<Issued> {
+        let der = cert.der().to_vec();
+        let info = inspect::parse_der(&der)?;
+        Ok(Issued { pem: cert.pem(), der, info })
+    }
+}
+
+/// An entry in a CRL.
+#[derive(Debug, Clone)]
+pub struct RevokedEntry {
+    pub serial: Vec<u8>,
+    pub revoked_at: OffsetDateTime,
+    pub reason: Option<RevocationReason>,
+}
+
+pub fn random_serial() -> SerialNumber {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    // Positive, and keep the full 16 bytes significant.
+    b[0] = (b[0] & 0x7f) | 0x40;
+    SerialNumber::from_slice(&b)
+}
+
+fn validity(params: &mut CertificateParams, days: u32) {
+    let now = OffsetDateTime::now_utc();
+    params.not_before = now - BACKDATE;
+    params.not_after = now + Duration::days(days as i64);
+}
+
+fn spki_is_rsa(spki_der: &[u8]) -> bool {
+    use x509_parser::prelude::FromDer;
+    x509_parser::x509::SubjectPublicKeyInfo::from_der(spki_der)
+        .map(|(_, s)| s.algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.1")
+        .unwrap_or(false)
+}
+
+/// Create a self-signed root CA. Returns the key and certificate.
+pub fn create_root(subject: &Subject, alg: KeyAlgorithm, days: Option<u32>) -> Result<(KeyPair, Issued)> {
+    let key = alg.generate()?;
+    let mut params = CertificateParams::default();
+    params.distinguished_name = subject.to_dn();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+    params.serial_number = Some(random_serial());
+    validity(&mut params, days.unwrap_or(ROOT_DAYS));
+    let cert = params.self_signed(&key)?;
+    Ok((key, Issued::from_cert(cert)?))
+}
+
+/// Create a CSR for an intermediate CA (generated on the server; signed offline by the root).
+pub fn create_ca_csr(subject: &Subject, key: &KeyPair) -> Result<String> {
+    let mut params = CertificateParams::default();
+    params.distinguished_name = subject.to_dn();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+    Ok(params.serialize_request(key)?.pem()?)
+}
+
+/// A CA certificate together with its private key.
+pub struct CertificateAuthority {
+    cert_pem: String,
+    cert_der: Vec<u8>,
+    key: KeyPair,
+    info: CertInfo,
+}
+
+impl CertificateAuthority {
+    /// Load a CA from its certificate PEM and private key. Fails if they don't match.
+    pub fn new(cert_pem: &str, key: KeyPair) -> Result<Self> {
+        let p = pem::parse(cert_pem)?;
+        let cert_der = p.contents().to_vec();
+        let info = inspect::parse_der(&cert_der)?;
+        if !info.is_ca {
+            return Err(Error::Chain(format!("'{}' is not a CA certificate", info.subject)));
+        }
+        let cert_spki = inspect::spki_der(&cert_der)?;
+        if cert_spki != key.subject_public_key_info() {
+            return Err(Error::Key("private key does not match the CA certificate".into()));
+        }
+        Ok(CertificateAuthority { cert_pem: pem::encode(&p), cert_der, key, info })
+    }
+
+    pub fn cert_pem(&self) -> &str {
+        &self.cert_pem
+    }
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+    pub fn info(&self) -> &CertInfo {
+        &self.info
+    }
+    pub fn key(&self) -> &KeyPair {
+        &self.key
+    }
+
+    fn issuer(&self) -> Result<Issuer<'static, &KeyPair>> {
+        Ok(Issuer::from_ca_cert_der(&self.cert_der.as_slice().into(), &self.key)?)
+    }
+
+    fn clamp_days(&self, days: u32) -> u32 {
+        // Never outlive the issuing CA.
+        let remaining = (self.info.not_after - OffsetDateTime::now_utc()).whole_days().max(1) as u32;
+        days.min(remaining)
+    }
+
+    /// Sign an intermediate CA CSR (root operation).
+    pub fn sign_intermediate(&self, csr: &ParsedCsr, opts: &IntermediateOptions) -> Result<Issued> {
+        let mut params = CertificateParams::default();
+        params.distinguished_name = csr.subject.to_dn();
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages =
+            vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(random_serial());
+        if !opts.permitted_dns.is_empty() || !opts.permitted_ips.is_empty() {
+            let mut permitted = Vec::new();
+            for d in &opts.permitted_dns {
+                permitted.push(GeneralSubtree::DnsName(d.trim_start_matches('.').to_string()));
+            }
+            for (ip, prefix) in &opts.permitted_ips {
+                permitted.push(GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(*ip, *prefix)));
+            }
+            params.name_constraints =
+                Some(NameConstraints { permitted_subtrees: permitted, excluded_subtrees: vec![] });
+        }
+        validity(&mut params, self.clamp_days(opts.days));
+        let pk = SubjectPublicKeyInfo::from_der(&csr.spki_der)?;
+        let cert = params.signed_by(&pk, &self.issuer()?)?;
+        Issued::from_cert(cert)
+    }
+
+    /// Issue a leaf certificate for the given public key (SubjectPublicKeyInfo DER).
+    pub fn issue_leaf(&self, req: &LeafRequest, spki_der: &[u8], urls: &CaUrls) -> Result<Issued> {
+        let profile = req.profile;
+        if req.days == 0 || req.days > profile.max_days() {
+            return Err(Error::Policy(format!(
+                "validity must be between 1 and {} days for {profile}",
+                profile.max_days()
+            )));
+        }
+        let mut sans = req.sans.clone();
+        let mut subject = req.subject.clone();
+        if profile.requires_san() {
+            // Browsers ignore the CN; make sure a DNS-looking CN is also a SAN.
+            if !subject.common_name.trim().is_empty()
+                && let Ok(s) = San::parse(&subject.common_name)
+                && !sans.contains(&s)
+            {
+                sans.insert(0, s);
+            }
+            if sans.is_empty() {
+                return Err(Error::Policy("a TLS server certificate needs at least one DNS name or IP".into()));
+            }
+            if subject.common_name.trim().is_empty() {
+                subject.common_name = sans[0].value();
+            }
+        }
+        if subject.common_name.trim().is_empty() {
+            return Err(Error::Policy("common name is required".into()));
+        }
+        if profile == Profile::CodeSigning && !sans.is_empty() {
+            return Err(Error::Policy("code-signing certificates do not take DNS/IP names".into()));
+        }
+
+        let is_rsa = spki_is_rsa(spki_der);
+        let mut params = CertificateParams::default();
+        params.distinguished_name = subject.to_dn();
+        params.subject_alt_names = sans.iter().map(San::to_rcgen).collect::<Result<_>>()?;
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(random_serial());
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        match profile {
+            Profile::TlsServer => {
+                if is_rsa {
+                    params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
+                }
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+                if req.client_auth {
+                    params.extended_key_usages.push(ExtendedKeyUsagePurpose::ClientAuth);
+                }
+            }
+            Profile::TlsClient => {
+                if is_rsa {
+                    params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
+                }
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+            }
+            Profile::CodeSigning => {
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
+            }
+        }
+        if let Some(crl) = &urls.crl_url {
+            params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
+        }
+        if let Some(aia) = &urls.issuer_cert_url {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                der::OID_AIA,
+                der::authority_info_access(std::slice::from_ref(aia)),
+            ));
+        }
+        validity(&mut params, self.clamp_days(req.days));
+        let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
+        let cert = params.signed_by(&pk, &self.issuer()?)?;
+        Issued::from_cert(cert)
+    }
+
+    /// Issue a leaf certificate for a freshly generated key pair.
+    pub fn issue_leaf_with_key(&self, req: &LeafRequest, key: &KeyPair, urls: &CaUrls) -> Result<Issued> {
+        self.issue_leaf(req, &key.subject_public_key_info(), urls)
+    }
+
+    /// Produce a signed CRL (DER).
+    pub fn crl(
+        &self,
+        revoked: &[RevokedEntry],
+        crl_number: u64,
+        this_update: OffsetDateTime,
+        next_update: OffsetDateTime,
+    ) -> Result<Vec<u8>> {
+        let params = CertificateRevocationListParams {
+            this_update,
+            next_update,
+            crl_number: SerialNumber::from(crl_number),
+            issuing_distribution_point: None,
+            revoked_certs: revoked
+                .iter()
+                .map(|r| RevokedCertParams {
+                    serial_number: SerialNumber::from_slice(&r.serial),
+                    revocation_time: r.revoked_at,
+                    reason_code: r.reason,
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let crl = params.signed_by(&self.issuer()?)?;
+        Ok(crl.der().to_vec())
+    }
+}
+
+/// Parse a revocation reason name.
+pub fn parse_reason(s: &str) -> Option<RevocationReason> {
+    Some(match s.to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+        "unspecified" | "" => RevocationReason::Unspecified,
+        "keycompromise" => RevocationReason::KeyCompromise,
+        "cacompromise" => RevocationReason::CaCompromise,
+        "affiliationchanged" => RevocationReason::AffiliationChanged,
+        "superseded" => RevocationReason::Superseded,
+        "cessationofoperation" => RevocationReason::CessationOfOperation,
+        "certificatehold" => RevocationReason::CertificateHold,
+        "privilegewithdrawn" => RevocationReason::PrivilegeWithdrawn,
+        _ => return None,
+    })
+}
+
+pub const REVOCATION_REASONS: &[&str] = &[
+    "unspecified",
+    "key-compromise",
+    "superseded",
+    "cessation-of-operation",
+    "affiliation-changed",
+    "privilege-withdrawn",
+];

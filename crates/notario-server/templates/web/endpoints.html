@@ -1,0 +1,33 @@
+{% extends "web/base.html" %}
+{% block title %}Endpoints{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>Endpoints</h1>
+  {% if ctx.is_admin %}<form method="post" action="/endpoints/scan" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button type="submit">Scan all now</button></form>{% endif %}
+</div>
+<p class="muted">Checks which certificate each TLS endpoint actually serves. Names from active TLS server certificates are added on port {{ default_port }} automatically{% if enabled %}, and everything is rescanned every {{ interval_hours }} h{% else %}; scheduled scans are off (<code>scanner.enabled</code>){% endif %}. <strong>Outdated</strong> means a newer certificate was issued but the endpoint still serves the old one.</p>
+
+<div class="grid stats">
+  <div class="card"><div class="muted small">Endpoints</div><div class="stat">{{ endpoints.len() }}</div></div>
+  <div class="card"><div class="muted small">OK</div><div class="stat" style="color: var(--ok)">{{ ok }}</div></div>
+  <div class="card"><div class="muted small">Need attention</div><div class="stat" style="color: var(--warn)">{{ problems }}</div></div>
+  <div class="card"><div class="muted small">Muted / not scanned</div><div class="stat">{{ muted }} / {{ pending }}</div></div>
+</div>
+
+{% if ctx.can_issue %}
+<form method="post" action="/endpoints" class="card actions">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="text" name="host" placeholder="Host or IP, e.g. proxmox.lan" required style="max-width: 260px">
+  <input type="number" name="port" min="1" max="65535" value="443" style="max-width: 110px" aria-label="Port">
+  <input type="text" name="sni" placeholder="SNI (optional)" style="max-width: 200px">
+  <button type="submit" class="secondary">Add endpoint</button>
+</form>
+{% endif %}
+
+{% if endpoints.is_empty() %}
+<p class="muted">No endpoints yet. Issue a TLS server certificate or add one above.</p>
+{% else %}
+{% let manage = true %}
+{% include "web/endpoint_table.html" %}
+{% endif %}
+{% endblock %}

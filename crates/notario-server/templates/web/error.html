@@ -1,0 +1,7 @@
+{% extends "web/base.html" %}
+{% block title %}Error{% endblock %}
+{% block content %}
+<h1>{{ status }}</h1>
+<div class="flash err">{{ message }}</div>
+<p><a href="javascript:history.back()">← Back</a></p>
+{% endblock %}

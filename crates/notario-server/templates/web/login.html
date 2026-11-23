@@ -1,0 +1,15 @@
+{% extends "web/base.html" %}
+{% block title %}Log in{% endblock %}
+{% block content %}
+<div class="card login">
+  <h1>Log in</h1>
+  {% if let Some(e) = error %}<div class="flash err">{{ e }}</div>{% endif %}
+  <form method="post" action="/login" class="stack">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label>Username <input type="text" name="username" autocomplete="username" required autofocus></label>
+    <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+    <button type="submit">Log in</button>
+  </form>
+  <p class="small muted">Forgot the password? On the server run <code>notario-server user set-password admin</code>.</p>
+</div>
+{% endblock %}

@@ -1,0 +1,25 @@
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Endpoint</th><th>Status</th><th>Serving</th><th>Last scan</th>{% if manage %}<th></th>{% endif %}</tr></thead>
+  <tbody>
+  {% for e in endpoints %}
+  <tr{% if e.muted %} class="muted"{% endif %}>
+    <td><span class="mono">{{ e.label() }}</span>{% if !e.sni.is_empty() %}<div class="small muted">SNI {{ e.sni }}</div>{% endif %}
+      <div class="small muted">{{ e.source }}{% if e.muted %} · muted{% endif %}</div></td>
+    <td><span class="badge {{ e.badge_class() }}">{{ e.status_label() }}</span>
+      {% if e.chain_complete == Some(false) %}<span class="badge expiring" title="The server sends the leaf without the intermediate. Use fullchain.pem.">no chain</span>{% endif %}
+      {% if let Some(d) = e.detail %}<div class="small muted">{{ d }}</div>{% endif %}</td>
+    <td class="small">{% if let Some(serial) = e.observed_serial %}{% if e.is_ours() %}<a class="mono" href="/certs/{{ serial }}">{{ serial }}</a>{% else %}<span class="mono">{{ serial }}</span>{% endif %}
+      {% if let Some(subj) = e.observed_subject %}<div class="muted">{{ subj }}</div>{% endif %}
+      {% if let Some(na) = e.observed_not_after %}<div class="muted">until {{ crate::db::fmt_date(*na) }}</div>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>
+    <td class="small nowrap">{% if let Some(t) = e.last_scan_at %}{{ crate::db::fmt_ts(*t) }}{% else %}<span class="muted">never</span>{% endif %}</td>
+    {% if manage %}<td class="nowrap">{% if e.manageable %}
+      <form method="post" action="/endpoints/{{ e.id }}/scan" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="secondary" type="submit">Scan</button></form>
+      <form method="post" action="/endpoints/{{ e.id }}/mute" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><input type="hidden" name="muted" value="{% if e.muted %}0{% else %}1{% endif %}"><button class="secondary" type="submit">{% if e.muted %}Unmute{% else %}Mute{% endif %}</button></form>
+      {% if e.source == "manual" %}<form method="post" action="/endpoints/{{ e.id }}/delete" class="inline" data-confirm="Stop checking {{ e.label() }}?"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Delete</button></form>{% endif %}
+    {% endif %}</td>{% endif %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>

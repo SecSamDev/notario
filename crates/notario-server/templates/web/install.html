@@ -1,0 +1,50 @@
+{% extends "web/base.html" %}
+{% block title %}Install the root CA{% endblock %}
+{% block content %}
+<h1>Trust the Notario CA</h1>
+<p>Install the root CA once on every laptop and PC. Every certificate this server issues is then trusted by browsers, curl, Python, and the rest.</p>
+<div class="card">
+  <dl class="kv">
+    <dt>Root CA</dt><dd>{{ v.root_name }}</dd>
+    <dt>SHA-256</dt><dd class="mono">{{ v.root_sha256 }}</dd>
+    <dt>SHA-1 (Windows)</dt><dd class="mono">{{ v.root_sha1 }}</dd>
+    <dt>Valid until</dt><dd>{{ root_expires }}</dd>
+  </dl>
+  <p class="small muted">The installers pin this fingerprint and refuse a root that doesn't match. Compare it with a value you trust, for example what <code>notario-server status</code> shows on the server, before you install it on a new machine: these downloads use plain HTTP because nothing is trusted yet.</p>
+</div>
+
+<h2>Linux</h2>
+<p class="small muted">Debian/Ubuntu, Fedora/RHEL, openSUSE, Arch, Alpine. Also updates Chrome/Firefox profile stores when <code>certutil</code> is installed.</p>
+<pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh</code></pre>
+<p class="small">Remove: <code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --uninstall</code></p>
+
+<h2>Windows</h2>
+<p class="small muted">PowerShell as Administrator. Installs into the machine store, so Edge, Chrome and Firefox all trust it.</p>
+<pre><code>irm {{ v.http_base }}/install/windows.ps1 | iex</code></pre>
+<p class="small">Remove: <code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall</code></p>
+
+<h2>Manual downloads</h2>
+<div class="card actions">
+  <a class="btn secondary" href="/ca/root.crt">root.crt (PEM)</a>
+  <a class="btn secondary" href="/ca/root.der">root.der (DER, for Windows/Android/iOS)</a>
+  <a class="btn secondary" href="/ca/intermediate.crt">intermediate.crt</a>
+  <a class="btn secondary" href="/ca/chain.pem">chain.pem</a>
+  <a class="btn secondary" href="/crl/intermediate.crl">CRL</a>
+</div>
+
+<h2>Tools</h2>
+<div class="card">
+  <h3 style="margin-top:0">notario CLI</h3>
+  {% if downloads.is_empty() %}
+  <p class="small muted">No prebuilt binaries are configured on this server (<code>downloads_dir</code>). Build it with <code>cargo install --path crates/notario</code>.</p>
+  {% else %}
+  <div class="actions">{% for d in downloads %}<a class="btn secondary" href="/downloads/{{ d }}">{{ d }}</a>{% endfor %}</div>
+  {% endif %}
+  <h3>Claude skill</h3>
+  <p class="small">A Claude Code skill that knows this CA: issuing, ACME setup, service configs, trust and code signing.</p>
+  <pre><code>mkdir -p ~/.claude/skills
+curl -fsSL {{ v.http_base }}/skill/notario.zip -o /tmp/notario.zip
+unzip -o /tmp/notario.zip -d ~/.claude/skills/</code></pre>
+  <div class="actions"><a class="btn" href="/skill/notario.zip">Download notario.zip</a></div>
+</div>
+{% endblock %}

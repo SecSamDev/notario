@@ -1,0 +1,1024 @@
+//! SQLite persistence.
+
+use anyhow::Result;
+use serde::Serialize;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{FromRow, SqlitePool};
+use std::path::Path;
+use std::str::FromStr;
+use time::OffsetDateTime;
+
+pub type Db = SqlitePool;
+
+pub fn now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+pub fn ts(t: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(t).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+pub fn fmt_ts(t: impl std::borrow::Borrow<i64>) -> String {
+    let d = ts(*t.borrow());
+    format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", d.year(), d.month() as u8, d.day(), d.hour(), d.minute())
+}
+
+pub fn fmt_date(t: impl std::borrow::Borrow<i64>) -> String {
+    let d = ts(*t.borrow());
+    format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day())
+}
+
+pub async fn open(path: &Path) -> Result<Db> {
+    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(10));
+    let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+// ---------------------------------------------------------------- certificates
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct CertRow {
+    #[serde(skip)]
+    #[allow(dead_code)]
+    pub id: i64,
+    pub serial: String,
+    pub profile: String,
+    pub common_name: String,
+    #[serde(skip)]
+    pub sans: String,
+    pub subject: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub sha256: String,
+    pub key_type: String,
+    #[serde(skip)]
+    pub pem: String,
+    #[serde(skip)]
+    pub key_enc: Option<Vec<u8>>,
+    pub source: String,
+    pub requested_by: String,
+    #[serde(skip)]
+    pub acme_account_id: Option<i64>,
+    pub renewed_from: Option<String>,
+    pub revoked_at: Option<i64>,
+    pub revocation_reason: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CertStatus {
+    Valid,
+    Expiring,
+    Expired,
+    Revoked,
+}
+
+impl CertStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CertStatus::Valid => "valid",
+            CertStatus::Expiring => "expiring",
+            CertStatus::Expired => "expired",
+            CertStatus::Revoked => "revoked",
+        }
+    }
+}
+
+pub const EXPIRING_DAYS: i64 = 30;
+
+impl CertRow {
+    pub fn sans_vec(&self) -> Vec<String> {
+        serde_json::from_str(&self.sans).unwrap_or_default()
+    }
+    pub fn status(&self) -> CertStatus {
+        let n = now();
+        if self.revoked_at.is_some() {
+            CertStatus::Revoked
+        } else if self.not_after < n {
+            CertStatus::Expired
+        } else if self.not_after < n + EXPIRING_DAYS * 86400 {
+            CertStatus::Expiring
+        } else {
+            CertStatus::Valid
+        }
+    }
+    pub fn days_left(&self) -> i64 {
+        (self.not_after - now()) / 86400
+    }
+    pub fn has_key(&self) -> bool {
+        self.key_enc.is_some()
+    }
+    pub fn der(&self) -> Vec<u8> {
+        pem::parse(&self.pem).map(|p| p.into_contents()).unwrap_or_default()
+    }
+}
+
+pub struct NewCert<'a> {
+    pub issued: &'a notario_core::Issued,
+    pub profile: &'a str,
+    pub key_enc: Option<Vec<u8>>,
+    pub source: &'a str,
+    pub requested_by: &'a str,
+    pub acme_account_id: Option<i64>,
+    pub renewed_from: Option<&'a str>,
+}
+
+pub async fn insert_cert(db: &Db, c: NewCert<'_>) -> Result<()> {
+    let i = &c.issued.info;
+    sqlx::query(
+        "INSERT INTO certificates (serial, profile, common_name, sans, subject, not_before, not_after, sha256, key_type, pem,
+            key_enc, source, requested_by, acme_account_id, renewed_from, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&i.serial)
+    .bind(c.profile)
+    .bind(&i.common_name)
+    .bind(serde_json::to_string(&i.sans)?)
+    .bind(&i.subject)
+    .bind(i.not_before.unix_timestamp())
+    .bind(i.not_after.unix_timestamp())
+    .bind(&i.sha256)
+    .bind(&i.key_type)
+    .bind(&c.issued.pem)
+    .bind(c.key_enc)
+    .bind(c.source)
+    .bind(c.requested_by)
+    .bind(c.acme_account_id)
+    .bind(c.renewed_from)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_cert(db: &Db, serial: &str) -> Result<Option<CertRow>> {
+    let serial = normalize_serial(serial);
+    Ok(sqlx::query_as::<_, CertRow>("SELECT * FROM certificates WHERE serial = ?")
+        .bind(serial)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub fn normalize_serial(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .trim_start_matches('0')
+        .to_string()
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CertFilter {
+    pub query: Option<String>,
+    /// valid | expiring | expired | revoked | active (valid+expiring)
+    pub status: Option<String>,
+    pub profile: Option<String>,
+    pub include_self: bool,
+    /// Only certificates issued to this ACME account.
+    pub acme_account: Option<i64>,
+    pub limit: i64,
+}
+
+pub async fn list_certs(db: &Db, f: &CertFilter) -> Result<Vec<CertRow>> {
+    let n = now();
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT * FROM certificates WHERE 1=1");
+    if !f.include_self {
+        qb.push(" AND source != 'self'");
+    }
+    match f.status.as_deref() {
+        Some("revoked") => {
+            qb.push(" AND revoked_at IS NOT NULL");
+        }
+        Some("expired") => {
+            qb.push(" AND revoked_at IS NULL AND not_after < ").push_bind(n);
+        }
+        Some("expiring") => {
+            qb.push(" AND revoked_at IS NULL AND not_after >= ")
+                .push_bind(n)
+                .push(" AND not_after < ")
+                .push_bind(n + EXPIRING_DAYS * 86400);
+        }
+        Some("valid") | Some("active") => {
+            qb.push(" AND revoked_at IS NULL AND not_after >= ").push_bind(n);
+        }
+        _ => {}
+    }
+    if let Some(p) = f.profile.as_deref().filter(|p| !p.is_empty()) {
+        qb.push(" AND profile = ").push_bind(p.to_string());
+    }
+    if let Some(a) = f.acme_account {
+        qb.push(" AND acme_account_id = ").push_bind(a);
+    }
+    if let Some(q) = f.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let like = format!("%{q}%");
+        qb.push(" AND (common_name LIKE ")
+            .push_bind(like.clone())
+            .push(" OR sans LIKE ")
+            .push_bind(like.clone())
+            .push(" OR serial LIKE ")
+            .push_bind(like.clone())
+            .push(" OR subject LIKE ")
+            .push_bind(like)
+            .push(")");
+    }
+    qb.push(" ORDER BY created_at DESC, id DESC LIMIT ").push_bind(if f.limit > 0 { f.limit } else { 500 });
+    Ok(qb.build_query_as::<CertRow>().fetch_all(db).await?)
+}
+
+pub async fn revoke_cert(db: &Db, serial: &str, reason: &str) -> Result<bool> {
+    let r = sqlx::query(
+        "UPDATE certificates SET revoked_at = ?, revocation_reason = ? WHERE serial = ? AND revoked_at IS NULL",
+    )
+    .bind(now())
+    .bind(reason)
+    .bind(normalize_serial(serial))
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Revoked, not yet expired certificates (expired ones can be dropped from the CRL).
+pub async fn revoked_for_crl(db: &Db) -> Result<Vec<(String, i64, Option<String>)>> {
+    Ok(sqlx::query_as::<_, (String, i64, Option<String>)>(
+        "SELECT serial, revoked_at, revocation_reason FROM certificates
+         WHERE revoked_at IS NOT NULL AND not_after > ? ORDER BY revoked_at",
+    )
+    .bind(now() - 86400)
+    .fetch_all(db)
+    .await?)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Stats {
+    pub total: i64,
+    pub active: i64,
+    pub expiring: i64,
+    pub expired: i64,
+    pub revoked: i64,
+}
+
+impl Stats {
+    /// Counts for an already filtered list (`stats` does the same in SQL).
+    pub fn from_rows(rows: &[CertRow]) -> Self {
+        let mut st = Stats { total: rows.len() as i64, ..Default::default() };
+        for r in rows {
+            match r.status() {
+                CertStatus::Valid => st.active += 1,
+                CertStatus::Expiring => {
+                    st.active += 1;
+                    st.expiring += 1
+                }
+                CertStatus::Expired => st.expired += 1,
+                CertStatus::Revoked => st.revoked += 1,
+            }
+        }
+        st
+    }
+}
+
+pub async fn stats(db: &Db) -> Result<Stats> {
+    let n = now();
+    let soon = n + EXPIRING_DAYS * 86400;
+    let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),
+            COALESCE(SUM(revoked_at IS NULL AND not_after >= ?1), 0),
+            COALESCE(SUM(revoked_at IS NULL AND not_after >= ?1 AND not_after < ?2), 0),
+            COALESCE(SUM(revoked_at IS NULL AND not_after < ?1), 0),
+            COALESCE(SUM(revoked_at IS NOT NULL), 0)
+         FROM certificates WHERE source != 'self'",
+    )
+    .bind(n)
+    .bind(soon)
+    .fetch_one(db)
+    .await?;
+    Ok(Stats { total: row.0, active: row.1, expiring: row.2, expired: row.3, revoked: row.4 })
+}
+
+// ---------------------------------------------------------------- CRL
+
+pub struct CrlState {
+    pub crl_number: i64,
+    pub der: Vec<u8>,
+    pub this_update: i64,
+    pub next_update: i64,
+}
+
+pub async fn get_crl(db: &Db) -> Result<Option<CrlState>> {
+    let r: Option<(i64, Vec<u8>, i64, i64)> =
+        sqlx::query_as("SELECT crl_number, der, this_update, next_update FROM crl_state WHERE id = 1")
+            .fetch_optional(db)
+            .await?;
+    Ok(r.map(|(crl_number, der, this_update, next_update)| CrlState { crl_number, der, this_update, next_update }))
+}
+
+pub async fn put_crl(db: &Db, s: &CrlState) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO crl_state (id, crl_number, der, this_update, next_update) VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET crl_number = excluded.crl_number, der = excluded.der,
+            this_update = excluded.this_update, next_update = excluded.next_update",
+    )
+    .bind(s.crl_number)
+    .bind(&s.der)
+    .bind(s.this_update)
+    .bind(s.next_update)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- users & sessions
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    #[serde(skip)]
+    pub password_hash: String,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub created_at: i64,
+}
+
+const USER_COLS: &str = "id, username, password_hash, is_admin, disabled, created_at";
+
+pub async fn user_by_name(db: &Db, name: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users WHERE username = ?")))
+        .bind(name)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn get_user(db: &Db, id: i64) -> Result<Option<User>> {
+    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users WHERE id = ?")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn list_users(db: &Db) -> Result<Vec<User>> {
+    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users ORDER BY username"))).fetch_all(db).await?)
+}
+
+/// User names: letters, digits and `._@-`, at most 64 characters.
+pub fn validate_username(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("user names have 1-64 characters".into());
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c)) {
+        return Err(format!("invalid user name '{name}': use letters, digits and . _ @ -"));
+    }
+    Ok(())
+}
+
+/// Create a user; fails when the name is taken.
+pub async fn create_user(db: &Db, name: &str, password_hash: &str, admin: bool) -> Result<i64> {
+    if user_by_name(db, name).await?.is_some() {
+        anyhow::bail!("user '{name}' already exists");
+    }
+    let r: (i64,) = sqlx::query_as(
+        "INSERT INTO users (username, password_hash, created_at, is_admin) VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(password_hash)
+    .bind(now())
+    .bind(admin)
+    .fetch_one(db)
+    .await?;
+    Ok(r.0)
+}
+
+/// The SQL condition "another enabled administrator exists besides user ?".
+const OTHER_ADMIN: &str = "(SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0 AND id != ?) > 0";
+
+/// Grant or remove admin rights. Refuses (returns false) to demote the last enabled admin.
+pub async fn set_user_admin(db: &Db, id: i64, admin: bool) -> Result<bool> {
+    let r = if admin {
+        sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?").bind(id).execute(db).await?
+    } else {
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE users SET is_admin = 0 WHERE id = ? AND {OTHER_ADMIN}")))
+            .bind(id)
+            .bind(id)
+            .execute(db)
+            .await?
+    };
+    Ok(r.rows_affected() == 1)
+}
+
+/// Disable or enable a user. Disabling ends their sessions. Refuses (returns false) to
+/// disable the last enabled admin.
+pub async fn set_user_disabled(db: &Db, id: i64, disabled: bool) -> Result<bool> {
+    let r = if disabled {
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE users SET disabled = 1 WHERE id = ? AND (is_admin = 0 OR {OTHER_ADMIN})")))
+            .bind(id)
+            .bind(id)
+            .execute(db)
+            .await?
+    } else {
+        sqlx::query("UPDATE users SET disabled = 0 WHERE id = ?").bind(id).execute(db).await?
+    };
+    if disabled && r.rows_affected() == 1 {
+        delete_user_sessions(db, id).await?;
+    }
+    Ok(r.rows_affected() == 1)
+}
+
+pub async fn upsert_user(db: &Db, name: &str, password_hash: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(username) DO UPDATE SET password_hash = excluded.password_hash",
+    )
+    .bind(name)
+    .bind(password_hash)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_user_sessions(db: &Db, user_id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(user_id).execute(db).await?;
+    Ok(())
+}
+
+pub struct Session {
+    pub user: User,
+    pub csrf: String,
+}
+
+pub async fn create_session(db: &Db, token_hash: &str, user_id: i64, csrf: &str, ttl_secs: i64) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(now()).execute(db).await?;
+    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, expires_at) VALUES (?, ?, ?, ?)")
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(csrf)
+        .bind(now() + ttl_secs)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// A live session of an enabled user. Disabling a user ends their sessions at once.
+pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
+    #[derive(FromRow)]
+    struct Row {
+        #[sqlx(flatten)]
+        user: User,
+        csrf: String,
+    }
+    let r = sqlx::query_as::<_, Row>(
+        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, s.csrf
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
+    )
+    .bind(token_hash)
+    .bind(now())
+    .fetch_optional(db)
+    .await?;
+    Ok(r.map(|r| Session { user: r.user, csrf: r.csrf }))
+}
+
+pub async fn delete_session(db: &Db, token_hash: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(token_hash).execute(db).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- API tokens
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub scopes: String,
+    pub profiles: Option<String>,
+    pub name_patterns: Option<String>,
+    pub max_days: Option<i64>,
+    /// Owning team; `None` = global token (admins only).
+    pub team_id: Option<i64>,
+    pub created_by: Option<String>,
+    /// Filled by queries that join the team.
+    #[sqlx(default)]
+    pub team_name: Option<String>,
+}
+
+impl ApiToken {
+    /// `team/name` for team tokens, `name` for global ones (also the audit actor).
+    pub fn display_name(&self) -> String {
+        match &self.team_name {
+            Some(t) => format!("{t}/{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+    pub fn spec(&self) -> crate::scope::TokenSpec {
+        let list = |s: &Option<String>| s.as_deref().and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
+        crate::scope::TokenSpec {
+            // Unreadable scopes mean no scopes (fail closed).
+            scopes: serde_json::from_str(&self.scopes).unwrap_or_default(),
+            profiles: list(&self.profiles),
+            name_patterns: list(&self.name_patterns),
+            max_days: self.max_days.and_then(|d| u32::try_from(d).ok()),
+            expires_at: self.expires_at,
+        }
+    }
+    pub fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|t| t <= now())
+    }
+}
+
+const TOKEN_COLS: &str = "a.id, a.name, a.prefix, a.created_at, a.last_used_at, a.expires_at, a.scopes, a.profiles,
+     a.name_patterns, a.max_days, a.team_id, a.created_by, t.name AS team_name";
+const TOKEN_FROM: &str = "api_tokens a LEFT JOIN teams t ON t.id = a.team_id";
+
+/// `NULL` (no filter) or a JSON array of team ids, for `team_id IN (SELECT value FROM json_each(?))`.
+fn team_filter(teams: Option<&[i64]>) -> Option<String> {
+    teams.map(|t| serde_json::to_string(t).unwrap_or_else(|_| "[]".into()))
+}
+
+pub async fn create_token(
+    db: &Db,
+    name: &str,
+    token_hash: &str,
+    prefix: &str,
+    spec: &crate::scope::TokenSpec,
+    team_id: Option<i64>,
+    created_by: &str,
+) -> Result<()> {
+    if let Some(t) = team_id {
+        let taken: Option<(i64,)> = sqlx::query_as("SELECT id FROM api_tokens WHERE team_id = ? AND name = ?")
+            .bind(t)
+            .bind(name)
+            .fetch_optional(db)
+            .await?;
+        if taken.is_some() {
+            anyhow::bail!("this team already has a token named '{name}'");
+        }
+    }
+    let json = |v: &Option<Vec<String>>| v.as_ref().map(|v| serde_json::to_string(v).unwrap());
+    sqlx::query(
+        "INSERT INTO api_tokens (name, token_hash, prefix, created_at, expires_at, scopes, profiles, name_patterns, max_days,
+            team_id, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(name)
+    .bind(token_hash)
+    .bind(prefix)
+    .bind(now())
+    .bind(spec.expires_at)
+    .bind(serde_json::to_string(&spec.scopes)?)
+    .bind(json(&spec.profiles))
+    .bind(json(&spec.name_patterns))
+    .bind(spec.max_days.map(i64::from))
+    .bind(team_id)
+    .bind(created_by)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Tokens, all of them or only those of some teams.
+pub async fn list_tokens(db: &Db, teams: Option<&[i64]>) -> Result<Vec<ApiToken>> {
+    Ok(sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TOKEN_COLS} FROM {TOKEN_FROM}
+         WHERE ?1 IS NULL OR a.team_id IN (SELECT value FROM json_each(?1)) ORDER BY a.created_at DESC"
+    )))
+    .bind(team_filter(teams))
+    .fetch_all(db)
+    .await?)
+}
+
+pub async fn get_token(db: &Db, id: i64) -> Result<Option<ApiToken>> {
+    Ok(sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!("SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.id = ?")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn delete_token(db: &Db, id: i64) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM api_tokens WHERE id = ?").bind(id).execute(db).await?.rows_affected() == 1)
+}
+
+/// Delete expired tokens (of some teams, or all); returns their display names.
+pub async fn delete_expired_tokens(db: &Db, teams: Option<&[i64]>) -> Result<Vec<String>> {
+    let expired: Vec<ApiToken> = list_tokens(db, teams).await?.into_iter().filter(ApiToken::is_expired).collect();
+    for t in &expired {
+        delete_token(db, t.id).await?;
+    }
+    Ok(expired.iter().map(ApiToken::display_name).collect())
+}
+
+/// Look up a token by hash. Records its use unless it has expired.
+pub async fn use_token(db: &Db, token_hash: &str) -> Result<Option<ApiToken>> {
+    let t = sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!("SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.token_hash = ?")))
+        .bind(token_hash)
+        .fetch_optional(db)
+        .await?;
+    if let Some(t) = &t
+        && !t.is_expired()
+    {
+        sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?").bind(now()).bind(t.id).execute(db).await?;
+    }
+    Ok(t)
+}
+
+// ---------------------------------------------------------------- teams
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Team {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub profiles: Option<String>,
+    pub name_patterns: String,
+    pub max_days: Option<i64>,
+    pub created_at: i64,
+    /// Number of members (only filled by `list_teams`).
+    #[sqlx(default)]
+    pub members: i64,
+}
+
+const TEAM_COLS: &str = "id, name, description, profiles, name_patterns, max_days, created_at";
+
+impl Team {
+    /// The team's limits as a token spec with the given scopes. Unreadable patterns mean no
+    /// names (fail closed).
+    pub fn spec(&self, scopes: &[&str]) -> crate::scope::TokenSpec {
+        crate::scope::TokenSpec {
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            profiles: self.profiles.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            name_patterns: Some(serde_json::from_str(&self.name_patterns).unwrap_or_default()),
+            max_days: self.max_days.and_then(|d| u32::try_from(d).ok()),
+            expires_at: None,
+        }
+    }
+    pub fn patterns(&self) -> Vec<String> {
+        serde_json::from_str(&self.name_patterns).unwrap_or_default()
+    }
+    /// Names, profiles and validity, for listings.
+    pub fn summary(&self) -> String {
+        self.spec(&["*"]).limits().unwrap_or_default()
+    }
+}
+
+/// Team names: lowercase letters, digits, `.`, `_` and `-`, at most 64 characters.
+pub fn validate_team_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("team names have 1-64 characters".into());
+    }
+    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)) {
+        return Err(format!("invalid team name '{name}': use lowercase letters, digits and . _ -"));
+    }
+    Ok(())
+}
+
+pub async fn list_teams(db: &Db) -> Result<Vec<Team>> {
+    Ok(sqlx::query_as::<_, Team>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TEAM_COLS}, (SELECT COUNT(*) FROM team_members m WHERE m.team_id = teams.id) AS members
+         FROM teams ORDER BY name"
+    )))
+    .fetch_all(db)
+    .await?)
+}
+
+pub async fn get_team(db: &Db, id: i64) -> Result<Option<Team>> {
+    Ok(sqlx::query_as::<_, Team>(sqlx::AssertSqlSafe(format!("SELECT {TEAM_COLS} FROM teams WHERE id = ?")))
+        .bind(id)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn team_by_name(db: &Db, name: &str) -> Result<Option<Team>> {
+    Ok(sqlx::query_as::<_, Team>(sqlx::AssertSqlSafe(format!("SELECT {TEAM_COLS} FROM teams WHERE name = ?")))
+        .bind(name)
+        .fetch_optional(db)
+        .await?)
+}
+
+fn json_list(v: &Option<Vec<String>>) -> Option<String> {
+    v.as_ref().map(|v| serde_json::to_string(v).unwrap_or_default())
+}
+
+/// Create a team from a validated policy (see `TokenSpec::validate_team`).
+pub async fn create_team(db: &Db, name: &str, description: &str, spec: &crate::scope::TokenSpec) -> Result<i64> {
+    if team_by_name(db, name).await?.is_some() {
+        anyhow::bail!("team '{name}' already exists");
+    }
+    let r: (i64,) = sqlx::query_as(
+        "INSERT INTO teams (name, description, profiles, name_patterns, max_days, created_at)
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(description)
+    .bind(json_list(&spec.profiles))
+    .bind(json_list(&spec.name_patterns).unwrap_or_else(|| "[]".into()))
+    .bind(spec.max_days.map(i64::from))
+    .bind(now())
+    .fetch_one(db)
+    .await?;
+    Ok(r.0)
+}
+
+pub async fn update_team(db: &Db, id: i64, description: &str, spec: &crate::scope::TokenSpec) -> Result<()> {
+    sqlx::query("UPDATE teams SET description = ?, profiles = ?, name_patterns = ?, max_days = ? WHERE id = ?")
+        .bind(description)
+        .bind(json_list(&spec.profiles))
+        .bind(json_list(&spec.name_patterns).unwrap_or_else(|| "[]".into()))
+        .bind(spec.max_days.map(i64::from))
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Delete a team. Its members, tokens and EAB keys go with it, and its ACME accounts are
+/// deactivated in the same transaction. Returns the name and the deactivated account ids.
+pub async fn delete_team(db: &Db, id: i64) -> Result<Option<(String, Vec<i64>)>> {
+    let mut tx = db.begin().await?;
+    let accounts: Vec<(i64,)> = sqlx::query_as(
+        "UPDATE acme_accounts SET status = 'deactivated' WHERE team_id = ? AND status = 'valid' RETURNING id",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let r: Option<(String,)> =
+        sqlx::query_as("DELETE FROM teams WHERE id = ? RETURNING name").bind(id).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(r.map(|r| (r.0, accounts.into_iter().map(|a| a.0).collect())))
+}
+
+/// A user's team and role.
+#[derive(Debug, Clone, FromRow)]
+pub struct Membership {
+    #[sqlx(flatten)]
+    pub team: Team,
+    pub role: String,
+}
+
+pub async fn memberships(db: &Db, user_id: i64) -> Result<Vec<Membership>> {
+    Ok(sqlx::query_as::<_, Membership>(
+        "SELECT t.id, t.name, t.description, t.profiles, t.name_patterns, t.max_days, t.created_at, m.role
+         FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.user_id = ? ORDER BY t.name",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await?)
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Member {
+    pub user_id: i64,
+    pub username: String,
+    pub role: String,
+    pub disabled: bool,
+    pub added_at: i64,
+}
+
+pub async fn team_members(db: &Db, team_id: i64) -> Result<Vec<Member>> {
+    Ok(sqlx::query_as::<_, Member>(
+        "SELECT m.user_id, u.username, m.role, u.disabled, m.added_at
+         FROM team_members m JOIN users u ON u.id = m.user_id WHERE m.team_id = ? ORDER BY u.username",
+    )
+    .bind(team_id)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Add a member or change their role; returns the previous role.
+pub async fn set_member(db: &Db, team_id: i64, user_id: i64, role: &str) -> Result<Option<String>> {
+    let prev: Option<(String,)> = sqlx::query_as("SELECT role FROM team_members WHERE team_id = ? AND user_id = ?")
+        .bind(team_id)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?;
+    sqlx::query(
+        "INSERT INTO team_members (team_id, user_id, role, added_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(team_id, user_id) DO UPDATE SET role = excluded.role",
+    )
+    .bind(team_id)
+    .bind(user_id)
+    .bind(role)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(prev.map(|p| p.0))
+}
+
+pub async fn remove_member(db: &Db, team_id: i64, user_id: i64) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM team_members WHERE team_id = ? AND user_id = ?")
+        .bind(team_id)
+        .bind(user_id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+// ---------------------------------------------------------------- notifications
+
+/// Where a team wants its notifications.
+#[derive(Debug, Clone, FromRow, Serialize, Default)]
+pub struct TeamNotify {
+    pub team_id: i64,
+    pub notify_emails: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_kind: String,
+    pub notify_endpoints: bool,
+}
+
+impl TeamNotify {
+    pub fn emails(&self) -> Vec<String> {
+        self.notify_emails.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+    }
+    pub fn is_configured(&self) -> bool {
+        !self.emails().is_empty() || self.webhook_url.is_some()
+    }
+}
+
+const NOTIFY_COLS: &str = "id AS team_id, notify_emails, webhook_url, webhook_kind, notify_endpoints";
+
+pub async fn team_notify(db: &Db, team_id: i64) -> Result<TeamNotify> {
+    Ok(sqlx::query_as::<_, TeamNotify>(sqlx::AssertSqlSafe(format!("SELECT {NOTIFY_COLS} FROM teams WHERE id = ?")))
+        .bind(team_id)
+        .fetch_optional(db)
+        .await?
+        .unwrap_or_default())
+}
+
+pub async fn all_team_notify(db: &Db) -> Result<Vec<TeamNotify>> {
+    Ok(sqlx::query_as::<_, TeamNotify>(sqlx::AssertSqlSafe(format!("SELECT {NOTIFY_COLS} FROM teams"))).fetch_all(db).await?)
+}
+
+pub async fn set_team_notify(
+    db: &Db,
+    team_id: i64,
+    emails: &[String],
+    webhook_url: Option<&str>,
+    webhook_kind: &str,
+    endpoints: bool,
+) -> Result<()> {
+    let emails = (!emails.is_empty()).then(|| serde_json::to_string(emails).unwrap_or_default());
+    sqlx::query(
+        "UPDATE teams SET notify_emails = ?, webhook_url = ?, webhook_kind = ?, notify_endpoints = ? WHERE id = ?",
+    )
+    .bind(emails)
+    .bind(webhook_url)
+    .bind(webhook_kind)
+    .bind(endpoints)
+    .bind(team_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// `(kind, subject, threshold)` already sent to this recipient over this channel.
+pub async fn was_sent(db: &Db, kind: &str, subject: &str, threshold: i64, team_id: i64, channel: &str) -> Result<bool> {
+    let r: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM notifications_sent WHERE kind = ? AND subject = ? AND threshold = ? AND team_id = ? AND channel = ?",
+    )
+    .bind(kind)
+    .bind(subject)
+    .bind(threshold)
+    .bind(team_id)
+    .bind(channel)
+    .fetch_optional(db)
+    .await?;
+    Ok(r.is_some())
+}
+
+/// Record a successful delivery of `(kind, subject, threshold)` items.
+pub async fn mark_sent(db: &Db, items: &[(&str, String, i64)], team_id: i64, channel: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    for (kind, subject, threshold) in items {
+        sqlx::query(
+            "INSERT OR IGNORE INTO notifications_sent (kind, subject, threshold, team_id, channel, sent_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(kind)
+        .bind(subject)
+        .bind(threshold)
+        .bind(team_id)
+        .bind(channel)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn meta_get(db: &Db, key: &str) -> Result<Option<String>> {
+    let r: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM meta WHERE key = ?").bind(key).fetch_optional(db).await?;
+    Ok(r.map(|r| r.0))
+}
+
+pub async fn meta_set(db: &Db, key: &str, value: &str) -> Result<()> {
+    sqlx::query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(key)
+        .bind(value)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn mem_db() -> Db {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON").execute(&pool).await.unwrap();
+        pool
+    }
+
+    /// Users that existed before teams keep full power.
+    #[tokio::test]
+    async fn teams_migration_makes_existing_users_admins() {
+        let db = mem_db().await;
+        let m = sqlx::migrate!("./migrations");
+        let pos = m.migrations.iter().position(|x| x.description.contains("teams")).unwrap();
+        for x in &m.migrations[..pos] {
+            sqlx::raw_sql(x.sql.clone()).execute(&db).await.unwrap();
+        }
+        upsert_user(&db, "old", "hash").await.unwrap();
+        for x in &m.migrations[pos..] {
+            sqlx::raw_sql(x.sql.clone()).execute(&db).await.unwrap();
+        }
+        let u = user_by_name(&db, "old").await.unwrap().unwrap();
+        assert!(u.is_admin && !u.disabled);
+        // New users are not.
+        create_user(&db, "new", "hash", false).await.unwrap();
+        assert!(!user_by_name(&db, "new").await.unwrap().unwrap().is_admin);
+    }
+
+    #[tokio::test]
+    async fn last_admin_stays() {
+        let db = mem_db().await;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let a = create_user(&db, "a", "h", true).await.unwrap();
+        let b = create_user(&db, "b", "h", false).await.unwrap();
+        assert!(create_user(&db, "a", "h", false).await.is_err());
+        // The only admin can be neither demoted nor disabled.
+        assert!(!set_user_admin(&db, a, false).await.unwrap());
+        assert!(!set_user_disabled(&db, a, true).await.unwrap());
+        // With a second admin, both work; a disabled admin doesn't count.
+        assert!(set_user_admin(&db, b, true).await.unwrap());
+        assert!(set_user_disabled(&db, b, true).await.unwrap());
+        assert!(!set_user_admin(&db, a, false).await.unwrap());
+        assert!(set_user_disabled(&db, b, false).await.unwrap());
+        assert!(set_user_admin(&db, a, false).await.unwrap());
+        assert!(set_user_disabled(&db, a, true).await.unwrap());
+        // Disabling ends sessions, and get_session ignores disabled users anyway.
+        create_session(&db, "t", b, "c", 60).await.unwrap();
+        assert!(get_session(&db, "t").await.unwrap().is_some());
+        assert!(set_user_admin(&db, a, true).await.unwrap());
+        sqlx::query("UPDATE users SET disabled = 0 WHERE id = ?").bind(a).execute(&db).await.unwrap();
+        assert!(set_user_disabled(&db, b, true).await.unwrap());
+        assert!(get_session(&db, "t").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn teams_and_members() {
+        let db = mem_db().await;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let spec = crate::scope::TokenSpec {
+            name_patterns: Some(vec!["*.payments.lan".into()]),
+            max_days: Some(90),
+            ..Default::default()
+        }
+        .validate_team()
+        .unwrap();
+        let t = create_team(&db, "payments", "", &spec).await.unwrap();
+        assert!(create_team(&db, "payments", "", &spec).await.is_err());
+        let u = create_user(&db, "alice", "h", false).await.unwrap();
+        assert_eq!(set_member(&db, t, u, "operator").await.unwrap(), None);
+        assert_eq!(set_member(&db, t, u, "admin").await.unwrap().as_deref(), Some("operator"));
+        let m = memberships(&db, u).await.unwrap();
+        assert_eq!((m[0].team.name.as_str(), m[0].role.as_str()), ("payments", "admin"));
+        assert_eq!(m[0].team.summary(), "names: *.payments.lan · ≤ 90 days");
+        assert_eq!(list_teams(&db).await.unwrap()[0].members, 1);
+        assert!(sqlx::query("UPDATE team_members SET role = 'owner'").execute(&db).await.is_err());
+        // Deleting the team removes its memberships and tokens.
+        create_token(&db, "ci", "hash1", "p", &crate::scope::TokenSpec::default(), Some(t), "web:x").await.unwrap();
+        assert!(
+            create_token(&db, "ci", "hash2", "p", &crate::scope::TokenSpec::default(), Some(t), "web:x").await.is_err()
+        );
+        create_token(&db, "ci", "hash3", "p", &crate::scope::TokenSpec::default(), None, "cli").await.unwrap();
+        assert_eq!(list_tokens(&db, Some(&[t])).await.unwrap()[0].display_name(), "payments/ci");
+        assert_eq!(list_tokens(&db, None).await.unwrap().len(), 2);
+        assert_eq!(delete_team(&db, t).await.unwrap().map(|x| x.0).as_deref(), Some("payments"));
+        assert_eq!(list_tokens(&db, None).await.unwrap().len(), 1);
+        assert!(memberships(&db, u).await.unwrap().is_empty());
+        // Teams need names.
+        assert!(crate::scope::TokenSpec::default().validate_team().is_err());
+    }
+}

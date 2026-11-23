@@ -1,0 +1,915 @@
+//! notario-server: the central Notario CA server.
+
+mod acme;
+mod api;
+mod audit;
+mod authz;
+mod clientip;
+mod config;
+mod crypto;
+mod db;
+mod error;
+mod jobs;
+mod notify;
+mod paths;
+mod public;
+mod ratelimit;
+mod scanner;
+mod scope;
+mod signer;
+mod state;
+mod tls;
+mod web;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use config::Config;
+use notario_core::{CertificateAuthority, KeyAlgorithm, Subject, inspect, keys};
+use paths::{DataDir, write_private};
+use state::{AppState, Inner};
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "notario-server",
+    version,
+    about = "Notario, the central homelab CA: web UI, REST API, ACME, trust installers"
+)]
+struct Cli {
+    /// Data directory (config, database, intermediate key).
+    #[arg(long, global = true, env = "NOTARIO_DATA_DIR", default_value = "/var/lib/notario")]
+    data_dir: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the data directory, the intermediate key and its CSR (step 1 of the bootstrap).
+    Init {
+        /// DNS name clients use for this server, e.g. ca.lan
+        #[arg(long)]
+        hostname: String,
+        /// Extra names or IPs for the server's HTTPS certificate.
+        #[arg(long = "extra-name")]
+        extra_names: Vec<String>,
+        /// Common name of the intermediate CA.
+        #[arg(long, default_value = "Homelab Intermediate CA")]
+        ca_name: String,
+        #[arg(long, default_value = "Homelab")]
+        org: String,
+        #[arg(long, default_value = "admin")]
+        admin_user: String,
+        #[arg(long, default_value = "0.0.0.0:80")]
+        http_listen: String,
+        #[arg(long, default_value = "0.0.0.0:443")]
+        https_listen: String,
+        /// Encrypt the intermediate key with a passphrase (prompted; at runtime read from
+        /// NOTARIO_KEY_PASSPHRASE, NOTARIO_KEY_PASSPHRASE_FILE or the systemd credential notario-key-passphrase).
+        #[arg(long)]
+        encrypt_key: bool,
+    },
+    /// Import the intermediate certificate signed by the offline root (step 2 of the bootstrap).
+    ImportIntermediate {
+        /// Intermediate certificate (PEM) produced by `notario root sign-intermediate`.
+        #[arg(long)]
+        cert: PathBuf,
+        /// Root CA certificate (PEM).
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Run the server.
+    Serve,
+    /// Show CA status, fingerprints and URLs.
+    Status,
+    /// Manage web UI users.
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
+    /// Manage teams: their names, profiles, validity and members.
+    Team {
+        #[command(subcommand)]
+        cmd: TeamCmd,
+    },
+    /// Create an API token and print it.
+    Token {
+        name: String,
+        /// Scopes: read, issue, revoke, keys, audit (comma-separated). Default: everything.
+        #[arg(long, value_delimiter = ',', default_value = "*")]
+        scope: Vec<String>,
+        /// Allowed names, e.g. '*.k8s.lan', nas.lan, 10.0.5.0/24 (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',')]
+        names: Vec<String>,
+        /// Allowed profiles: tls-server, tls-client, code-signing.
+        #[arg(long, value_delimiter = ',')]
+        profile: Vec<String>,
+        /// Maximum certificate validity in days.
+        #[arg(long)]
+        max_days: Option<u32>,
+        /// Token expiry: never, 30d, 12h, 1y or YYYY-MM-DD.
+        #[arg(long, default_value = "never")]
+        expires: String,
+        /// Make it a team token: limited to the team's names, profiles and validity too.
+        #[arg(long)]
+        team: Option<String>,
+    },
+    /// Create an ACME External Account Binding key and print it.
+    Eab {
+        label: String,
+        /// Bind accounts registered with this key to a team (its names, profiles, validity).
+        #[arg(long)]
+        team: Option<String>,
+    },
+    /// Expiry and endpoint notifications.
+    Notify {
+        #[command(subcommand)]
+        cmd: NotifyCmd,
+    },
+    /// Write a .tar.gz backup of the data directory (consistent database snapshot included).
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// Create a user or set its password (read from stdin with --password-stdin, otherwise prompted).
+    /// New users created this way are not administrators.
+    SetPassword {
+        name: String,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Create a user. Prints a random password unless --password-stdin is given.
+    Add {
+        name: String,
+        /// Make the user a global administrator.
+        #[arg(long)]
+        admin: bool,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Disable a user and end their sessions.
+    Disable { name: String },
+    /// Enable a disabled user.
+    Enable { name: String },
+    /// Make a user a global administrator (or remove it with --off).
+    SetAdmin {
+        name: String,
+        #[arg(long)]
+        off: bool,
+    },
+    /// List users, their teams and roles.
+    List,
+}
+
+#[derive(Subcommand)]
+enum NotifyCmd {
+    /// Send what is due now (the server does this daily when notify.enabled is set).
+    Run {
+        /// Only show what would be sent.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Send a test message to a team's channels, or to the administrators'.
+    Test {
+        #[arg(long)]
+        team: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// Create a team.
+    Create {
+        name: String,
+        /// Names the team owns and may issue for, e.g. '*.payments.lan', 10.20.0.0/16 (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',', required = true)]
+        names: Vec<String>,
+        /// Allowed profiles: tls-server, tls-client, code-signing (default: any).
+        #[arg(long, value_delimiter = ',')]
+        profile: Vec<String>,
+        /// Maximum certificate validity in days.
+        #[arg(long)]
+        max_days: Option<u32>,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Change a team's names, profiles, validity or description (only what is given).
+    Update {
+        name: String,
+        #[arg(long, value_delimiter = ',')]
+        names: Option<Vec<String>>,
+        /// Allowed profiles; `any` removes the restriction.
+        #[arg(long, value_delimiter = ',')]
+        profile: Option<Vec<String>>,
+        /// Maximum validity in days; 0 removes the limit.
+        #[arg(long)]
+        max_days: Option<u32>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List teams.
+    List,
+    /// Delete a team (its members lose access; certificates stay).
+    Delete { name: String },
+    /// Add a user to a team, or change their role.
+    AddMember {
+        team: String,
+        user: String,
+        /// viewer, operator or admin.
+        #[arg(long, default_value = "operator")]
+        role: String,
+    },
+    /// Remove a user from a team.
+    RemoveMember { team: String, user: String },
+    /// Set where a team's notifications go (replaces the previous settings).
+    Notify {
+        team: String,
+        /// Email addresses (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',')]
+        email: Vec<String>,
+        /// Webhook URL (its host must be in notify.webhook_allowed_hosts).
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Webhook format: json, slack or teams.
+        #[arg(long, default_value = "json")]
+        kind: String,
+        /// Don't announce endpoints that need attention.
+        #[arg(long)]
+        no_endpoints: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    // Logs go to stderr: stdout is reserved for command output such as new tokens and EAB keys.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("NOTARIO_LOG")
+                .unwrap_or_else(|_| "info,sqlx=warn,hickory=warn".into()),
+        )
+        .init();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+    let data = DataDir(cli.data_dir.clone());
+    let rt = tokio::runtime::Runtime::new()?;
+    match cli.cmd {
+        Cmd::Init { hostname, extra_names, ca_name, org, admin_user, http_listen, https_listen, encrypt_key } => rt
+            .block_on(init(
+                &data,
+                hostname,
+                extra_names,
+                ca_name,
+                org,
+                admin_user,
+                http_listen,
+                https_listen,
+                encrypt_key,
+            )),
+        Cmd::ImportIntermediate { cert, root } => import_intermediate(&data, &cert, &root),
+        Cmd::Serve => rt.block_on(serve(data)),
+        Cmd::Status => rt.block_on(status(&data)),
+        Cmd::User { cmd: UserCmd::SetPassword { name, password_stdin } } => {
+            rt.block_on(set_password(&data, &name, password_stdin))
+        }
+        Cmd::User { cmd } => rt.block_on(user_cmd(&data, cmd)),
+        Cmd::Team { cmd: TeamCmd::Notify { team, email, webhook, kind, no_endpoints } } => rt.block_on(async {
+            let s = load_state(&data).await?;
+            let t = db::team_by_name(&s.db, &team).await?.ok_or_else(|| anyhow::anyhow!("no team named '{team}'"))?;
+            let webhook = webhook.filter(|w| !w.trim().is_empty());
+            notify::configure_team(&s, &t, &email, webhook.as_deref(), &kind, !no_endpoints)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let detail = serde_json::json!({ "emails": email, "webhook": webhook.is_some(), "kind": kind, "endpoints": !no_endpoints });
+            cli_audit(&s.db, "team.notify", &t.name, detail).await;
+            println!("Notifications for team {} updated.", t.name);
+            Ok(())
+        }),
+        Cmd::Team { cmd } => rt.block_on(team_cmd(&data, cmd)),
+        Cmd::Notify { cmd } => rt.block_on(async {
+            let s = load_state(&data).await?;
+            match cmd {
+                NotifyCmd::Run { dry_run } => {
+                    let report = notify::run(&s, dry_run).await?;
+                    if report.is_empty() {
+                        println!("Nothing to send.");
+                    }
+                    let mut failed = 0;
+                    for d in &report {
+                        let status = match &d.result {
+                            None => "would send".to_string(),
+                            Some(Ok(())) => "sent".to_string(),
+                            Some(Err(e)) => {
+                                failed += 1;
+                                format!("FAILED: {e}")
+                            }
+                        };
+                        println!(
+                            "{}: {} certificate(s), {} endpoint(s) by {}: {status}",
+                            d.audience, d.certs, d.endpoints, d.channel
+                        );
+                    }
+                    if failed > 0 {
+                        bail!("{failed} notification(s) failed; they are retried on the next run");
+                    }
+                }
+                NotifyCmd::Test { team } => {
+                    let t = match team {
+                        Some(n) => {
+                            Some(db::team_by_name(&s.db, &n).await?.ok_or_else(|| anyhow::anyhow!("no team named '{n}'"))?)
+                        }
+                        None => None,
+                    };
+                    let mut failed = false;
+                    for (ch, r) in notify::send_test(&s, t.as_ref(), &audit::Actor::cli()).await? {
+                        match r {
+                            Ok(()) => println!("{ch}: sent"),
+                            Err(e) => {
+                                failed = true;
+                                println!("{ch}: FAILED: {e}")
+                            }
+                        }
+                    }
+                    if failed {
+                        bail!("test notification failed");
+                    }
+                }
+            }
+            Ok(())
+        }),
+        Cmd::Token { name, scope, names, profile, max_days, expires, team } => rt.block_on(async {
+            let spec = scope::TokenSpec {
+                scopes: scope,
+                profiles: Some(profile),
+                name_patterns: Some(names),
+                max_days,
+                expires_at: scope::parse_expiry(&expires, db::now()).map_err(anyhow::Error::msg)?,
+            }
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+            let s = load_state(&data).await?;
+            let team = match team {
+                Some(t) => Some(db::team_by_name(&s.db, &t).await?.ok_or_else(|| anyhow::anyhow!("no team named '{t}'"))?),
+                None => None,
+            };
+            if let Some(t) = &team {
+                web::check_team_token(&spec, t).map_err(anyhow::Error::msg)?;
+            }
+            let token = web::new_api_token(&s, &name, &spec, team.as_ref().map(|t| t.id), "cli").await?;
+            let shown = team.as_ref().map(|t| format!("{}/{name}", t.name)).unwrap_or(name);
+            audit::record(
+                &s.db,
+                &audit::Actor::cli(),
+                "token.create",
+                Some(&shown),
+                audit::Outcome::Ok,
+                web::token_detail(&spec),
+            )
+            .await;
+            eprintln!("Token '{shown}': {}", spec.summary());
+            println!("{token}");
+            Ok(())
+        }),
+        Cmd::Eab { label, team } => rt.block_on(async {
+            let s = load_state(&data).await?;
+            let team = match team {
+                Some(t) => Some(db::team_by_name(&s.db, &t).await?.ok_or_else(|| anyhow::anyhow!("no team named '{t}'"))?),
+                None => None,
+            };
+            let (kid, key) = acme::create_eab(&s, &label, team.as_ref().map(|t| t.id)).await?;
+            audit::record(
+                &s.db,
+                &audit::Actor::cli(),
+                "eab.create",
+                Some(&kid),
+                audit::Outcome::Ok,
+                serde_json::json!({ "label": label, "team": team.as_ref().map(|t| &t.name) }),
+            )
+            .await;
+            println!("EAB key id:   {kid}\nEAB HMAC key: {key}\nDirectory:    {}/acme/directory", s.cfg.https_base());
+            Ok(())
+        }),
+        Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn init(
+    data: &DataDir,
+    hostname: String,
+    extra_names: Vec<String>,
+    ca_name: String,
+    org: String,
+    admin_user: String,
+    http_listen: String,
+    https_listen: String,
+    encrypt_key: bool,
+) -> Result<()> {
+    if data.intermediate_key().exists() {
+        bail!("{} already exists; refusing to overwrite an existing CA", data.intermediate_key().display());
+    }
+    notario_core::names::validate_dns_name(&hostname).context("invalid --hostname")?;
+    std::fs::create_dir_all(data.root())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data.root(), std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut cfg = Config::new(&hostname);
+    cfg.extra_names = extra_names;
+    cfg.http_listen = http_listen;
+    cfg.https_listen = https_listen;
+    cfg.save(&data.config())?;
+
+    write_private(&data.master_key(), hex::encode(crypto::random_bytes::<32>()).as_bytes())?;
+
+    let key = KeyAlgorithm::EcdsaP384.generate()?;
+    let subject = Subject { common_name: ca_name.clone(), organization: Some(org), ..Default::default() };
+    let csr = notario_core::ca::create_ca_csr(&subject, &key)?;
+    let key_pem = if encrypt_key {
+        let p1 = rpassword::prompt_password("Passphrase for the intermediate key: ")?;
+        let p2 = rpassword::prompt_password("Repeat passphrase: ")?;
+        if p1 != p2 || p1.len() < 8 {
+            bail!("passphrases differ or are shorter than 8 characters");
+        }
+        keys::encrypt_pem(&key, &p1)?
+    } else {
+        key.serialize_pem()
+    };
+    write_private(&data.intermediate_key(), key_pem.as_bytes())?;
+    std::fs::write(data.intermediate_csr(), &csr)?;
+
+    let db = db::open(&data.db()).await?;
+    let password = crypto::random_token(15);
+    db::create_user(&db, &admin_user, &crypto::hash_password(&password)?, true).await?;
+
+    println!(
+        "Initialised {dir}\n\n\
+         Web UI login: {admin_user} / {password}\n\
+         (change it under Settings, or with `notario-server user set-password {admin_user}`)\n\n\
+         Next steps:\n\
+         1. Copy {csr} to the offline machine that holds the root CA and sign it:\n\
+              notario root sign-intermediate --root-dir ./root --csr intermediate.csr --out intermediate.crt\n\
+         2. Bring intermediate.crt and root.crt back and import them:\n\
+              notario-server --data-dir {dir} import-intermediate --cert intermediate.crt --root root.crt\n\
+         3. Start the server:\n\
+              notario-server --data-dir {dir} serve\n",
+        dir = data.root().display(),
+        csr = data.intermediate_csr().display(),
+    );
+    Ok(())
+}
+
+fn read_passphrase() -> Result<String> {
+    if let Ok(p) = std::env::var("NOTARIO_KEY_PASSPHRASE") {
+        return Ok(p);
+    }
+    let file = std::env::var("NOTARIO_KEY_PASSPHRASE_FILE").map(PathBuf::from).ok().or_else(|| {
+        std::env::var("CREDENTIALS_DIRECTORY").ok().map(|d| PathBuf::from(d).join("notario-key-passphrase"))
+    });
+    if let Some(f) = file.filter(|f| f.exists()) {
+        return Ok(std::fs::read_to_string(&f)?.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if atty_stdin() {
+        return Ok(rpassword::prompt_password("Intermediate key passphrase: ")?);
+    }
+    bail!(
+        "the intermediate key is encrypted: set NOTARIO_KEY_PASSPHRASE, NOTARIO_KEY_PASSPHRASE_FILE or the systemd credential notario-key-passphrase"
+    )
+}
+
+fn atty_stdin() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
+
+fn load_intermediate_key(data: &DataDir) -> Result<notario_core::KeyPair> {
+    let pem = std::fs::read_to_string(data.intermediate_key())
+        .with_context(|| format!("reading {} (did you run `init`?)", data.intermediate_key().display()))?;
+    if keys::is_encrypted_pem(&pem) {
+        Ok(keys::decrypt_pem(&pem, &read_passphrase()?)?)
+    } else {
+        Ok(keys::load_pem(&pem)?)
+    }
+}
+
+fn import_intermediate(data: &DataDir, cert: &std::path::Path, root: &std::path::Path) -> Result<()> {
+    let cert_pem = std::fs::read_to_string(cert)?;
+    let root_pem = std::fs::read_to_string(root)?;
+    let int_der = inspect::pem_bundle_to_ders(&cert_pem)?.remove(0);
+    let root_der = inspect::pem_bundle_to_ders(&root_pem)?.remove(0);
+    inspect::verify_signed_by(&root_der, &root_der).context("root certificate is not a self-signed CA")?;
+    inspect::verify_signed_by(&int_der, &root_der).context("intermediate is not signed by this root")?;
+    let key = load_intermediate_key(data)?;
+    let ca = CertificateAuthority::new(&notario_core::export::cert_pem(&int_der), key)
+        .context("intermediate certificate does not match the key created by `init`")?;
+    std::fs::write(data.intermediate_cert(), notario_core::export::cert_pem(&int_der))?;
+    std::fs::write(data.root_cert(), notario_core::export::cert_pem(&root_der))?;
+    let root = inspect::parse_der(&root_der)?;
+    println!(
+        "Imported intermediate '{}' (valid until {}), signed by root '{}'.\nRoot SHA-256: {}\nStart the server with: notario-server --data-dir {} serve",
+        ca.info().subject,
+        db::fmt_date(ca.info().not_after.unix_timestamp()),
+        root.subject,
+        root.sha256,
+        data.root().display()
+    );
+    Ok(())
+}
+
+async fn load_state(data: &DataDir) -> Result<AppState> {
+    let cfg = Config::load(&data.config())?;
+    if !data.intermediate_cert().exists() {
+        bail!(
+            "no intermediate certificate yet: sign {} with the offline root and run `notario-server import-intermediate`",
+            data.intermediate_csr().display()
+        );
+    }
+    let key = load_intermediate_key(data)?;
+    let ca = CertificateAuthority::new(&std::fs::read_to_string(data.intermediate_cert())?, key)?;
+    let root_pem = std::fs::read_to_string(data.root_cert())?;
+    let root_der = inspect::pem_bundle_to_ders(&root_pem)?.remove(0);
+    inspect::verify_signed_by(ca.cert_der(), &root_der).context("intermediate is not signed by root.crt")?;
+    let master_hex = std::fs::read_to_string(data.master_key()).context("reading master.key")?;
+    let master: [u8; 32] =
+        hex::decode(master_hex.trim())?.try_into().map_err(|_| anyhow::anyhow!("master.key must be 32 bytes hex"))?;
+    let db = db::open(&data.db()).await?;
+    let acme = acme::AcmeState::new(&cfg.acme)?;
+    Ok(AppState(Arc::new(Inner {
+        cfg,
+        data: data.clone(),
+        db,
+        ca,
+        root_pem: notario_core::export::cert_pem(&root_der),
+        root_der,
+        vault: crypto::KeyVault::new(&master),
+        crl_lock: tokio::sync::Mutex::new(()),
+        scan_lock: tokio::sync::Mutex::new(()),
+        acme,
+        login_limiter: ratelimit::LoginLimiter::default(),
+        tls: std::sync::OnceLock::new(),
+    })))
+}
+
+async fn status(data: &DataDir) -> Result<()> {
+    let s = load_state(data).await?;
+    let root = inspect::parse_der(&s.root_der)?;
+    let int = s.ca.info();
+    let st = db::stats(&s.db).await?;
+    println!(
+        "Root CA:        {}\n  expires       {}\n  SHA-256       {}\n  SHA-1         {}",
+        root.subject,
+        db::fmt_date(root.not_after.unix_timestamp()),
+        root.sha256,
+        s.root_thumbprint()
+    );
+    println!(
+        "Intermediate:   {}\n  expires       {}\n  SHA-256       {}",
+        int.subject,
+        db::fmt_date(int.not_after.unix_timestamp()),
+        int.sha256
+    );
+    println!(
+        "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
+        st.active, st.expiring, st.expired, st.revoked
+    );
+    println!(
+        "Web UI / API:   {}/\nACME:           {}/acme/directory\nInstallers:     {}/install",
+        s.cfg.https_base(),
+        s.cfg.https_base(),
+        s.cfg.http_base()
+    );
+    Ok(())
+}
+
+fn read_password_stdin() -> Result<String> {
+    let mut s = String::new();
+    std::io::stdin().read_to_string(&mut s)?;
+    let p = s.trim_end_matches(['\r', '\n']).to_string();
+    if p.chars().count() < 10 {
+        bail!("use at least 10 characters");
+    }
+    Ok(p)
+}
+
+async fn cli_audit(db: &db::Db, action: &str, target: &str, detail: serde_json::Value) {
+    audit::record(db, &audit::Actor::cli(), action, Some(target), audit::Outcome::Ok, detail).await;
+}
+
+async fn user_cmd(data: &DataDir, cmd: UserCmd) -> Result<()> {
+    let db = db::open(&data.db()).await?;
+    let user = |name: String| {
+        let db = db.clone();
+        async move { db::user_by_name(&db, &name).await?.ok_or_else(|| anyhow::anyhow!("no user named '{name}'")) }
+    };
+    match cmd {
+        UserCmd::SetPassword { .. } => unreachable!("handled in main"),
+        UserCmd::Add { name, admin, password_stdin } => {
+            db::validate_username(&name).map_err(anyhow::Error::msg)?;
+            let password = if password_stdin { read_password_stdin()? } else { crypto::random_token(15) };
+            db::create_user(&db, &name, &crypto::hash_password(&password)?, admin).await?;
+            cli_audit(&db, "user.create", &name, serde_json::json!({ "admin": admin })).await;
+            if password_stdin {
+                println!("User {name} created{}.", if admin { " (administrator)" } else { "" });
+            } else {
+                eprintln!("User {name} created{}. Password:", if admin { " (administrator)" } else { "" });
+                println!("{password}");
+            }
+        }
+        UserCmd::Disable { name } => {
+            let u = user(name).await?;
+            if !db::set_user_disabled(&db, u.id, true).await? {
+                bail!("{} is the last enabled administrator and cannot be disabled", u.username);
+            }
+            cli_audit(&db, "user.disable", &u.username, serde_json::json!({})).await;
+            println!("User {} disabled; their sessions were ended.", u.username);
+        }
+        UserCmd::Enable { name } => {
+            let u = user(name).await?;
+            db::set_user_disabled(&db, u.id, false).await?;
+            cli_audit(&db, "user.enable", &u.username, serde_json::json!({})).await;
+            println!("User {} enabled.", u.username);
+        }
+        UserCmd::SetAdmin { name, off } => {
+            let u = user(name).await?;
+            if !db::set_user_admin(&db, u.id, !off).await? {
+                bail!("{} is the last enabled administrator and must stay one", u.username);
+            }
+            cli_audit(&db, "user.admin", &u.username, serde_json::json!({ "admin": !off })).await;
+            println!("{} is {} an administrator.", u.username, if off { "no longer" } else { "now" });
+        }
+        UserCmd::List => {
+            for u in db::list_users(&db).await? {
+                let teams = db::memberships(&db, u.id)
+                    .await?
+                    .iter()
+                    .map(|m| format!("{}:{}", m.team.name, m.role))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let flags = [(u.is_admin, "admin"), (u.disabled, "disabled")]
+                    .iter()
+                    .filter(|f| f.0)
+                    .map(|f| f.1)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("{:<24} {:<16} {}", u.username, if flags.is_empty() { "-" } else { &flags }, teams);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
+    let db = db::open(&data.db()).await?;
+    let team = |name: String| {
+        let db = db.clone();
+        async move { db::team_by_name(&db, &name).await?.ok_or_else(|| anyhow::anyhow!("no team named '{name}'")) }
+    };
+    match cmd {
+        TeamCmd::Create { name, names, profile, max_days, description } => {
+            db::validate_team_name(&name).map_err(anyhow::Error::msg)?;
+            let spec = scope::TokenSpec {
+                scopes: vec![],
+                profiles: Some(profile),
+                name_patterns: Some(names),
+                max_days,
+                expires_at: None,
+            }
+            .validate_team()
+            .map_err(anyhow::Error::msg)?;
+            db::create_team(&db, &name, &description, &spec).await?;
+            cli_audit(&db, "team.create", &name, serde_json::json!({ "policy": spec.limits() })).await;
+            println!("Team {name} created: {}", spec.limits().unwrap_or_default());
+        }
+        TeamCmd::Update { name, names, profile, max_days, description } => {
+            let t = team(name).await?;
+            let old = t.spec(&["*"]);
+            let profiles = match profile {
+                Some(p) if p.iter().any(|x| x == "any") => None,
+                Some(p) => Some(p),
+                None => old.profiles.clone(),
+            };
+            let spec = scope::TokenSpec {
+                scopes: vec![],
+                profiles,
+                name_patterns: names.or(old.name_patterns.clone()),
+                max_days: match max_days {
+                    Some(0) => None,
+                    Some(d) => Some(d),
+                    None => old.max_days,
+                },
+                expires_at: None,
+            }
+            .validate_team()
+            .map_err(anyhow::Error::msg)?;
+            db::update_team(&db, t.id, description.as_deref().unwrap_or(&t.description), &spec).await?;
+            cli_audit(
+                &db,
+                "team.update",
+                &t.name,
+                serde_json::json!({ "before": t.summary(), "policy": spec.limits() }),
+            )
+            .await;
+            println!("Team {} updated: {}", t.name, spec.limits().unwrap_or_default());
+        }
+        TeamCmd::List => {
+            for t in db::list_teams(&db).await? {
+                println!("{:<20} {:>3} members  {}", t.name, t.members, t.summary());
+            }
+        }
+        TeamCmd::Delete { name } => {
+            let t = team(name).await?;
+            let (_, accounts) = db::delete_team(&db, t.id).await?.unwrap_or_default();
+            cli_audit(&db, "team.delete", &t.name, serde_json::json!({})).await;
+            for id in accounts {
+                cli_audit(
+                    &db,
+                    "acme.account.deactivate",
+                    &id.to_string(),
+                    serde_json::json!({ "team_deleted": t.name }),
+                )
+                .await;
+            }
+            println!("Team {} deleted.", t.name);
+        }
+        TeamCmd::AddMember { team: tname, user, role } => {
+            let t = team(tname).await?;
+            let role: authz::Role = role.parse().map_err(anyhow::Error::msg)?;
+            let u = db::user_by_name(&db, &user).await?.ok_or_else(|| anyhow::anyhow!("no user named '{user}'"))?;
+            let prev = db::set_member(&db, t.id, u.id, role.as_str()).await?;
+            let action = if prev.is_some() { "team.member.update" } else { "team.member.add" };
+            cli_audit(&db, action, &t.name, serde_json::json!({ "user": u.username, "role": role.as_str() })).await;
+            println!("{} is {} in team {}.", u.username, role.as_str(), t.name);
+        }
+        TeamCmd::Notify { .. } => unreachable!("handled in main"),
+        TeamCmd::RemoveMember { team: tname, user } => {
+            let t = team(tname).await?;
+            let u = db::user_by_name(&db, &user).await?.ok_or_else(|| anyhow::anyhow!("no user named '{user}'"))?;
+            if !db::remove_member(&db, t.id, u.id).await? {
+                bail!("{} is not in team {}", u.username, t.name);
+            }
+            cli_audit(&db, "team.member.remove", &t.name, serde_json::json!({ "user": u.username })).await;
+            println!("{} removed from team {}.", u.username, t.name);
+        }
+    }
+    Ok(())
+}
+
+async fn set_password(data: &DataDir, name: &str, stdin: bool) -> Result<()> {
+    let password = if stdin {
+        read_password_stdin()?
+    } else {
+        let p1 = rpassword::prompt_password(format!("New password for {name}: "))?;
+        let p2 = rpassword::prompt_password("Repeat: ")?;
+        if p1 != p2 {
+            bail!("passwords differ");
+        }
+        p1
+    };
+    if password.chars().count() < 10 {
+        bail!("use at least 10 characters");
+    }
+    let db = db::open(&data.db()).await?;
+    db::upsert_user(&db, name, &crypto::hash_password(&password)?).await?;
+    if let Some(u) = db::user_by_name(&db, name).await? {
+        db::delete_user_sessions(&db, u.id).await?;
+    }
+    audit::record(
+        &db,
+        &audit::Actor::cli(),
+        "auth.password_change",
+        Some(name),
+        audit::Outcome::Ok,
+        serde_json::json!({}),
+    )
+    .await;
+    println!("Password set for {name}.");
+    Ok(())
+}
+
+async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
+    let snapshot = data.root().join(".backup-snapshot.db");
+    let _ = std::fs::remove_file(&snapshot);
+    let db = db::open(&data.db()).await?;
+    audit::record(
+        &db,
+        &audit::Actor::cli(),
+        "backup.create",
+        None,
+        audit::Outcome::Ok,
+        serde_json::json!({ "out": out.display().to_string() }),
+    )
+    .await;
+    sqlx::query("VACUUM INTO ?").bind(snapshot.display().to_string()).execute(&db).await?;
+    db.close().await;
+    let file = std::fs::File::create(out)?;
+    let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    for p in [
+        data.config(),
+        data.master_key(),
+        data.intermediate_key(),
+        data.intermediate_csr(),
+        data.intermediate_cert(),
+        data.root_cert(),
+    ] {
+        if p.exists() {
+            tar.append_path_with_name(&p, p.file_name().unwrap())?;
+        }
+    }
+    tar.append_path_with_name(&snapshot, "notario.db")?;
+    tar.into_inner()?.finish()?;
+    std::fs::remove_file(&snapshot)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
+    }
+    println!("Backup written to {} (contains the intermediate key and master key: keep it safe).", out.display());
+    Ok(())
+}
+
+async fn serve(data: DataDir) -> Result<()> {
+    let state = load_state(&data).await?;
+    tls::ensure_server_cert(&state).await?;
+    let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(data.tls_cert(), data.tls_key()).await?;
+    let _ = state.tls.set(tls_config.clone());
+    state.current_crl().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let http_addr: SocketAddr = state.cfg.http_listen.parse().context("invalid http_listen")?;
+    let https_addr: SocketAddr = state.cfg.https_listen.parse().context("invalid https_listen")?;
+    let https_base = state.cfg.https_base();
+
+    let trusted = clientip::Trusted::parse(&state.cfg.proxy.trusted).context("invalid proxy.trusted")?;
+
+    // Plain HTTP: CA files, CRL, installers, docs. Everything else goes to HTTPS.
+    let redirect_base = https_base.clone();
+    let http_app = public::router()
+        .fallback(move |uri: axum::http::Uri| {
+            let target = format!("{}{}", redirect_base, uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"));
+            async move { axum::response::Redirect::permanent(&target) }
+        })
+        .layer(axum::middleware::from_fn_with_state(trusted.clone(), clientip::client_ip_layer))
+        .with_state(state.clone());
+
+    let https_app = axum::Router::new()
+        .merge(public::router())
+        .merge(web::router())
+        .nest("/api/v1", api::router())
+        .nest("/acme", acme::router(state.clone()))
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(trusted.clone(), clientip::client_ip_layer))
+        .with_state(state.clone());
+
+    jobs::spawn(state.clone());
+
+    let handle = axum_server::Handle::new();
+    let h = handle.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutting down");
+        h.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+    });
+
+    tracing::info!("HTTP  on {http_addr} ({})", state.cfg.http_base());
+    tracing::info!("HTTPS on {https_addr} ({https_base})");
+    let http = axum_server::bind(http_addr)
+        .handle(handle.clone())
+        .serve(http_app.into_make_service_with_connect_info::<SocketAddr>());
+    let https_svc = https_app.into_make_service_with_connect_info::<SocketAddr>();
+    let https: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>> =
+        if state.cfg.proxy.https_proxy_protocol {
+            tracing::info!("HTTPS expects a PROXY protocol v1 header from {:?}", state.cfg.proxy.trusted);
+            let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
+                .acceptor(clientip::ProxyProtocolAcceptor { trusted: trusted.clone() });
+            Box::pin(axum_server::bind(https_addr).acceptor(acceptor).handle(handle).serve(https_svc))
+        } else {
+            Box::pin(axum_server::bind_rustls(https_addr, tls_config).handle(handle).serve(https_svc))
+        };
+    tokio::try_join!(http, https).context("server error (ports 80/443 need root or CAP_NET_BIND_SERVICE)")?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
+}

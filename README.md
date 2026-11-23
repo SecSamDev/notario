@@ -1,0 +1,379 @@
+# Notario
+
+Notario (Spanish for *notary*) is a small, self-hosted certificate authority for a homelab, written in Rust.
+It has not been independently audited: read [Security notes](#security-notes) and
+[SECURITY.md](SECURITY.md) before relying on it.
+
+- **Offline root CA.** Every laptop and PC trusts it. Its key never touches the network.
+- **Online intermediate CA** on a central server. It signs:
+  - TLS server certificates: the firewall, web apps, NAS, Proxmox, …
+  - TLS client certificates (mTLS).
+  - Code-signing certificates for EXEs, MSIs and PowerShell scripts.
+- **Web UI.** Issue, download (PEM, ZIP, PFX), renew and revoke certificates, and manage API
+  tokens and ACME keys.
+- **REST API** and the **`notario` CLI** for scripts and CI, with **scoped API tokens**: limit a
+  token to some actions (`read`, `issue`, `revoke`, `keys`, `audit`), profiles, names such as
+  `*.k8s.lan`, a maximum validity and an expiry date.
+- **Users, teams and roles.** Teams own the certificates for their names (`*.payments.lan`,
+  `10.20.0.0/16`); members are viewers, operators or team admins. Team tokens and team ACME keys
+  can never do more than their team. See [Users and teams](#users-and-teams).
+- **Expiry notifications.** A daily digest by email or webhook (JSON, Slack, Microsoft Teams) to
+  the team that owns each expiring certificate or failing endpoint.
+- **Audit log.** Issuance, renewal, revocation, key and PFX downloads, logins, users, teams,
+  tokens, EAB keys and ACME accounts, with actor and client IP. In the web UI (**Audit**, and a history on each
+  certificate), at `GET /api/v1/audit` and with `notario audit`.
+- **Endpoint scanner.** Connects to every name of the active TLS server certificates (plus
+  `host:port` entries you add) and reports what each one really serves: `outdated` when a renewed
+  certificate was never deployed, `foreign` for another CA's certificate, expiring, revoked,
+  name mismatches, unreachable hosts and missing intermediates.
+- **ACME server** (RFC 8555, http-01 + dns-01, External Account Binding). Caddy, Traefik,
+  certbot, acme.sh, lego, cert-manager and OPNsense renew on their own.
+- **Trust installers** for Linux and Windows, served by the server with the root fingerprint
+  pinned.
+- **Documentation pages** and a downloadable **Claude Code skill** (`/skill/notario.zip`),
+  generated from the same Markdown and filled in with this server's URLs and fingerprints.
+
+```
+ offline machine / USB                  central server (ca.lan)                    clients
+┌─────────────────────────┐ int.csr ┌──────────────────────────────────────┐
+│ notario root init       │◄────────│ notario-server init  (int key + CSR) │ :80  /ca/*.crt  /crl/*.crl
+│ notario root sign-int.. │────────►│ notario-server import-intermediate   │      /install/linux.sh|windows.ps1
+│ root.key (encrypted)    │ int.crt │ web UI │ REST API │ ACME │ CRL       │ :443 /  /api/v1  /acme/directory
+└─────────────────────────┘         └──────────────────────────────────────┘      /docs  /skill/notario.zip
+```
+
+## Crates
+
+| Crate | What |
+|---|---|
+| `crates/notario-core` | PKI engine: keys, profiles, issuance, CSR parsing, CRLs, PKCS#12 (rcgen + ring) |
+| `crates/notario-server` | `notario-server`: axum, SQLite, askama UI, REST API, ACME, installers, docs, skill |
+| `crates/notario` | `notario` CLI: offline root operations, API client, `trust install` |
+
+## Bootstrap
+
+### 1. Build
+
+```sh
+cargo build --release
+# binaries: target/release/{notario,notario-server}
+```
+
+### 2. Create the root, on an offline machine
+
+Use a machine without network access, and keep the `root/` directory on an encrypted USB
+stick (make two copies).
+
+```sh
+notario root init --dir ./root --cn "Homelab Root CA" --org Homelab
+# asks for a passphrase (≥ 12 chars); writes root/root.key (encrypted) and root/root.crt
+```
+
+### 3. Initialise the server
+
+```sh
+notario-server --data-dir /var/lib/notario init --hostname ca.lan --extra-name 10.0.0.2
+# prints the web UI admin password and writes intermediate.csr
+```
+
+Add `--encrypt-key` to protect the intermediate key with a passphrase. The server then reads
+the passphrase from `NOTARIO_KEY_PASSPHRASE`, `NOTARIO_KEY_PASSPHRASE_FILE` or the systemd
+credential `notario-key-passphrase`.
+
+### 4. Sign the intermediate, on the offline machine
+
+```sh
+notario root sign-intermediate --dir ./root --csr intermediate.csr --out intermediate.crt
+# optional name constraints: --permit-dns lan --permit-dns internal --permit-ip 10.0.0.0/8
+```
+
+### 5. Import it and start the server
+
+```sh
+notario-server --data-dir /var/lib/notario import-intermediate --cert intermediate.crt --root root.crt
+notario-server --data-dir /var/lib/notario serve
+```
+
+The server issues its own HTTPS certificate for `ca.lan` (+ extra names) and renews it.
+Point DNS for `ca.lan` at the server.
+
+### 6. Trust the root on every machine
+
+```sh
+curl -fsSL http://ca.lan/install/linux.sh | sudo sh            # Linux
+irm http://ca.lan/install/windows.ps1 | iex                     # Windows, elevated PowerShell
+```
+
+These scripts are fetched over plain HTTP because nothing is trusted yet. They refuse a root
+whose fingerprint differs from the one built into the script. For extra safety, compare the
+fingerprint against `notario-server status` on the server. The `/install` page also has
+manual downloads and the uninstall commands.
+
+### 7. Get certificates
+
+- **Web UI:** `https://ca.lan/certs/new`.
+- **CLI:**
+  ```sh
+  notario login --server https://ca.lan --token notario_…        # token from the "API tokens" page
+  notario issue wiki.lan --san 10.0.0.5 --out ./certs
+  notario issue "Homelab Code Signing" --profile code-signing --org Homelab --pfx-password … --out ./signing
+  ```
+- **ACME:** create an EAB key on the ACME page and use `https://ca.lan/acme/directory`. Recipes
+  for Caddy, Traefik, certbot, acme.sh, lego, OPNsense, pfSense and cert-manager are at
+  `https://ca.lan/docs/acme`.
+- **Claude Code skill:**
+  ```sh
+  curl -fsSL http://ca.lan/skill/notario.zip -o /tmp/s.zip && unzip -o /tmp/s.zip -d ~/.claude/skills/
+  ```
+
+## Deployment
+
+### Docker
+
+```sh
+mkdir -p deploy/data && sudo chown 10001 deploy/data
+docker compose -f deploy/docker-compose.yml run --rm notario init --hostname ca.lan
+# sign deploy/data/intermediate.csr offline, copy intermediate.crt + root.crt into deploy/data/, then:
+docker compose -f deploy/docker-compose.yml run --rm notario import-intermediate \
+  --cert /var/lib/notario/intermediate.crt --root /var/lib/notario/root.crt
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+The image also contains `notario` for Linux and Windows. They are offered at
+`https://ca.lan/install` → Tools.
+
+### systemd
+
+`deploy/notario-server.service` runs as an unprivileged `notario` user with
+`CAP_NET_BIND_SERVICE` and a strict sandbox.
+
+## Users and teams
+
+`notario-server init` creates the first user as an **administrator**. Administrators can do
+everything. Everyone else sees and acts only on the certificates of their teams.
+
+- **A team owns the certificates whose names all match its patterns**: the same rule as for
+  scoped tokens. `*.payments.lan` covers every name below `payments.lan`, `pay-db.lan` one name,
+  `10.20.0.0/16` a range of IPs. A team can also be limited to some profiles and a maximum
+  validity.
+- **Ownership is computed, not stored.** Changing a team's names moves its certificates with it,
+  and certificates from before teams existed need no migration. Teams may overlap: a platform
+  team with `*.corp` and a payments team with `*.payments.corp` both own `a.payments.corp`.
+- A certificate whose names span two teams, or match none, is visible only to administrators
+  (**Certificates → No team** lists them).
+
+| Role | Within the team's names, profiles and validity | Can also |
+|---|---|---|
+| `viewer` | see certificates and download them (no keys) | – |
+| `operator` | + issue, renew, revoke; read the team's audit log | gets the private key once, at issuance |
+| `admin` (team admin) | + download stored keys and PFX files | manage members, team API tokens, team EAB keys, team notifications |
+| administrator (`user set-admin`) | everything | users, teams and their names, global tokens and EAB keys, the full audit log, scanning all endpoints |
+
+- **No self-escalation:** only administrators change a team's names, profiles and validity.
+- **Roles are checked one team at a time, never merged.** A viewer in team A who is an operator
+  in team B can't revoke A's certificates, and can't issue a certificate for names of A and B
+  together.
+- **Team tokens and team EAB keys** are limited by their own settings *and* by the team, on every
+  call. Narrowing a team narrows its existing tokens and ACME accounts at once. A token or key
+  can't be created wider than its team (`*.lan` for a `*.payments.lan` team is refused). A team
+  token acts in the audit log as `token:<team>/<name>`.
+- **Endpoints:** members see the endpoints whose host is in their team's names. Operators and
+  team admins can add, scan, mute and delete them; scanning everything is for administrators.
+- **Audit log:** operators and team admins see the events about their team's certificates,
+  endpoints, members and credentials.
+- The last enabled administrator can't be disabled or demoted. Disabling a user ends their
+  sessions at once; role changes apply on the next request.
+
+```sh
+notario-server user add alice                      # prints a random password (or --password-stdin)
+notario-server team create payments --names '*.payments.lan,10.20.0.0/16' --profile tls-server --max-days 90
+notario-server team add-member payments alice --role admin
+notario-server token ci --team payments --scope read,issue --names '*.ci.payments.lan'
+notario-server eab traefik --team payments         # ACME accounts limited to the team's names
+notario-server user list; notario-server team list
+notario-server user disable alice; notario-server user set-admin bob [--off]
+```
+
+The same is available in the web UI under **Users** and **Teams**. **Upgrading:** users that
+existed before teams become administrators, and existing tokens and EAB keys stay global, so
+nothing changes until you create teams.
+
+## Notifications
+
+Once a day, after `notify.hour_utc`, every active certificate that crosses one of
+`notify.expiry_days` (30, 14, 7 and 1 by default) is announced to the team that owns it. So is
+every endpoint that needs attention, unless muted. Each team gets one digest per channel:
+
+- **Email** to the team's addresses, through `[notify.smtp]`.
+- **A webhook:** `json` (`{event, team, certificates[], endpoints[]}`), `slack` (incoming
+  webhook) or `teams` (an Adaptive Card for a Microsoft Teams Workflows webhook).
+
+Team admins set the addresses and the webhook on the team page, where **Send test** checks them.
+Administrators can also use `notario-server team notify payments --email ops@example.com
+--webhook https://hooks.slack.com/services/… --kind slack`. Some rules:
+
+- What no team owns goes to `notify.admin_emails` / `notify.admin_webhook`. With
+  `admin_digest = "all"`, administrators get everything.
+- **Most specific team:** with overlapping teams only the narrowest owner is told
+  (`route = "all"` tells every owner).
+- **Each threshold is sent once per team and channel.** A certificate first seen with 5 days
+  left is announced once, for 7. Certificates that were renewed (or replaced by a later ACME
+  certificate for the same names) are skipped.
+- **Failures are retried.** A channel that fails is retried on the next run, and only for what
+  it missed. Deliveries are audited as `notify.sent` / `notify.failed`.
+- `notario-server notify run [--dry-run]` sends (or shows) what is due now, and
+  `notario-server notify test [--team T]` sends a test message.
+
+```toml
+[notify]
+enabled = true
+admin_emails = ["pki-admins@example.com"]
+
+[notify.smtp]
+host = "smtp.example.com"        # port 587 + STARTTLS by default; tls = "tls" for 465, "none" for a local relay
+username = "notario"
+password_file = "/etc/notario/smtp-password"   # or NOTARIO_SMTP_PASSWORD
+from = "Notario <notario@example.com>"
+```
+
+## Configuration (`<data-dir>/config.toml`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hostname` | – | Name clients use; also on the server's own certificate |
+| `extra_names` | `[]` | Extra DNS names/IPs for the server certificate |
+| `http_listen` / `https_listen` | `0.0.0.0:80` / `0.0.0.0:443` | Listeners |
+| `http_url` / `https_url` | derived | Public base URLs (set when behind NAT or a reverse proxy) |
+| `store_private_keys` | `true` | Keep server-generated keys (AES-256-GCM with `master.key`) for later download |
+| `downloads_dir` | `$NOTARIO_DOWNLOADS_DIR` | Files offered at `/downloads` |
+| `crl.validity_hours` / `crl.refresh_hours` | 168 / 24 | CRL lifetime and re-signing interval |
+| `acme.enabled` | `true` | |
+| `acme.require_eab` | `true` | Require External Account Binding keys from the web UI |
+| `acme.allowed_suffixes` | `lan, internal, home.arpa, local` | Names ACME may issue for (`[]` = any) |
+| `acme.allow_ip_identifiers` | `true` | Private/loopback IPs only |
+| `acme.cert_days` | 90 | ACME certificate lifetime |
+| `acme.dns_resolvers` | system | DNS servers for dns-01, e.g. `["10.0.0.1"]` or `["10.0.0.1:5353"]` |
+| `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
+| `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
+| `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
+| `scanner.enabled` | `true` | Scheduled endpoint scans (the first one a minute after start). Manual scans from the web UI always work |
+| `scanner.interval_hours` | 6 | How often every endpoint is scanned |
+| `scanner.timeout_secs` | 5 | Connect and TLS handshake timeout, each |
+| `scanner.concurrency` | 8 | Endpoints probed in parallel |
+| `scanner.default_port` | 443 | Port for endpoints taken from certificate SANs |
+| `notify.enabled` | `false` | Send the daily digest (`notario-server notify run` works either way) |
+| `notify.expiry_days` | `[30, 14, 7, 1]` | Days before expiry at which certificates are announced |
+| `notify.hour_utc` | 7 | Hour (UTC) after which the daily digest goes out |
+| `notify.route` | `most_specific` | Overlapping teams: tell only the narrowest owner, or `all` |
+| `notify.endpoints` | `true` | Also announce endpoints that need attention |
+| `notify.admin_emails` / `notify.admin_webhook` | none | Where unowned items go; `admin_webhook_kind` = `json`, `slack` or `teams` |
+| `notify.admin_digest` | `unowned` | `all` sends administrators everything |
+| `notify.webhook_allowed_hosts` | Slack, Teams / Power Automate | Hosts team admins may point webhooks at (`*.example.com` allowed) |
+| `notify.smtp.host` / `port` / `tls` / `username` / `password_file` / `from` | – / 587 / `starttls` | Outgoing mail. `tls` = `starttls`, `tls` or `none`. Our root is trusted, so an internal relay with a Notario certificate works |
+
+## Certificate profiles
+
+| Profile | Default key | Default / max days | Extensions |
+|---|---|---|---|
+| Root | P-384 | 20 years | CA, keyCertSign, cRLSign |
+| Intermediate | P-384 | 5 years | CA pathlen 0; no EKU, no CDP; optional name constraints |
+| `tls-server` | P-256 | 365 / 825 | serverAuth (+ clientAuth), SANs required, CDP + AIA |
+| `tls-client` | P-256 | 365 / 825 | clientAuth |
+| `code-signing` | RSA-3072 | 730 / 1095 | codeSigning |
+
+825 days is Apple's limit for TLS certificates that chain to a user-installed root.
+
+## Operations
+
+- **Backup:** `notario-server backup --out ca-backup.tar.gz` writes the config, the
+  intermediate key, `master.key` and a consistent database snapshot. Treat the file like
+  the key. Keep the offline `root/` directory backed up separately.
+- **Reset the admin password:** `notario-server user set-password admin` (it ends that user's
+  sessions). Users and teams: see [Users and teams](#users-and-teams).
+- **Automation:** `notario-server token NAME` and `notario-server eab LABEL` print a new API token or
+  EAB key. Restrict tokens with `--scope read,issue --names '*.k8s.lan' --profile tls-server
+  --max-days 90 --expires 90d`, and bind them to a team with `--team payments`; `notario whoami`
+  shows what a token may do.
+- **Is everything deployed?** The **Endpoints** page (and `notario endpoints --problems`) lists hosts
+  that serve an outdated, foreign, expiring or revoked certificate, or no intermediate. Add
+  appliances on other ports (`proxmox.lan:8006`) by hand; mute entries you don't care about.
+- **Intermediate rotation** (it lasts 5 years; the dashboard and logs warn from 180 days
+  before expiry):
+  1. Run `init` with a new data dir.
+  2. Sign the new CSR offline.
+  3. Import it and switch over.
+
+  Clients don't change because they trust the root.
+- **Compromised intermediate:**
+  1. Revoke it offline with `notario root crl --revoke <serial> --number N`.
+  2. Distribute the CRL.
+  3. Bootstrap a new intermediate.
+- **Logs:** `NOTARIO_LOG=debug notario-server serve` (logs go to stderr). Every request gets an
+  access-log line with the client IP. Audit events (target `audit`) are logged as well as stored.
+
+## Security notes
+
+- The root key is encrypted with PBKDF2-SHA256 (600k iterations) and AES-256-CBC as
+  PKCS#8, readable by OpenSSL. It is only needed to sign or revoke intermediates.
+- **The intermediate key and `master.key` live in the data dir**, mode 0600, which is 0700.
+  Anyone who can read them can issue certificates that every client trusts. Name
+  constraints (`--permit-dns`) limit the damage if they leak.
+- **Web UI:** argon2 passwords, HttpOnly + Secure + SameSite cookies, and per-session CSRF
+  tokens. The API uses bearer tokens, stored hashed. Failed logins are rate limited per client
+  IP (20, then one every 15 s) and per user name (10, then one a minute); the server answers
+  `429` and audits the refusal.
+- **Users and teams:** permissions are rebuilt from the database on every request, so disabling
+  a user or changing a role takes effect at once. Certificates outside a user's teams answer
+  `404`, so they can't be probed. Refusals are audited as `access.denied`, and team members'
+  view of the audit log hides refusals about certificates outside their teams.
+- **API tokens:** give each machine its own token with only the scopes and names it needs. A
+  token restricted to `*.k8s.lan` can't see, renew, revoke or download anything else, and its
+  name constraints are checked on the final certificate (CSR SANs and renewals included). Tokens
+  created before scopes existed keep full access. Refusals are audited as `token.denied`. A team
+  token is checked against its team on every call as well.
+- **Endpoint scanner:** it accepts any certificate when probing (it only reports what it sees)
+  and connects only to names from issued certificates and entries an admin added.
+- **ACME:** EAB is required by default, the server checks identifiers against
+  `allowed_suffixes`, and IP identifiers must be private. Accounts registered with a team's EAB
+  key are also limited to the team's names (`rejectedIdentifier` otherwise), and their
+  certificates to the team's maximum validity. Deleting an EAB key or a team deactivates the
+  accounts registered with it. Keep `require_eab = true` when you use teams: accounts without
+  EAB are global.
+- **Notifications:** team admins can only point webhooks at `notify.webhook_allowed_hosts`, since
+  the server sends these requests from inside the network. Redirects are not followed, and
+  webhook URLs (which often hold a secret) are shown only as scheme and host in logs and the
+  audit log.
+- **Not implemented yet:**
+  - OCSP (revocation is via CRL).
+  - The tls-alpn-01 challenge.
+  - A built-in RFC 3161 timestamp server (use a public TSA when code signing).
+  - Single sign-on (OIDC) and MFA.
+
+## Development
+
+```sh
+cargo test --workspace                 # unit + chain tests (webpki, CRL, PFX, JWS)
+scripts/e2e.sh /tmp/notario-e2e           # full bootstrap + API + CLI + web + installers + ACME (lego in docker)
+cargo deny check                       # licenses, RustSEC advisories, sources (deny.toml)
+```
+
+`scripts/e2e.sh` runs:
+
+- Real `openssl verify`, CRL checks and a TLS handshake.
+- Audit log, scoped-token and endpoint-scanner checks (against `openssl s_server` serving
+  current, renewed, chain-less, self-signed and no certificates).
+- Users, teams and roles in the web UI and the API: team tokens, team admins, the team-scoped
+  audit log, disabling users, the last-admin rule and login rate limiting.
+- Notifications to a local webhook catcher and SMTP sink: dedupe, retry after a failure, and
+  the SSRF guard.
+- `linux.sh` inside a Debian container.
+- lego issuing, renewing and revoking over ACME, and with a team EAB key (team names only,
+  validity capped, account deactivated when the key is deleted).
+- `scripts/acme_probe.py`:
+  - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
+    cross-account access.
+  - A full dns-01 wildcard flow against a tiny built-in DNS responder.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

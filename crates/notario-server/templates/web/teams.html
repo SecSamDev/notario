@@ -1,0 +1,37 @@
+{% extends "web/base.html" %}
+{% block title %}Teams{% endblock %}
+{% block content %}
+<h1>Teams</h1>
+<p class="muted">A team owns the certificates whose names all match its name patterns. Members see them and act on them according to their role:</p>
+<ul class="small">
+  {% for r in roles %}<li><strong>{{ r.as_str() }}</strong>: {{ r.describe() }}</li>{% endfor %}
+</ul>
+{% if teams.is_empty() %}<p class="muted">{% if ctx.is_admin %}No teams yet.{% else %}You are not in any team.{% endif %}</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Team</th><th>Names and limits</th><th>Members</th>{% if !ctx.is_admin %}<th>Your role</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for (t, role) in teams %}
+  <tr>
+    <td><a href="/teams/{{ t.id }}">{{ t.name }}</a>{% if !t.description.is_empty() %}<div class="small muted">{{ t.description }}</div>{% endif %}</td>
+    <td class="small">{{ t.summary() }}</td>
+    <td>{{ t.members }}</td>
+    {% if !ctx.is_admin %}<td><span class="badge neutral">{{ role }}</span></td>{% endif %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% if ctx.is_admin %}
+<details class="card"{% if teams.is_empty() || !form.name.is_empty() %} open{% endif %}>
+  <summary><strong>Create team</strong></summary>
+  <form method="post" action="/teams" class="stack" style="margin-top: 12px">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <label>Name <input type="text" name="name" value="{{ form.name }}" placeholder="e.g. payments" required pattern="[a-z0-9._\-]+"></label>
+    {% include "web/team_policy.html" %}
+    <div><button type="submit">Create team</button></div>
+  </form>
+</details>
+{% endif %}
+{% endblock %}

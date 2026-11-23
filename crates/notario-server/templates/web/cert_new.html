@@ -1,0 +1,60 @@
+{% extends "web/base.html" %}
+{% block title %}Issue certificate{% endblock %}
+{% block content %}
+<h1>Issue a certificate</h1>
+{% if let Some(e) = error %}<div class="flash err">{{ e }}</div>{% endif %}
+{% if !limits.is_empty() %}
+<div class="card small">
+  <strong>What you can issue</strong>
+  <ul class="plain">{% for (team, l) in limits %}<li><a href="/teams">{{ team }}</a>: {{ l }}</li>{% endfor %}</ul>
+  <span class="muted">Every name must fall within one team. Ask an administrator to widen a team.</span>
+</div>
+{% endif %}
+<form method="post" action="/certs/new" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <div class="row">
+    <label>Profile
+      <select name="profile">
+        {% for p in profiles %}<option value="{{ p.as_str() }}" {% if form.profile == p.as_str() %}selected{% endif %}>{{ p.label() }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Validity (days)
+      <input type="number" name="days" min="1" max="1095" value="{{ form.days }}" placeholder="365">
+      <span class="hint">TLS: max 825 days. Code signing: max 1095.</span>
+    </label>
+  </div>
+
+  <div class="actions">
+    <label class="check"><input type="radio" name="mode" value="generate" {% if form.mode != "csr" %}checked{% endif %}> Generate the key on the server</label>
+    <label class="check"><input type="radio" name="mode" value="csr" {% if form.mode == "csr" %}checked{% endif %}> I have a CSR (key stays with me)</label>
+  </div>
+
+  <label>Common name
+    <input type="text" name="common_name" value="{{ form.common_name }}" placeholder="wiki.lan">
+    <span class="hint">For TLS: the main host name (added to the SANs automatically). For code signing: the publisher name shown by Windows.</span>
+  </label>
+  <label>DNS names and IP addresses (SANs)
+    <textarea name="sans" placeholder="wiki.lan&#10;wiki.internal&#10;10.0.0.5">{{ form.sans }}</textarea>
+    <span class="hint">One per line or comma-separated. Wildcards like <code>*.apps.lan</code> are allowed. Not used for code signing. With a CSR, leave empty to use the CSR's names.</span>
+  </label>
+
+  <div class="row" data-mode="generate">
+    <label>Key type
+      <select name="key_type">
+        <option value="">Default (ECDSA P-256; RSA-3072 for code signing)</option>
+        {% for k in key_types %}<option value="{{ k.as_str() }}" {% if form.key_type == k.as_str() %}selected{% endif %}>{{ k.as_str() }}</option>{% endfor %}
+      </select>
+      <span class="hint">Use RSA for old devices that don't support ECDSA.</span>
+    </label>
+    <label>Organization (optional)
+      <input type="text" name="organization" value="{{ form.organization }}" placeholder="Homelab">
+    </label>
+  </div>
+  <label data-mode="csr">CSR (PEM)
+    <textarea name="csr" placeholder="-----BEGIN CERTIFICATE REQUEST-----" rows="8">{{ form.csr }}</textarea>
+  </label>
+  <label class="check"><input type="checkbox" name="client_auth" value="1" {% if form.client_auth.is_some() %}checked{% endif %}> Also allow TLS client authentication (tls-server only)</label>
+  <div><button type="submit">Issue certificate</button></div>
+</form>
+<p class="small muted">Prefer <a href="/acme-admin">ACME</a> for anything that can renew by itself (Caddy, Traefik, OPNsense, certbot).</p>
+{% endblock %}

@@ -1,0 +1,41 @@
+{% extends "web/base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+<h2>Change password</h2>
+<form method="post" action="/settings/password" class="card stack" style="max-width: 480px">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <label>Current password <input type="password" name="current" required autocomplete="current-password"></label>
+  <label>New password <input type="password" name="new" required minlength="10" autocomplete="new-password"></label>
+  <div><button type="submit">Change password</button></div>
+</form>
+<h2>Your teams</h2>
+{% if ctx.is_admin %}
+<p class="muted">You are an administrator: you can see and do everything.</p>
+{% else if teams.is_empty() %}
+<p class="muted">You are not in any team yet, so you can't see any certificates. Ask an administrator to add you to one.</p>
+{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Team</th><th>Role</th><th>Names and limits</th></tr></thead>
+  <tbody>
+  {% for (id, name, role, limits) in teams %}
+  <tr><td><a href="/teams/{{ id }}">{{ name }}</a></td><td><span class="badge neutral">{{ role }}</span></td><td class="small">{{ limits }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% if ctx.is_admin %}
+<h2>Server</h2>
+<div class="card">
+  <dl class="kv small">
+    <dt>Data directory</dt><dd><code>{{ data_dir }}</code></dd>
+    <dt>HTTPS URL</dt><dd><code>{{ https_base }}</code></dd>
+    <dt>HTTP URL (CRL, AIA, installers)</dt><dd><code>{{ http_base }}</code></dd>
+    <dt>Private keys stored</dt><dd>{{ store_keys }}</dd>
+  </dl>
+  <p class="small muted">Edit <code>config.toml</code> in the data directory and restart to change these. Back up with <code>notario-server backup</code>.</p>
+</div>
+{% endif %}
+{% endblock %}

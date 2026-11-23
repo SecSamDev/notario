@@ -1,0 +1,21 @@
+{% if certs.is_empty() %}
+<p class="muted">No certificates yet. <a href="/certs/new">Issue one</a>.</p>
+{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Name</th><th>Profile</th><th>Expires</th><th>Status</th><th>Source</th></tr></thead>
+  <tbody>
+  {% for c in certs %}
+  <tr>
+    <td><a href="/certs/{{ c.serial }}">{{ c.common_name }}</a>
+      {% let sans = c.sans_vec() %}{% if sans.len() > 1 %}<div class="small muted">{{ sans.join(", ") }}</div>{% endif %}</td>
+    <td class="small">{{ c.profile }}</td>
+    <td class="small">{{ crate::db::fmt_date(c.not_after) }}{% if c.revoked_at.is_none() && c.days_left() >= 0 %}<div class="muted">{{ c.days_left() }} days</div>{% endif %}</td>
+    <td><span class="badge {{ c.status().as_str() }}">{{ c.status().as_str() }}</span></td>
+    <td class="small muted">{{ c.source }}<div>{{ c.requested_by }}</div></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}

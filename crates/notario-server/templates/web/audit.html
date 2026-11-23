@@ -1,0 +1,31 @@
+{% extends "web/base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<h1>Audit log</h1>
+<p class="muted">Issuance, revocation, key downloads, logins, users, teams, tokens, EAB keys, ACME accounts and notifications.{% if !ctx.is_admin %} You see the events about your teams.{% endif %} Events are kept for {{ retention_days }} days.</p>
+<form method="get" action="/audit" class="filters">
+  <select name="action">
+    {% for (val, label) in [("", "Any action"), ("cert.", "Certificates"), ("key.", "Key downloads"), ("pfx.", "PFX downloads"), ("auth.", "Logins"), ("token.", "API tokens"), ("eab.", "EAB keys"), ("acme.", "ACME accounts"), ("endpoint.", "Endpoints"), ("user.", "Users"), ("team.", "Teams"), ("access.denied", "Refused requests"), ("notify.", "Notifications"), ("backup.", "Backups")] %}
+    <option value="{{ val }}" {% if q.action == *val %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <input type="text" name="actor" value="{{ q.actor }}" placeholder="Actor, e.g. token:ci" style="max-width: 200px">
+  <input type="text" name="target" value="{{ q.target }}" placeholder="Target (serial, name)" style="max-width: 220px">
+  <select name="outcome">
+    {% for (val, label) in [("", "Any outcome"), ("ok", "OK"), ("denied", "Denied"), ("failed", "Failed")] %}
+    <option value="{{ val }}" {% if q.outcome == *val %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <label class="small muted">from <input type="date" name="from" value="{{ q.from }}" style="width:auto"></label>
+  <label class="small muted">to <input type="date" name="to" value="{{ q.to }}" style="width:auto"></label>
+  <button type="submit" class="secondary">Filter</button>
+  <a href="/audit" class="muted small" style="align-self:center">Reset</a>
+</form>
+{% if events.is_empty() %}<p class="muted">No events match.</p>{% else %}
+{% include "web/audit_table.html" %}
+<div class="actions" style="justify-content: space-between">
+  {% if let Some(p) = prev %}<a class="btn secondary" href="/audit?{{ p }}">← Newer</a>{% else %}<span></span>{% endif %}
+  {% if let Some(n) = next %}<a class="btn secondary" href="/audit?{{ n }}">Older →</a>{% endif %}
+</div>
+{% endif %}
+{% endblock %}

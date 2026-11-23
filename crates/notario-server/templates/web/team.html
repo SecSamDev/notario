@@ -1,0 +1,94 @@
+{% extends "web/base.html" %}
+{% block title %}{{ team.name }}{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>Team {{ team.name }}{% if !my_role.is_empty() %} <span class="badge neutral">you: {{ my_role }}</span>{% endif %}</h1>
+  <a href="/teams" class="muted">← All teams</a>
+</div>
+{% if !team.description.is_empty() %}<p class="muted">{{ team.description }}</p>{% endif %}
+<div class="card">
+  <dl class="kv">
+    <dt>Names</dt><dd>{{ team.patterns().join(", ") }}</dd>
+    <dt>Limits</dt><dd>{{ team.summary() }}</dd>
+    <dt>Certificates</dt><dd><a href="/certs?owner={{ team.id }}">Certificates this team owns →</a></dd>
+  </dl>
+</div>
+
+<h2>Members</h2>
+{% if members.is_empty() %}<p class="muted">No members yet.</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>User</th><th>Role</th><th>Added</th>{% if can_manage %}<th></th>{% endif %}</tr></thead>
+  <tbody>
+  {% for m in members %}
+  <tr{% if m.disabled %} class="muted"{% endif %}>
+    <td>{{ m.username }}{% if m.disabled %} <span class="badge revoked">disabled</span>{% endif %}</td>
+    <td>{% if can_manage %}
+      <form method="post" action="/teams/{{ team.id }}/members" class="actions">
+        <input type="hidden" name="csrf" value="{{ ctx.csrf }}"><input type="hidden" name="username" value="{{ m.username }}">
+        <select name="role" style="width:auto">{% for r in roles %}<option value="{{ r.as_str() }}" {% if m.role == r.as_str() %}selected{% endif %}>{{ r.as_str() }}</option>{% endfor %}</select>
+        <button class="secondary" type="submit">Change</button>
+      </form>
+      {% else %}<span class="badge neutral">{{ m.role }}</span>{% endif %}</td>
+    <td class="small">{{ crate::db::fmt_date(m.added_at) }}</td>
+    {% if can_manage %}<td><form method="post" action="/teams/{{ team.id }}/members/{{ m.user_id }}/remove" class="inline" data-confirm="Remove {{ m.username }} from {{ team.name }}?"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Remove</button></form></td>{% endif %}
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% if can_manage %}
+<form method="post" action="/teams/{{ team.id }}/members" class="card actions">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="text" name="username" placeholder="User name" required style="max-width: 240px" autocomplete="off">
+  <select name="role" style="width:auto">{% for r in roles %}<option value="{{ r.as_str() }}" {% if r.as_str() == "operator" %}selected{% endif %}>{{ r.as_str() }}</option>{% endfor %}</select>
+  <button type="submit">Add member</button>
+</form>
+{% endif %}
+
+<h2>Notifications</h2>
+{% if can_manage %}
+<form method="post" action="/teams/{{ team.id }}/notify" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <p class="small muted" style="margin:0">A daily digest of the team's certificates that are about to expire{% if notify.notify_endpoints %} and endpoints that need attention{% endif %}.
+    {% if !notify_enabled %}<strong>Daily digests are off on this server</strong> (<code>notify.enabled</code>); tests still work.{% endif %}</p>
+  <div class="row">
+    <label>Email addresses
+      <textarea name="emails" rows="3" placeholder="payments-oncall@example.com">{{ notify.emails().join("\n") }}</textarea>
+      <span class="hint">{% if smtp_configured %}One per line.{% else %}Email needs <code>[notify.smtp]</code> in config.toml.{% endif %}</span>
+    </label>
+    <div class="stack">
+      <label>Webhook URL <input type="text" name="webhook_url" value="{{ notify.webhook_url.as_deref().unwrap_or("") }}" placeholder="https://hooks.slack.com/services/…">
+        <span class="hint">Allowed hosts: {{ webhook_hosts }}</span></label>
+      <label>Format
+        <select name="webhook_kind">{% for k in kinds %}<option value="{{ k }}" {% if notify.webhook_kind == *k %}selected{% endif %}>{{ k }}</option>{% endfor %}</select>
+      </label>
+      <label class="check"><input type="checkbox" name="endpoints" value="1" {% if notify.notify_endpoints %}checked{% endif %}> Endpoints that need attention</label>
+    </div>
+  </div>
+  <div class="actions">
+    <button type="submit">Save</button>
+    {% if notify.is_configured() %}<button type="submit" class="secondary" formaction="/teams/{{ team.id }}/notify/test" title="Uses the saved settings">Send test (saved settings)</button>{% endif %}
+  </div>
+</form>
+{% else if notify.is_configured() %}
+<p class="muted">{% if !notify.emails().is_empty() %}Email to {{ notify.emails().join(", ") }}. {% endif %}{% if notify.webhook_url.is_some() %}A {{ notify.webhook_kind }} webhook.{% endif %}</p>
+{% else %}
+<p class="muted">Not configured. Team admins can set email addresses and a webhook.</p>
+{% endif %}
+
+{% if ctx.is_admin %}
+<h2>Names and limits</h2>
+<form method="post" action="/teams/{{ team.id }}" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  {% include "web/team_policy.html" %}
+  <p class="small muted">Narrowing a team also narrows what its members can see and do, at once.</p>
+  <div><button type="submit">Save</button></div>
+</form>
+<form method="post" action="/teams/{{ team.id }}/delete" class="actions" data-confirm="Delete team {{ team.name }}? Its members lose access to its certificates. The certificates stay.">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <button class="danger" type="submit">Delete team</button>
+</form>
+{% endif %}
+{% endblock %}

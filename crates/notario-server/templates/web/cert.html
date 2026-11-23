@@ -1,0 +1,98 @@
+{% extends "web/base.html" %}
+{% block title %}{{ c.common_name }}{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>{{ c.common_name }} <span class="badge {{ c.status().as_str() }}">{{ c.status().as_str() }}</span></h1>
+  <a href="/certs" class="muted">← All certificates</a>
+</div>
+
+{% if let Some(k) = fresh_key %}
+<div class="card secret">
+  <h3 style="margin-top:0">Private key (shown once, not stored on the server)</h3>
+  <p class="small">Save it now. This server is configured with <code>store_private_keys = false</code>.</p>
+  <pre><code>{{ k }}</code></pre>
+</div>
+{% endif %}
+
+<div class="card">
+  <dl class="kv">
+    <dt>Profile</dt><dd>{{ c.profile }}</dd>
+    <dt>Subject</dt><dd>{{ c.subject }}</dd>
+    {% if !sans.is_empty() %}<dt>Names (SANs)</dt><dd>{{ sans.join(", ") }}</dd>{% endif %}
+    <dt>Valid</dt><dd>{{ crate::db::fmt_ts(c.not_before) }} → {{ crate::db::fmt_ts(c.not_after) }}{% if c.revoked_at.is_none() && c.days_left() >= 0 %} ({{ c.days_left() }} days left){% endif %}</dd>
+    <dt>Serial</dt><dd class="mono">{{ c.serial }}</dd>
+    <dt>SHA-256</dt><dd class="mono">{{ c.sha256 }}</dd>
+    <dt>Key</dt><dd>{{ c.key_type }}{% if c.has_key() %} · stored on the server (encrypted){% else %} · not stored{% endif %}</dd>
+    <dt>Extended key usage</dt><dd>{{ eku }}</dd>
+    <dt>Issued</dt><dd>{{ crate::db::fmt_ts(c.created_at) }} via {{ c.source }} by {{ c.requested_by }}</dd>
+    {% if let Some(r) = c.renewed_from %}<dt>Renewal of</dt><dd><a class="mono" href="/certs/{{ r }}">{{ r }}</a></dd>{% endif %}
+    {% if let Some(t) = c.revoked_at %}<dt>Revoked</dt><dd>{{ crate::db::fmt_ts(*t) }} ({{ c.revocation_reason.as_deref().unwrap_or("unspecified") }})</dd>{% endif %}
+  </dl>
+</div>
+
+<h2>Download</h2>
+<div class="card">
+  <div class="actions">
+    <a class="btn secondary" href="/certs/{{ c.serial }}/fullchain.pem">fullchain.pem</a>
+    <a class="btn secondary" href="/certs/{{ c.serial }}/cert.pem">cert.pem</a>
+    <a class="btn secondary" href="/certs/{{ c.serial }}/chain.pem">chain.pem (intermediate)</a>
+    {% if c.has_key() && can_keys %}<a class="btn secondary" href="/certs/{{ c.serial }}/key.pem">key.pem</a>{% endif %}
+    <a class="btn" href="/certs/{{ c.serial }}/bundle.zip">Everything (.zip)</a>
+  </div>
+  <p class="small muted">Servers should use <code>fullchain.pem</code> (certificate + intermediate) and <code>key.pem</code>.{% if c.has_key() && !can_keys %} The stored key is only available to team admins.{% endif %}</p>
+  {% if c.has_key() && can_keys %}
+  <h3>PKCS#12 / PFX (Windows, IIS, signtool, Java)</h3>
+  <form method="post" action="/certs/{{ c.serial }}/pfx" class="stack">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <div class="row">
+      <label>Password <input type="password" name="password" required autocomplete="new-password"></label>
+      <div class="stack" style="align-content:end">
+        <label class="check"><input type="checkbox" name="include_root" value="1" checked> Include root certificate</label>
+        <label class="check"><input type="checkbox" name="legacy" value="1"> Legacy encryption (3DES/SHA-1, for Windows Server 2016 and older)</label>
+      </div>
+    </div>
+    <div><button type="submit" class="secondary">Download .pfx</button></div>
+  </form>
+  {% endif %}
+</div>
+
+{% if c.revoked_at.is_none() && (can_renew || can_revoke) %}
+<h2>Manage</h2>
+<div class="card actions">
+  {% if can_renew %}
+  <form method="post" action="/certs/{{ c.serial }}/renew" class="inline">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <button type="submit" class="secondary">Renew (same names and key, new validity)</button>
+  </form>
+  {% endif %}
+  {% if can_revoke %}
+  <form method="post" action="/certs/{{ c.serial }}/revoke" class="actions" data-confirm="Revoke this certificate? This cannot be undone.">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <select name="reason" style="width:auto">
+      {% for r in reasons %}<option value="{{ r }}">{{ r }}</option>{% endfor %}
+    </select>
+    <button type="submit" class="danger">Revoke</button>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+
+{% if !seen_on.is_empty() %}
+<h2>Seen on</h2>
+<div class="card">
+  <ul class="plain">
+  {% for e in seen_on %}<li><a class="mono" href="/endpoints">{{ e.label() }}</a> <span class="badge {{ e.badge_class() }}">{{ e.status_label() }}</span>{% if let Some(t) = e.last_scan_at %} <span class="small muted">at {{ crate::db::fmt_ts(*t) }}</span>{% endif %}</li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if !history.is_empty() %}
+<h2>History</h2>
+{% let events = history.as_slice() %}
+{% include "web/audit_table.html" %}
+<p class="small"><a href="/audit?target={{ c.serial }}">All events for this certificate →</a></p>
+{% endif %}
+
+<h2>PEM</h2>
+<pre><code>{{ c.pem }}</code></pre>
+{% endblock %}

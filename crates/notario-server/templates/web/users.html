@@ -1,0 +1,43 @@
+{% extends "web/base.html" %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h1>Users</h1>
+<p class="muted">Administrators can do everything. Everyone else only sees and acts on the certificates of their <a href="/teams">teams</a>, as their role there allows.</p>
+{% if let Some(p) = new_password %}
+<div class="card secret">
+  <h3 style="margin-top:0">Password for {{ p.0 }} (shown once)</h3>
+  <pre><code>{{ p.1 }}</code></pre>
+  <p class="small">Send it over a private channel. They can change it under Settings after logging in.</p>
+</div>
+{% endif %}
+<form method="post" action="/admin/users" class="card actions">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="text" name="username" placeholder="User name, e.g. alice" required style="max-width: 260px" autocomplete="off">
+  <label class="check"><input type="checkbox" name="admin" value="1"> Administrator</label>
+  <button type="submit">Create user</button>
+</form>
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>User</th><th>Teams</th><th>Created</th><th></th></tr></thead>
+  <tbody>
+  {% for r in users %}
+  {% let x = r.user %}
+  <tr{% if x.disabled %} class="muted"{% endif %}>
+    <td>{{ x.username }} {% if x.is_admin %}<span class="badge valid">admin</span>{% endif %}{% if x.disabled %} <span class="badge revoked">disabled</span>{% endif %}</td>
+    <td class="small">{% if r.teams.is_empty() %}<span class="muted">none</span>{% else %}{{ r.teams }}{% endif %}</td>
+    <td class="small">{{ crate::db::fmt_date(x.created_at) }}</td>
+    <td class="nowrap">
+      {% if x.disabled %}
+      <form method="post" action="/admin/users/{{ x.id }}/enable" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="secondary" type="submit">Enable</button></form>
+      {% else %}
+      <form method="post" action="/admin/users/{{ x.id }}/disable" class="inline" data-confirm="Disable {{ x.username }}? Their sessions end at once."><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Disable</button></form>
+      {% endif %}
+      <form method="post" action="/admin/users/{{ x.id }}/admin" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><input type="hidden" name="admin" value="{% if x.is_admin %}0{% else %}1{% endif %}"><button class="secondary" type="submit">{% if x.is_admin %}Remove admin{% else %}Make admin{% endif %}</button></form>
+      <form method="post" action="/admin/users/{{ x.id }}/password" class="inline" data-confirm="Set a new random password for {{ x.username }}?"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="secondary" type="submit">Reset password</button></form>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endblock %}

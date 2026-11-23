@@ -1,0 +1,28 @@
+{% extends "web/base.html" %}
+{% block title %}Certificates{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between"><h1>Certificates</h1>{% if ctx.can_issue %}<a class="btn" href="/certs/new">Issue certificate</a>{% endif %}</div>
+<form method="get" action="/certs" class="filters">
+  <input type="text" name="q" value="{{ q }}" placeholder="Search name, SAN, serial">
+  <select name="status">
+    {% for (val, label) in [("", "Any status"), ("active", "Active"), ("expiring", "Expiring"), ("expired", "Expired"), ("revoked", "Revoked")] %}
+    <option value="{{ val }}" {% if status == *val %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <select name="profile">
+    <option value="">Any profile</option>
+    {% for p in profiles %}<option value="{{ p.as_str() }}" {% if profile == p.as_str() %}selected{% endif %}>{{ p.as_str() }}</option>{% endfor %}
+  </select>
+  {% if ctx.is_admin || teams.len() > 1 %}
+  <select name="owner">
+    <option value="">Any team</option>
+    {% if ctx.is_admin %}<option value="none" {% if owner == "none" %}selected{% endif %}>No team (unowned)</option>{% endif %}
+    {% for (id, name) in teams %}<option value="{{ id }}" {% if owner == *id %}selected{% endif %}>{{ name }}</option>{% endfor %}
+  </select>
+  {% endif %}
+  {% if let Some(a) = acme_account %}<input type="hidden" name="acme_account" value="{{ a }}">{% endif %}
+  <button type="submit" class="secondary">Filter</button>
+</form>
+{% if let Some(a) = acme_account %}<p class="small muted">Only certificates of ACME account {{ a }}. <a href="/certs">Show all</a></p>{% endif %}
+{% include "web/cert_table.html" %}
+{% endblock %}

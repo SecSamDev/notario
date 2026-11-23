@@ -1,0 +1,96 @@
+{% extends "web/base.html" %}
+{% block title %}API tokens{% endblock %}
+{% block content %}
+<h1>API tokens</h1>
+<p class="muted">Tokens authenticate the REST API, the <code>notario</code> CLI and the Claude skill. Use one token per machine or project, and give each one only what it needs.{% if !ctx.is_admin %} You manage the tokens of the teams you administer; a team token can never do more than its team.{% endif %}</p>
+{% if let Some(t) = new_token %}
+<div class="card secret">
+  <h3 style="margin-top:0">New token "{{ t.0 }}" (shown once)</h3>
+  <p class="small muted">{{ t.2 }}</p>
+  <pre><code>{{ t.1 }}</code></pre>
+  <p class="small">Use it as <code>Authorization: Bearer &lt;token&gt;</code>, or:</p>
+  <pre><code>export NOTARIO_URL={{ https_base }}
+export NOTARIO_TOKEN={{ t.1 }}
+notario login --server {{ https_base }} --token "$NOTARIO_TOKEN"
+notario whoami</code></pre>
+</div>
+{% endif %}
+
+<details class="card"{% if tokens.is_empty() || (new_token.is_none() && !form.name.is_empty()) %} open{% endif %}>
+  <summary><strong>Create token</strong></summary>
+  <form method="post" action="/tokens" class="stack" style="margin-top: 12px">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <div class="row">
+      <label>Name <input type="text" name="name" value="{{ form.name }}" placeholder="e.g. laptop, ci, k8s-cert-manager" required></label>
+      <label>Team
+        <select name="team">
+          {% if ctx.is_admin %}<option value="" {% if form.team.is_empty() %}selected{% endif %}>None (global token)</option>{% endif %}
+          {% for (id, name) in teams %}<option value="{{ id }}" {% if form.team == *id %}selected{% endif %}>{{ name }}</option>{% endfor %}
+        </select>
+        <span class="hint">A team token is also limited by its team, now and after the team changes.</span>
+      </label>
+      <label>Expires
+        <select name="expires" data-expiry>
+          {% for (val, label) in [("never", "Never"), ("30d", "In 30 days"), ("90d", "In 90 days"), ("1y", "In 1 year"), ("date", "On a date…")] %}
+          <option value="{{ val }}" {% if form.expires == *val %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label data-expiry-date>Expiry date <input type="date" name="expires_date" value="{{ form.expires_date }}"></label>
+    </div>
+
+    <fieldset>
+      <legend>Scopes</legend>
+      <label class="check"><input type="checkbox" name="scope" value="*" data-all-scopes {% if form.has_scope("*") %}checked{% endif %}> <strong>Everything</strong> <span class="muted small">(full access, like before scopes existed)</span></label>
+      {% for sc in scopes %}
+      <label class="check" data-scope><input type="checkbox" name="scope" value="{{ sc.as_str() }}" {% if form.has_scope(sc.as_str()) %}checked{% endif %}> <code>{{ sc.as_str() }}</code> <span class="muted small">{{ sc.describe() }}</span></label>
+      {% endfor %}
+    </fieldset>
+
+    <fieldset>
+      <legend>Restrictions <span class="muted small">(optional; they also limit which existing certificates the token can see)</span></legend>
+      <div class="row">
+        <label>Allowed names
+          <textarea name="names" rows="3" placeholder="*.k8s.lan&#10;nas.lan&#10;10.0.5.0/24">{{ form.names }}</textarea>
+          <span class="small muted">One per line. <code>*.k8s.lan</code> covers every name below k8s.lan. For TLS server certificates every SAN must match; for client and code-signing certificates, the common name.</span>
+        </label>
+        <div class="stack">
+          <span>Profiles <span class="small muted">(none checked = any)</span></span>
+          {% for p in profiles %}
+          <label class="check"><input type="checkbox" name="profile" value="{{ p.as_str() }}" {% if form.has_profile(p.as_str()) %}checked{% endif %}> {{ p.label() }}</label>
+          {% endfor %}
+          <label>Maximum validity (days) <input type="number" name="max_days" min="1" value="{{ form.max_days }}" placeholder="profile maximum" style="max-width: 180px"></label>
+        </div>
+      </div>
+    </fieldset>
+    <div><button type="submit">Create token</button></div>
+  </form>
+</details>
+
+{% if tokens.is_empty() %}<p class="muted">No tokens yet.</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Name</th><th>Team</th><th>Access</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
+  <tbody>
+  {% for t in tokens %}
+  {% let expired = t.is_expired() %}
+  <tr{% if expired %} class="muted"{% endif %}>
+    <td>{{ t.name }}<div class="mono small muted">{{ t.prefix }}…</div></td>
+    <td class="small">{% if let Some(team) = t.team_name %}<a href="/teams/{{ t.team_id.unwrap_or_default() }}">{{ team }}</a>{% else %}<span class="muted">global</span>{% endif %}</td>
+    <td class="small">{% let spec = t.spec() %}{% if spec.is_full() %}<span class="badge neutral">full access</span>{% else %}{{ spec.summary() }}{% endif %}</td>
+    <td class="small nowrap">{% if let Some(e) = t.expires_at %}{% if expired %}<span class="badge expired">expired</span><div>{{ crate::db::fmt_date(*e) }}</div>{% else %}{{ crate::db::fmt_date(*e) }}{% endif %}{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td class="small">{% if let Some(u) = t.last_used_at %}{{ crate::db::fmt_ts(*u) }}{% else %}<span class="muted">never</span>{% endif %}</td>
+    <td><form method="post" action="/tokens/{{ t.id }}/delete" class="inline" data-confirm="Delete token {{ t.name }}?"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="danger" type="submit">Delete</button></form></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if any_expired %}
+<form method="post" action="/tokens/delete-expired" class="actions" data-confirm="Delete all expired tokens?">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <button class="secondary" type="submit">Delete expired tokens</button>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

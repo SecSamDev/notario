@@ -1,0 +1,16 @@
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Time</th><th>Action</th><th>Actor</th><th>Target</th><th>Details</th></tr></thead>
+  <tbody>
+  {% for e in events %}
+  <tr{% if e.outcome != "ok" %} class="audit-bad"{% endif %}>
+    <td class="small nowrap">{{ crate::db::fmt_ts(e.ts) }}</td>
+    <td class="small"><span class="mono">{{ e.action }}</span>{% if e.outcome != "ok" %} <span class="badge revoked">{{ e.outcome }}</span>{% endif %}</td>
+    <td class="small">{{ e.actor }}{% if let Some(ip) = e.client_ip %}<div class="muted">{{ ip }}</div>{% endif %}</td>
+    <td class="small">{% if let Some(t) = e.target %}{% if e.target_is_serial() %}<a class="mono" href="/certs/{{ t }}">{{ t }}</a>{% else %}{{ t }}{% endif %}{% endif %}</td>
+    <td class="small muted">{{ e.detail_text() }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
