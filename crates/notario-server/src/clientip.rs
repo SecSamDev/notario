@@ -258,6 +258,10 @@ pub async fn client_ip_layer(State(trusted): State<Trusted>, mut req: Request, n
     let client = ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
     let status = resp.status().as_u16();
     let ms = start.elapsed().as_millis();
+    crate::metrics::inc(
+        "notario_http_requests_total",
+        &[("area", crate::metrics::area(&path)), ("code", crate::metrics::status_class(status))],
+    );
     if path.starts_with("/static/") || path == "/health" {
         tracing::debug!(target: "access", %client, %method, %path, status, ms);
     } else {

@@ -97,7 +97,7 @@ impl AppState {
     async fn sign_leaf(&self, req: LeafRequest, spki: Vec<u8>) -> ServiceResult<notario_core::Issued> {
         let st = self.clone();
         let urls = self.cfg.ca_urls();
-        Ok(tokio::task::spawn_blocking(move || st.ca.issue_leaf(&req, &spki, &urls))
+        Ok(tokio::task::spawn_blocking(move || timed("leaf", || st.ca.issue_leaf(&req, &spki, &urls)))
             .await
             .context("signing task")??)
     }
@@ -155,6 +155,14 @@ impl AppState {
             detail["renewed_from"] = json!(old);
         }
         let action = if renewed_from.is_some() { "cert.renew" } else { "cert.issue" };
+        crate::metrics::inc(
+            "notario_certificates_issued_total",
+            &[
+                ("kind", if renewed_from.is_some() { "renew" } else { "issue" }),
+                ("profile", profile.as_str()),
+                ("source", origin.source),
+            ],
+        );
         audit::record(&self.db, &origin.actor(), action, Some(&issued.info.serial), Outcome::Ok, detail).await;
         db::get_cert(&self.db, &issued.info.serial)
             .await?
@@ -286,10 +294,11 @@ impl AppState {
         let number = prev.map(|p| p.crl_number + 1).unwrap_or(1);
         let st = self.clone();
         let count = revoked.len();
-        let der =
-            tokio::task::spawn_blocking(move || st.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next))
-                .await
-                .context("CRL signing task")??;
+        let der = tokio::task::spawn_blocking(move || {
+            timed("crl", || st.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next))
+        })
+        .await
+        .context("CRL signing task")??;
         let state =
             CrlState { crl_number: number, der, this_update: now.unix_timestamp(), next_update: next.unix_timestamp() };
         db::put_crl(&self.db, &state).await?;
@@ -331,6 +340,17 @@ impl AppState {
         let name = if row.common_name.is_empty() { row.serial.clone() } else { row.common_name.clone() };
         Ok(export::pkcs12(&key_der, &chain, password, &name, legacy)?)
     }
+}
+
+/// Run a signing operation and record its latency. Policy refusals are not signing errors.
+fn timed<T>(op: &str, f: impl FnOnce() -> notario_core::Result<T>) -> notario_core::Result<T> {
+    let start = std::time::Instant::now();
+    let r = f();
+    match &r {
+        Err(notario_core::Error::Policy(_)) => {}
+        r => crate::metrics::observe_signing(op, start.elapsed().as_secs_f64(), r.is_ok()),
+    }
+    r
 }
 
 pub fn ensure_nl(s: &str) -> String {

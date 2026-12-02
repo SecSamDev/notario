@@ -16,6 +16,10 @@ All notable changes to this project are documented here. The format follows
 - `init --key-type` chooses the intermediate key type (default `ecdsa-p384`).
 - `status` shows where the intermediate key lives; `backup` warns that a token key is not in
   the backup.
+- Prometheus metrics on a separate listener (`[metrics]`, off by default, optional bearer
+  token). They cover certificates by state and expiry, CRL freshness, CA expiry, endpoint
+  scan results, issuance, signing latency and errors, audit events, ACME errors and HTTP
+  responses. The README has example alert rules.
 
 ### Changed
 

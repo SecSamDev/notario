@@ -54,6 +54,7 @@ impl Outcome {
 
 /// Record an event. Never fails the caller: a database error is only logged.
 pub async fn record(db: &Db, actor: &Actor, action: &str, target: Option<&str>, outcome: Outcome, detail: Value) {
+    crate::metrics::inc("notario_audit_events_total", &[("action", action), ("outcome", outcome.as_str())]);
     let ip = actor.ip.map(|i| i.to_string());
     let client = ip.as_deref().unwrap_or("-");
     let tgt = target.unwrap_or("-");

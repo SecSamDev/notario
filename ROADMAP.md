@@ -32,7 +32,7 @@ Later candidates, not scheduled:
 ## Status
 
 - [x] 0.4.0 slice 1: key backend abstraction (`CaKey`, PKCS#11). Done 2026-12-02 and tested with SoftHSM2 (unit round trip + e2e section 10). Committed on `feat/0.4-hardening`.
-- [ ] 0.4.0 slice 2: `/metrics`
+- [x] 0.4.0 slice 2: `/metrics` (Prometheus text on a separate plain-HTTP listener, off by default, optional bearer token). Done 2026-12-02; e2e 177 checks green, including SoftHSM and lego. Committed on `feat/0.4-hardening`.
 - [ ] 0.4.0 slice 3: audit forwarding to the SIEM
 - [ ] 0.4.0 slice 4: TOTP
 - [ ] 0.5.0 SSH CA

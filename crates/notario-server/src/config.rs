@@ -50,6 +50,40 @@ pub struct Config {
     /// Where the signing keys live.
     #[serde(default, skip_serializing_if = "KeysConfig::is_default")]
     pub keys: KeysConfig,
+    /// Prometheus metrics on a separate listener.
+    #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
+    pub metrics: MetricsConfig,
+}
+
+/// Prometheus `/metrics` on its own plain-HTTP listener (metrics.rs). Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    /// Keep it on loopback unless a scraper on another host needs it; then set a token.
+    pub listen: String,
+    /// File with a bearer token scrapers must send (or set NOTARIO_METRICS_TOKEN).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token_file: Option<PathBuf>,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig { enabled: false, listen: "127.0.0.1:9469".into(), bearer_token_file: None }
+    }
+}
+
+impl MetricsConfig {
+    fn is_default(&self) -> bool {
+        *self == MetricsConfig::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.listen
+            .parse::<std::net::SocketAddr>()
+            .with_context(|| format!("metrics.listen '{}' is not an address:port", self.listen))?;
+        Ok(())
+    }
 }
 
 /// Signing keys (`[keys.intermediate]`). By default the intermediate key is the file
@@ -409,6 +443,7 @@ impl Config {
             notify: NotifyConfig::default(),
             oidc: OidcConfig::default(),
             keys: KeysConfig::default(),
+            metrics: MetricsConfig::default(),
         }
     }
 
@@ -418,6 +453,7 @@ impl Config {
         cfg.notify.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.oidc.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.keys.intermediate.validate("intermediate").with_context(|| format!("in {}", path.display()))?;
+        cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);
         }

@@ -101,6 +101,7 @@ impl From<crate::error::ServiceError> for AcmeError {
 
 impl IntoResponse for AcmeError {
     fn into_response(self) -> Response {
+        crate::metrics::inc("notario_acme_errors_total", &[("type", self.kind)]);
         let body = json!({
             "type": format!("urn:ietf:params:acme:error:{}", self.kind),
             "detail": self.detail,

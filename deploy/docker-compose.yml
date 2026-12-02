@@ -8,6 +8,8 @@ services:
     ports:
       - "80:80"     # CA certificates, CRL, trust installers (plain HTTP by design)
       - "443:443"   # web UI, REST API, ACME
+      # Prometheus metrics ([metrics] listen = "0.0.0.0:9469" plus a bearer token; see README):
+      # - "127.0.0.1:9469:9469"
     volumes:
       # Must be writable by uid 10001: mkdir -p data && sudo chown 10001 data
       - ./data:/var/lib/notario

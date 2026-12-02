@@ -301,6 +301,37 @@ pub async fn stats(db: &Db) -> Result<Stats> {
     Ok(Stats { total: row.0, active: row.1, expiring: row.2, expired: row.3, revoked: row.4 })
 }
 
+/// Active certificates (the server's own excluded) expiring within `days`.
+pub async fn count_expiring(db: &Db, days: i64) -> Result<i64> {
+    let n = now();
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM certificates
+         WHERE source != 'self' AND revoked_at IS NULL AND not_after >= ? AND not_after < ?",
+    )
+    .bind(n)
+    .bind(n + days * 86400)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Expiry of the newest unrevoked certificate the server issued for itself.
+pub async fn newest_self_cert_not_after(db: &Db) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar("SELECT MAX(not_after) FROM certificates WHERE source = 'self' AND revoked_at IS NULL")
+        .fetch_one(db)
+        .await?)
+}
+
+/// Unmuted endpoints by last scan status (`pending` = never scanned), and the latest scan time.
+pub async fn endpoint_status_counts(db: &Db) -> Result<(Vec<(String, i64)>, Option<i64>)> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(status, 'pending'), COUNT(*) FROM endpoints WHERE muted = 0 GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await?;
+    let last: Option<i64> = sqlx::query_scalar("SELECT MAX(last_scan_at) FROM endpoints").fetch_one(db).await?;
+    Ok((rows, last))
+}
+
 // ---------------------------------------------------------------- CRL
 
 pub struct CrlState {

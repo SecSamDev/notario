@@ -38,6 +38,10 @@ openssl verify -CAfile "$W/root/root.crt" "$W/intermediate.crt" >/dev/null && ok
 DNSP=15353
 sed -i 's/^allowed_suffixes = \[/allowed_suffixes = ["localhost", /; s/^http01_port = 80$/http01_port = '$H01'/; s/^dns_resolvers = \[\]$/dns_resolvers = ["127.0.0.1:'$DNSP'"]/' "$D/config.toml"
 grep -q '"localhost"' "$D/config.toml" && grep -q "http01_port = $H01" "$D/config.toml" && grep -q "127.0.0.1:$DNSP" "$D/config.toml" || fail "config edit"
+# Metrics on their own listener, with a bearer token.
+MET=19469
+echo "e2e-metrics-token" > "$W/metrics-token"
+printf '\n[metrics]\nenabled = true\nlisten = "127.0.0.1:%s"\nbearer_token_file = "%s"\n' $MET "$W/metrics-token" >> "$D/config.toml"
 
 echo "e2e-password-123" | "$SRV" --data-dir "$D" user set-password admin --password-stdin >/dev/null
 TOKEN=$("$SRV" --data-dir "$D" token e2e)
@@ -93,6 +97,20 @@ curl -fsS "http://127.0.0.1:$HTTP/crl/intermediate.crl" -o "$W/int.crl"
 openssl crl -inform DER -in "$W/int.crl" -out "$W/int.crl.pem"
 cat "$W/root/root.crt" "$W/intermediate.crt" "$W/int.crl.pem" > "$W/crlchain.pem"
 { openssl verify -crl_check -CAfile "$W/crlchain.pem" "$W/leaf.pem" 2>&1 || true; } | contains 'certificate revoked' && ok "openssl -crl_check reports the certificate as revoked" || fail "openssl -crl_check reports the certificate as revoked"
+
+# 4b. Prometheus metrics
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$MET/metrics")" = 401 ] && ok "metrics without the bearer token: 401" || fail "metrics without the bearer token: 401"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer wrong' "http://127.0.0.1:$MET/metrics")" = 401 ] && ok "metrics with a wrong token: 401" || fail "metrics with a wrong token: 401"
+curl -fsS -H "Authorization: Bearer $(cat "$W/metrics-token")" "http://127.0.0.1:$MET/metrics" > "$W/metrics.txt" && ok "metrics with the token: 200" || fail "metrics with the token: 200"
+contains 'notario_build_info{version="[0-9.]*",key_backend="file"} 1' < "$W/metrics.txt" && ok "metrics: build info shows the file key backend" || fail "metrics: build info"
+awk '/^notario_certificates_issued_total\{kind="issue",profile="tls-server",source="api"\}/ {found=$2>=1} END {exit !found}' "$W/metrics.txt" && ok "metrics: API issuance counted" || fail "metrics: API issuance counted"
+contains '^notario_audit_events_total{action="cert.revoke",outcome="ok"} 1$' < "$W/metrics.txt" && ok "metrics: revocation counted from the audit log" || fail "metrics: revocation counted"
+awk -v now="$(date +%s)" '/^notario_crl_next_update_timestamp_seconds / {ok=$2>now} END {exit !ok}' "$W/metrics.txt" && ok "metrics: CRL nextUpdate is in the future" || fail "metrics: CRL nextUpdate"
+awk '/^notario_signing_duration_seconds_count\{op="leaf"\}/ {ok=$2>0} END {exit !ok}' "$W/metrics.txt" && ok "metrics: signing latency histogram" || fail "metrics: signing latency histogram"
+contains '^notario_certificates{state="revoked"} 1$' < "$W/metrics.txt" && contains '^notario_ca_not_after_timestamp_seconds{ca="intermediate"} [0-9]' < "$W/metrics.txt" \
+  && ok "metrics: certificate and CA gauges" || fail "metrics: certificate and CA gauges"
+contains '^notario_http_requests_total{area="api",code="2xx"} [0-9]' < "$W/metrics.txt" && ok "metrics: HTTP requests by area" || fail "metrics: HTTP requests by area"
+{ "${C[@]}" -L "$U/metrics" 2>/dev/null || true; } | contains notario_build_info && fail "metrics leaked on the HTTPS listener" || ok "metrics are not served on the HTTPS listener"
 
 # 5. CLI
 export HOME="$W/home" XDG_CONFIG_HOME="$W/home/.config"
@@ -531,6 +549,7 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
     && ok "import-intermediate matches the certificate against the token key" || fail "import-intermediate with the token key"
   "$SRV" --data-dir "$HD" status | contains "PKCS#11, token 'e2e-ca', key 'notario-intermediate'" && ok "status shows the token key" || fail "status shows the token key"
   HTOKEN=$("$SRV" --data-dir "$HD" token e2e-hsm)
+  printf '\n[metrics]\nenabled = true\nlisten = "127.0.0.1:19479"\n' >> "$HD/config.toml"
   "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
   HPID=$!
   trap 'kill $SPID $HPID 2>/dev/null || true' EXIT
@@ -551,6 +570,7 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
     && ok "pkcs11: CRL signature verifies against the intermediate" || fail "pkcs11: CRL signature verifies"
   openssl crl -inform DER -in "$W/hsm.crl" -noout -text | tr 'a-f' 'A-F' | contains "$(echo "$HSERIAL" | tr 'a-f' 'A-F')" \
     && ok "pkcs11: revoked serial is in the CRL" || fail "pkcs11: revoked serial is in the CRL"
+  curl -fsS "http://127.0.0.1:19479/metrics" | contains 'key_backend="pkcs11"' && ok "pkcs11: metrics show the token key backend" || fail "pkcs11: metrics key backend"
   kill $HPID; wait $HPID 2>/dev/null || true
   "$SRV" --data-dir "$HD" backup --out "$W/hsm-backup.tar.gz" | contains 'NOT in the backup' && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -q intermediate.key \
     && ok "pkcs11: backup warns that the token key is not included" || fail "pkcs11: backup warning"

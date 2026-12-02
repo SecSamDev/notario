@@ -11,6 +11,7 @@ mod db;
 mod error;
 mod jobs;
 mod keystore;
+mod metrics;
 mod notify;
 mod oidc;
 mod paths;
@@ -929,11 +930,24 @@ async fn serve(data: DataDir) -> Result<()> {
             tracing::info!("HTTPS expects a PROXY protocol v1 header from {:?}", state.cfg.proxy.trusted);
             let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(tls_config)
                 .acceptor(clientip::ProxyProtocolAcceptor { trusted: trusted.clone() });
-            Box::pin(axum_server::bind(https_addr).acceptor(acceptor).handle(handle).serve(https_svc))
+            Box::pin(axum_server::bind(https_addr).acceptor(acceptor).handle(handle.clone()).serve(https_svc))
         } else {
-            Box::pin(axum_server::bind_rustls(https_addr, tls_config).handle(handle).serve(https_svc))
+            Box::pin(axum_server::bind_rustls(https_addr, tls_config).handle(handle.clone()).serve(https_svc))
         };
-    tokio::try_join!(http, https).context("server error (ports 80/443 need root or CAP_NET_BIND_SERVICE)")?;
+    let metrics: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>> =
+        if state.cfg.metrics.enabled {
+            let addr: SocketAddr = state.cfg.metrics.listen.parse().context("invalid metrics.listen")?;
+            let token = metrics::read_token(&state.cfg.metrics)?;
+            if token.is_none() && !addr.ip().is_loopback() {
+                tracing::warn!("metrics on {addr} without a bearer token: anyone who can reach it can scrape it");
+            }
+            tracing::info!("metrics on http://{addr}/metrics{}", if token.is_some() { " (bearer token)" } else { "" });
+            let app = metrics::router(state.clone(), token);
+            Box::pin(axum_server::bind(addr).handle(handle.clone()).serve(app.into_make_service()))
+        } else {
+            Box::pin(async { Ok(()) })
+        };
+    tokio::try_join!(http, https, metrics).context("server error (ports 80/443 need root or CAP_NET_BIND_SERVICE)")?;
     Ok(())
 }
 

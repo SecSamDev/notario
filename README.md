@@ -346,6 +346,7 @@ from = "Notario <notario@example.com>"
 | `acme.cert_days` | 90 | ACME certificate lifetime |
 | `acme.dns_resolvers` | system | DNS servers for dns-01, e.g. `["10.0.0.1"]` or `["10.0.0.1:5353"]` |
 | `keys.intermediate.backend` | `file` | `file` (`intermediate.key`) or `pkcs11`, with `module`, `token_label`, `key_label`, `pin_file`. See [Keys on a hardware token](#keys-on-a-hardware-token-pkcs11) |
+| `metrics.enabled` / `listen` / `bearer_token_file` | `false` / `127.0.0.1:9469` / none | Prometheus metrics on a separate listener. See [Monitoring](#monitoring) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
@@ -375,6 +376,60 @@ from = "Notario <notario@example.com>"
 | `code-signing` | RSA-3072 | 730 / 1095 | codeSigning |
 
 825 days is Apple's limit for TLS certificates that chain to a user-installed root.
+
+## Monitoring
+
+Notario serves Prometheus metrics on its own plain-HTTP listener, off by default and never on
+the public ports:
+
+```toml
+[metrics]
+enabled = true
+listen = "127.0.0.1:9469"                       # 0.0.0.0:9469 in Docker, with the port published
+bearer_token_file = "/etc/notario/metrics-token" # optional; or NOTARIO_METRICS_TOKEN
+```
+
+```yaml
+scrape_configs:
+  - job_name: notario
+    authorization: { credentials_file: /etc/prometheus/notario-token }
+    static_configs: [{ targets: ["ca.lan:9469"] }]
+```
+
+| Metric | What |
+|---|---|
+| `notario_build_info{version,key_backend}` | Version, and whether the intermediate key is a `file` or on `pkcs11` |
+| `notario_certificates{state}` | active, expiring (30 days), expired, revoked |
+| `notario_certificates_expiring{days}` | Active certificates expiring within each `notify.expiry_days` |
+| `notario_crl_next_update_timestamp_seconds`, `notario_crl_this_update_timestamp_seconds`, `notario_crl_number` | The current CRL |
+| `notario_ca_not_after_timestamp_seconds{ca}` | Expiry of `root`, `intermediate` and the `server`'s own certificate |
+| `notario_endpoints{status}` | Unmuted endpoints by last scan result (`pending` = not scanned yet) |
+| `notario_endpoint_last_scan_timestamp_seconds` | Last endpoint scan |
+| `notario_certificates_issued_total{kind,profile,source}` | Certificates signed since start |
+| `notario_signing_duration_seconds{op}`, `notario_signing_errors_total{op}` | Signing latency and failures (`leaf`, `crl`). A slow or failing token shows here |
+| `notario_audit_events_total{action,outcome}` | Every audit event: logins, refusals, revocations, `notify.failed`, … |
+| `notario_acme_errors_total{type}` | ACME errors by RFC 8555 type |
+| `notario_http_requests_total{area,code}` | Responses by area (`api`, `acme`, `web`, `public`) and status class |
+
+Gauges are read from the database at every scrape. Counters start at zero when the server
+starts. Times are Unix timestamps, so alerts subtract `time()`:
+
+```yaml
+groups:
+  - name: notario
+    rules:
+      - alert: NotarioCrlStale
+        expr: notario_crl_next_update_timestamp_seconds - time() < 2 * 3600
+      - alert: NotarioIntermediateExpiring
+        expr: notario_ca_not_after_timestamp_seconds{ca="intermediate"} - time() < 180 * 86400
+      - alert: NotarioEndpointProblems
+        expr: sum(notario_endpoints{status!~"ok|pending"}) > 0
+        for: 1h
+      - alert: NotarioSigningErrors
+        expr: increase(notario_signing_errors_total[15m]) > 0
+      - alert: NotarioNotificationsFailing
+        expr: increase(notario_audit_events_total{action="notify.failed"}[1d]) > 0
+```
 
 ## Operations
 
@@ -464,6 +519,8 @@ cargo deny check                       # licenses, RustSEC advisories, sources (
 `scripts/e2e.sh` runs:
 
 - Real `openssl verify`, CRL checks and a TLS handshake.
+- Prometheus metrics: the token check, the counters after issuance and revocation, the
+  CRL and CA gauges, and nothing served on the HTTPS listener.
 - Audit log, scoped-token and endpoint-scanner checks (against `openssl s_server` serving
   current, renewed, chain-less, self-signed and no certificates).
 - Users, teams and roles in the web UI and the API: team tokens, team admins, the team-scoped
