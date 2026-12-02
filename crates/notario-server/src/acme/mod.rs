@@ -301,11 +301,13 @@ async fn authenticate(state: &AppState, headers: &HeaderMap, uri: &Uri, body: &[
                 .next()
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| AcmeError::new(StatusCode::BAD_REQUEST, "accountDoesNotExist", "invalid kid"))?;
-            let acct = sqlx::query_as::<_, Account>(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} {ACCOUNT_JOIN} WHERE a.id = ?")))
-                .bind(id)
-                .fetch_optional(&state.db)
-                .await?
-                .ok_or_else(|| AcmeError::new(StatusCode::BAD_REQUEST, "accountDoesNotExist", "unknown account"))?;
+            let acct = sqlx::query_as::<_, Account>(sqlx::AssertSqlSafe(format!(
+                "SELECT {ACCOUNT_COLS} {ACCOUNT_JOIN} WHERE a.id = ?"
+            )))
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| AcmeError::new(StatusCode::BAD_REQUEST, "accountDoesNotExist", "unknown account"))?;
             if acct.status != "valid" {
                 return Err(AcmeError::unauthorized("account is deactivated"));
             }
@@ -356,11 +358,12 @@ async fn new_account(
     let _ = req.terms_of_service_agreed;
     let jwk = a.jwk.clone().unwrap();
     let thumb = jws::thumbprint(&jwk).map_err(AcmeError::malformed)?;
-    if let Some(existing) =
-        sqlx::query_as::<_, Account>(sqlx::AssertSqlSafe(format!("SELECT {ACCOUNT_COLS} {ACCOUNT_JOIN} WHERE a.thumbprint = ?")))
-            .bind(&thumb)
-            .fetch_optional(&state.db)
-            .await?
+    if let Some(existing) = sqlx::query_as::<_, Account>(sqlx::AssertSqlSafe(format!(
+        "SELECT {ACCOUNT_COLS} {ACCOUNT_JOIN} WHERE a.thumbprint = ?"
+    )))
+    .bind(&thumb)
+    .fetch_optional(&state.db)
+    .await?
     {
         return Ok(ok_with_location(url(&state, &format!("acct/{}", existing.id)), existing.to_json(&state)));
     }

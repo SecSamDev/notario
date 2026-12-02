@@ -332,10 +332,12 @@ pub async fn get(db: &Db, id: i64) -> Result<Option<Endpoint>> {
 
 /// Endpoints currently serving the certificate with this SHA-256 fingerprint.
 pub async fn serving(db: &Db, sha256: &str) -> Result<Vec<Endpoint>> {
-    Ok(sqlx::query_as::<_, Endpoint>(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM endpoints WHERE observed_sha256 = ? ORDER BY host")))
-        .bind(sha256)
-        .fetch_all(db)
-        .await?)
+    Ok(sqlx::query_as::<_, Endpoint>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM endpoints WHERE observed_sha256 = ? ORDER BY host"
+    )))
+    .bind(sha256)
+    .fetch_all(db)
+    .await?)
 }
 
 /// Normalise and validate a host typed by a user.

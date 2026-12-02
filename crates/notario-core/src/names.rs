@@ -108,8 +108,7 @@ mod tests {
     use super::*;
     #[test]
     fn parses_mixed() {
-        let s =
-            parse_sans(["wiki.lan, 10.0.0.5", "IP:fd00::1 *.apps.internal", "WIKI.lan"]).unwrap();
+        let s = parse_sans(["wiki.lan, 10.0.0.5", "IP:fd00::1 *.apps.internal", "WIKI.lan"]).unwrap();
         assert_eq!(
             s,
             vec![
