@@ -16,6 +16,9 @@ export NOTARIO_ROOT_PASSPHRASE="e2e root passphrase"
 pass=0
 ok() { printf '\033[32mPASS\033[0m %s\n' "$*"; pass=$((pass+1)); }
 fail() { printf '\033[31mFAIL\033[0m %s\n' "$*"; exit 1; }
+# `cmd | contains x` races under `set -o pipefail`: grep exits at the first match, the writer
+# gets SIGPIPE and the pipeline fails although the text was there. Read everything first.
+contains() { local s; s=$(cat); grep -q "$@" <<<"$s"; }
 
 cargo build -q --workspace
 BIN=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug
@@ -60,8 +63,8 @@ jq -r .certificate_pem "$W/issue.json" > "$W/leaf.pem"
 jq -r .private_key "$W/issue.json" > "$W/leaf.key"
 SERIAL=$(jq -r .certificate.serial "$W/issue.json")
 openssl verify -CAfile "$W/root/root.crt" -untrusted "$W/intermediate.crt" -purpose sslserver "$W/leaf.pem" >/dev/null && ok "API certificate verifies (sslserver purpose)" || fail "API certificate verifies (sslserver purpose)"
-openssl x509 -in "$W/leaf.pem" -noout -ext subjectAltName | grep -q 'IP Address:10.0.0.5' && ok "SANs include the IP" || fail "SANs include the IP"
-openssl x509 -in "$W/leaf.pem" -noout -text | grep -q "CA Issuers - URI:http://ca.lan:$HTTP/ca/intermediate.der" && ok "AIA extension present" || fail "AIA extension present"
+openssl x509 -in "$W/leaf.pem" -noout -ext subjectAltName | contains 'IP Address:10.0.0.5' && ok "SANs include the IP" || fail "SANs include the IP"
+openssl x509 -in "$W/leaf.pem" -noout -text | contains "CA Issuers - URI:http://ca.lan:$HTTP/ca/intermediate.der" && ok "AIA extension present" || fail "AIA extension present"
 [ "$(openssl pkey -in "$W/leaf.key" -pubout | openssl sha256)" = "$(openssl x509 -in "$W/leaf.pem" -pubkey -noout | openssl sha256)" ] && ok "private key matches" || fail "private key matches"
 
 openssl s_server -accept 127.0.0.1:18444 -cert "$W/leaf.pem" -cert_chain "$W/intermediate.crt" -key "$W/leaf.key" -www -quiet >/dev/null 2>&1 &
@@ -78,17 +81,17 @@ jq -n --rawfile csr "$W/app.csr" '{profile:"tls-server", csr:$csr}' | "${C[@]}" 
   && ok "CSR signed, SANs taken from the CSR, no key returned" || fail "CSR signed, SANs taken from the CSR, no key returned"
 "${C[@]}" "${AUTH[@]}" -d '{"profile":"code-signing","common_name":"Homelab Code Signing","organization":"Homelab"}' "$U/api/v1/certificates" > "$W/cs.json"
 CS=$(jq -r .certificate.serial "$W/cs.json")
-jq -r .certificate_pem "$W/cs.json" | openssl x509 -noout -ext extendedKeyUsage | grep -q 'Code Signing' && ok "code-signing EKU" || fail "code-signing EKU"
+jq -r .certificate_pem "$W/cs.json" | openssl x509 -noout -ext extendedKeyUsage | contains 'Code Signing' && ok "code-signing EKU" || fail "code-signing EKU"
 "${C[@]}" "${AUTH[@]}" -d '{"password":"pfxpass"}' "$U/api/v1/certificates/$CS/pfx" -o "$W/cs.pfx"
 [ "$(openssl pkcs12 -in "$W/cs.pfx" -passin pass:pfxpass -nokeys 2>/dev/null | grep -c 'BEGIN CERTIFICATE')" = 3 ] && ok "PFX opens with openssl and holds 3 certificates" || fail "PFX opens with openssl and holds 3 certificates"
 
 # 4. revoke → CRL
 "${C[@]}" "${AUTH[@]}" -X POST -d '{"reason":"key-compromise"}' "$U/api/v1/certificates/$SERIAL/revoke"
 curl -fsS "http://127.0.0.1:$HTTP/crl/intermediate.crl" -o "$W/int.crl"
-{ openssl crl -inform DER -in "$W/int.crl" -CAfile "$W/intermediate.crt" -noout 2>&1 || true; } | grep -q 'verify OK' && ok "CRL signature verifies" || fail "CRL signature verifies"
+{ openssl crl -inform DER -in "$W/int.crl" -CAfile "$W/intermediate.crt" -noout 2>&1 || true; } | contains 'verify OK' && ok "CRL signature verifies" || fail "CRL signature verifies"
 openssl crl -inform DER -in "$W/int.crl" -out "$W/int.crl.pem"
 cat "$W/root/root.crt" "$W/intermediate.crt" "$W/int.crl.pem" > "$W/crlchain.pem"
-{ openssl verify -crl_check -CAfile "$W/crlchain.pem" "$W/leaf.pem" 2>&1 || true; } | grep -q 'certificate revoked' && ok "openssl -crl_check reports the certificate as revoked" || fail "openssl -crl_check reports the certificate as revoked"
+{ openssl verify -crl_check -CAfile "$W/crlchain.pem" "$W/leaf.pem" 2>&1 || true; } | contains 'certificate revoked' && ok "openssl -crl_check reports the certificate as revoked" || fail "openssl -crl_check reports the certificate as revoked"
 
 # 5. CLI
 export HOME="$W/home" XDG_CONFIG_HOME="$W/home/.config"
@@ -96,7 +99,7 @@ FP=$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha256 | cut -d= -
 "$NOTARIO" login --server "https://127.0.0.1:$HTTPS" --token "$TOKEN" --fingerprint "$FP" >/dev/null && ok "notario login (fingerprint pinned)" || fail "notario login (fingerprint pinned)"
 "$NOTARIO" issue nas.lan --san 10.0.0.20 --out "$W/out" >/dev/null
 [ -f "$W/out/nas.lan.key" ] && [ "$(stat -c %a "$W/out/nas.lan.key")" = 600 ] && ok "notario issue writes the key with mode 600" || fail "notario issue writes the key with mode 600"
-"$NOTARIO" list --status revoked | grep -q wiki.lan && ok "notario list --status revoked" || fail "notario list --status revoked"
+"$NOTARIO" list --status revoked | contains wiki.lan && ok "notario list --status revoked" || fail "notario list --status revoked"
 NAS=$("$NOTARIO" list -q nas.lan --json | jq -r '.[0].serial')
 "$NOTARIO" renew "$NAS" --out "$W/out/renew" >/dev/null && [ -f "$W/out/renew/nas.lan.key" ] && ok "notario renew" || fail "notario renew"
 if "$NOTARIO" login --server "https://127.0.0.1:$HTTPS" --token "$TOKEN" --fingerprint "00:11" >/dev/null 2>&1; then fail "login accepted a wrong fingerprint"; else ok "notario login rejects a wrong fingerprint"; fi
@@ -104,11 +107,11 @@ if "$NOTARIO" login --server "https://127.0.0.1:$HTTPS" --token "$TOKEN" --finge
 # 6. web UI
 CJ="$W/cookies"
 "${C[@]}" -c "$CJ" -o /dev/null -d "username=admin&password=e2e-password-123&next=/" "$U/login"
-"${C[@]}" -b "$CJ" "$U/" | grep -q 'Expiring within 30 days' && ok "web login + dashboard" || fail "web login + dashboard"
-"${C[@]}" -b "$CJ" "$U/certs/$NAS" | grep -q 'nas.lan' && ok "certificate page" || fail "certificate page"
+"${C[@]}" -b "$CJ" "$U/" | contains 'Expiring within 30 days' && ok "web login + dashboard" || fail "web login + dashboard"
+"${C[@]}" -b "$CJ" "$U/certs/$NAS" | contains 'nas.lan' && ok "certificate page" || fail "certificate page"
 CSRF=$("${C[@]}" -b "$CJ" "$U/certs/new" | grep -o 'name="csrf" value="[^"]*"' | head -1 | cut -d'"' -f4)
 LOC=$("${C[@]}" -b "$CJ" -o /dev/null -w '%{redirect_url}' --data-urlencode "csrf=$CSRF" -d "profile=tls-server&mode=generate&common_name=web.lan&sans=10.1.1.1&days=30" "$U/certs/new")
-echo "$LOC" | grep -q '/certs/.*issued=1' && ok "issue via the web form" || fail "issue via the web form"
+echo "$LOC" | contains '/certs/.*issued=1' && ok "issue via the web form" || fail "issue via the web form"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1" -b "$CJ" -d "csrf=wrong&profile=tls-server&mode=generate&common_name=x.lan" "$U/certs/new")
 [ "$CODE" = 400 ] && ok "web form rejects a bad CSRF token" || fail "web form rejects a bad CSRF token"
 for p in /certs /certs/new /tokens /acme-admin /audit /endpoints /settings /install /docs/overview; do
@@ -130,9 +133,9 @@ jq -e 'any(.[]; .action=="auth.login" and .outcome=="ok" and .actor=="web:admin"
   && ok "audit: web logins (ok and failed)" || fail "audit: web logins"
 jq -e 'any(.[]; .action=="token.create" and .actor=="cli" and .target=="e2e")' "$W/audit.json" >/dev/null && ok "audit: CLI token creation" || fail "audit: CLI token creation"
 [ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=cert.revoke" | jq 'map(.action) | unique | join(",")' -r)" = cert.revoke ] && ok "audit: action filter" || fail "audit: action filter"
-"${C[@]}" -b "$CJ" "$U/certs/$SERIAL" | grep -q 'cert.revoke' && ok "audit: history on the certificate page" || fail "audit: certificate history"
-"${C[@]}" -b "$CJ" "$U/audit?action=auth." | grep -q 'audit-bad' && ok "audit: web page highlights failures" || fail "audit: web page"
-NOTARIO_AUDIT=$("$NOTARIO" audit --action cert.issue --since 1h) && echo "$NOTARIO_AUDIT" | grep -q 'nas.lan' && ok "notario audit" || fail "notario audit"
+"${C[@]}" -b "$CJ" "$U/certs/$SERIAL" | contains 'cert.revoke' && ok "audit: history on the certificate page" || fail "audit: certificate history"
+"${C[@]}" -b "$CJ" "$U/audit?action=auth." | contains 'audit-bad' && ok "audit: web page highlights failures" || fail "audit: web page"
+NOTARIO_AUDIT=$("$NOTARIO" audit --action cert.issue --since 1h) && echo "$NOTARIO_AUDIT" | contains 'nas.lan' && ok "notario audit" || fail "notario audit"
 
 # 6c. scoped API tokens
 K8S=$("$SRV" --data-dir "$D" token k8s --scope read,issue --names '*.k8s.lan' --profile tls-server --max-days 90 --expires 1d 2>/dev/null)
@@ -163,7 +166,7 @@ OLD=$("$SRV" --data-dir "$D" token old --expires 2000-01-01 2>/dev/null)
 CSRF=$("${C[@]}" -b "$CJ" "$U/tokens" | grep -o 'name="csrf" value="[^"]*"' | head -1 | cut -d'"' -f4)
 "${C[@]}" -b "$CJ" --data-urlencode "csrf=$CSRF" -d 'name=web-ro&scope=read&scope=revoke&names=*.web.lan&expires=30d' "$U/tokens" > "$W/tokens.html"
 grep -q 'read, revoke · names: \*.web.lan' "$W/tokens.html" && ok "web: create a scoped token" || fail "web: create a scoped token"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$CSRF" -d 'name=bad&scope=read&names=a.*.lan' "$U/tokens" | grep -q "only allowed as a leading" && ok "web: invalid name pattern is refused" || fail "web: invalid pattern"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$CSRF" -d 'name=bad&scope=read&names=a.*.lan' "$U/tokens" | contains "only allowed as a leading" && ok "web: invalid name pattern is refused" || fail "web: invalid pattern"
 
 # 6d. TLS endpoint scanner
 "${C[@]}" "${AUTH[@]}" -d '{"common_name":"scan.lan","sans":["127.0.0.1"],"days":200}' "$U/api/v1/certificates" > "$W/scan.json"
@@ -178,13 +181,13 @@ ep() { "${C[@]}" "${AUTH[@]}" "$U/api/v1/endpoints" | jq -c --arg e "127.0.0.1:$
 rescan() { "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$CSRF" -X POST "$U/endpoints/$EPID/scan"; }
 EPID=$(ep | jq -r .id)
 [ "$(ep | jq -r '[.status, .chain_complete, .serial] | join(" ")')" = "ok true $SCANSERIAL" ] && ok "scanner: endpoint serving the current certificate is ok" || fail "scanner: ok ($(ep))"
-"${C[@]}" -b "$CJ" "$U/certs/$SCANSERIAL" | grep -q "127.0.0.1:$SP" && ok "scanner: certificate page lists where it is served" || fail "scanner: seen on"
+"${C[@]}" -b "$CJ" "$U/certs/$SCANSERIAL" | contains "127.0.0.1:$SP" && ok "scanner: certificate page lists where it is served" || fail "scanner: seen on"
 "${C[@]}" "${AUTH[@]}" -X POST -d '{}' "$U/api/v1/certificates/$SCANSERIAL/renew" > "$W/scan2.json"
 SCAN2=$(jq -r .certificate.serial "$W/scan2.json")
 rescan
-[ "$(ep | jq -r .status)" = outdated ] && ep | jq -r .detail | grep -q "$SCAN2" && ok "scanner: renewed but not deployed → outdated" || fail "scanner: outdated ($(ep))"
-"${C[@]}" -b "$CJ" "$U/" | grep -q 'Endpoints needing attention' && ok "scanner: dashboard lists endpoints needing attention" || fail "scanner: dashboard"
-"$NOTARIO" endpoints --problems | grep -q "127.0.0.1:$SP.*outdated" && ok "notario endpoints --problems" || fail "notario endpoints --problems"
+[ "$(ep | jq -r .status)" = outdated ] && ep | jq -r .detail | contains "$SCAN2" && ok "scanner: renewed but not deployed → outdated" || fail "scanner: outdated ($(ep))"
+"${C[@]}" -b "$CJ" "$U/" | contains 'Endpoints needing attention' && ok "scanner: dashboard lists endpoints needing attention" || fail "scanner: dashboard"
+"$NOTARIO" endpoints --problems | contains "127.0.0.1:$SP.*outdated" && ok "notario endpoints --problems" || fail "notario endpoints --problems"
 kill $TPID; wait $TPID 2>/dev/null || true
 jq -r .certificate_pem "$W/scan2.json" > "$W/scan2.pem"
 serve_tls -cert "$W/scan2.pem" -key "$W/scan.key"
@@ -216,7 +219,7 @@ echo "alice-password-123" | "$SRV" --data-dir "$D" user add alice --password-std
 echo "bob-password-1234" | "$SRV" --data-dir "$D" user add bob --password-stdin >/dev/null
 "$SRV" --data-dir "$D" team add-member payments alice --role operator >/dev/null
 "$SRV" --data-dir "$D" team add-member payments bob --role viewer >/dev/null
-"$SRV" --data-dir "$D" user list | grep -q '^alice .*payments:operator' && ok "CLI: users, teams and roles" || fail "CLI: users and teams"
+"$SRV" --data-dir "$D" user list | contains '^alice .*payments:operator' && ok "CLI: users, teams and roles" || fail "CLI: users and teams"
 CA="$W/alice.cookies" CB="$W/bob.cookies"
 "${C[@]}" -c "$CA" -o /dev/null -d "username=alice&password=alice-password-123&next=/" "$U/login"
 "${C[@]}" -c "$CB" -o /dev/null -d "username=bob&password=bob-password-1234&next=/" "$U/login"
@@ -243,7 +246,7 @@ BCSRF=$("${C[@]}" -b "$CB" "$U/settings" | grep -o 'name="csrf" value="[^"]*"' |
 "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=access.denied&limit=100" | jq -e 'any(.[]; .actor=="web:bob") and any(.[]; .actor=="web:alice")' >/dev/null \
   && ok "audit: refused web requests are recorded (access.denied)" || fail "audit: access.denied"
 for p in /teams /teams/1 /admin/users "/certs?owner=none" "/certs?owner=1"; do [ "$(code -b "$CJ" "$U$p")" = 200 ] || fail "admin: page $p"; done
-"${C[@]}" -b "$CJ" "$U/certs?owner=1" | grep -q 'a.payments.lan' && ! "${C[@]}" -b "$CJ" "$U/certs?owner=none" | grep -q 'a.payments.lan' && ok "admin: owner filter (team / unowned)" || fail "admin: owner filter"
+"${C[@]}" -b "$CJ" "$U/certs?owner=1" | contains 'a.payments.lan' && ! "${C[@]}" -b "$CJ" "$U/certs?owner=none" | contains 'a.payments.lan' && ok "admin: owner filter (team / unowned)" || fail "admin: owner filter"
 "$SRV" --data-dir "$D" team update payments --names '*.other.lan' >/dev/null
 [ "$(code -b "$CA" "$U/certs/$PAY")" = 404 ] && ok "narrowing a team applies at once" || fail "team narrowing"
 "$SRV" --data-dir "$D" team update payments --names '*.payments.lan' >/dev/null
@@ -273,9 +276,9 @@ CISERIAL=$(jq -r .certificate.serial "$W/last.json")
 "${C[@]}" -c "$CA" -o /dev/null -d "username=alice&password=alice-password-123&next=/" "$U/login"
 [ "$(code -b "$CA" "$U/tokens")" = 200 ] && grep -q 'ci<div' "$W/last.json" && ! grep -q 'e2e<div' "$W/last.json" && ok "team admin sees only the team's tokens" || fail "team admin: token list"
 ACSRF=$("${C[@]}" -b "$CA" "$U/tokens" | grep -o 'name="csrf" value="[^"]*"' | head -1 | cut -d'"' -f4)
-"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=wide&team=1&scope=read&names=*.lan' "$U/tokens" | grep -q "outside the team" && ok "team admin: a token wider than the team is refused" || fail "team admin: wide token"
-"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=web-ci&team=1&scope=read&names=*.web.payments.lan' "$U/tokens" | grep -q 'New token "payments.*web-ci"' && ok "team admin creates a team token" || fail "team admin: team token"
-"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=global&scope=read' "$U/tokens" | grep -q 'choose a team' && ok "team admin cannot create global tokens" || fail "team admin: global token"
+"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=wide&team=1&scope=read&names=*.lan' "$U/tokens" | contains "outside the team" && ok "team admin: a token wider than the team is refused" || fail "team admin: wide token"
+"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=web-ci&team=1&scope=read&names=*.web.payments.lan' "$U/tokens" | contains 'New token "payments.*web-ci"' && ok "team admin creates a team token" || fail "team admin: team token"
+"${C[@]}" -b "$CA" --data-urlencode "csrf=$ACSRF" -d 'name=global&scope=read' "$U/tokens" | contains 'choose a team' && ok "team admin cannot create global tokens" || fail "team admin: global token"
 [ "$(code -b "$CA" "$U/acme-admin")" = 200 ] && ok "team admin: ACME page" || fail "team admin: ACME page"
 [ "$(code -b "$CA" "$U/certs/$PAY/key.pem")" = 200 ] && ok "team admin downloads the team's stored keys" || fail "team admin: key.pem"
 [ "$(code -b "$CA" "$U/audit")" = 200 ] && grep -q "$PAY" "$W/last.json" && ! grep -q "$NAS" "$W/last.json" && ok "team admin: audit page limited to the team" || fail "team admin: audit"
@@ -329,14 +332,14 @@ for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1
 if "$SRV" --data-dir "$D" team notify payments --webhook http://10.0.0.1/x >/dev/null 2>&1; then fail "webhook to a host outside the allow-list accepted"; else ok "notify: webhook hosts are limited (SSRF guard)"; fi
 "$SRV" --data-dir "$D" team notify payments --email ops@payments.lan --webhook "http://127.0.0.1:$HOOKP/hook" --kind json >/dev/null && ok "CLI: team notification settings" || fail "CLI: team notify"
 "${C[@]}" "${AUTH[@]}" -d '{"common_name":"soon.payments.lan","days":5}' "$U/api/v1/certificates" >/dev/null
-"$SRV" --data-dir "$D" notify run --dry-run | grep -q 'team payments: 1 certificate' && ok "notify run --dry-run" || fail "notify dry run"
+"$SRV" --data-dir "$D" notify run --dry-run | contains 'team payments: 1 certificate' && ok "notify run --dry-run" || fail "notify dry run"
 [ ! -s "$W/hooks.txt" ] || fail "dry run sent something"
 "$SRV" --data-dir "$D" notify run > "$W/notify1.txt" || { cat "$W/notify1.txt"; fail "notify run"; }
 [ "$(wc -l < "$W/hooks.txt")" = 1 ] && jq -e '.event == "notario.digest" and .team == "payments" and (.certificates | length == 1) and .certificates[0].name == "soon.payments.lan" and .certificates[0].threshold == 7' "$W/hooks.txt" >/dev/null \
   && ok "notify: one webhook digest for the team's expiring certificate" || fail "notify webhook: $(cat "$W/hooks.txt")"
 grep -q 'Subject: \[Notario\] 1 certificate expiring (team payments)' "$W/mail.txt" && grep -q 'soon.payments.lan' "$W/mail.txt" && grep -q '^To: ops@payments.lan' "$W/mail.txt" \
   && ok "notify: one email to the team" || fail "notify email: $(head -c 600 "$W/mail.txt")"
-"$SRV" --data-dir "$D" notify run | grep -q 'Nothing to send' && [ "$(wc -l < "$W/hooks.txt")" = 1 ] && ok "notify: a second run sends nothing" || fail "notify: dedupe"
+"$SRV" --data-dir "$D" notify run | contains 'Nothing to send' && [ "$(wc -l < "$W/hooks.txt")" = 1 ] && ok "notify: a second run sends nothing" || fail "notify: dedupe"
 "$SRV" --data-dir "$D" team notify payments --email ops@payments.lan --webhook "http://127.0.0.1:1/closed" >/dev/null
 "${C[@]}" "${AUTH[@]}" -d '{"common_name":"soon2.payments.lan","days":3}' "$U/api/v1/certificates" >/dev/null
 if "$SRV" --data-dir "$D" notify run > "$W/notify2.txt" 2>&1; then fail "a failed webhook was reported as sent"; fi
@@ -347,7 +350,7 @@ grep -q 'email.*sent' "$W/notify2.txt" && grep -q 'webhook.*FAILED' "$W/notify2.
   && ok "notify: what failed is retried on the next run (and only that)" || fail "notify: retry $(cat "$W/notify3.txt")"
 "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=notify." | jq -e 'any(.[]; .action=="notify.sent") and any(.[]; .action=="notify.failed" and .outcome=="failed")' >/dev/null \
   && ok "audit: notifications sent and failed" || fail "audit: notify"
-"$SRV" --data-dir "$D" notify test --team payments | grep -q 'webhook.*sent' && tail -1 "$W/hooks.txt" | jq -e '.event == "notario.test"' >/dev/null && ok "notify test" || fail "notify test"
+"$SRV" --data-dir "$D" notify test --team payments | contains 'webhook.*sent' && tail -1 "$W/hooks.txt" | jq -e '.event == "notario.test"' >/dev/null && ok "notify test" || fail "notify test"
 
 # 6h. web forms: users, teams, members and notifications, as the admin and as a team admin
 csrf() { "${C[@]}" -b "$1" "$U/settings" | grep -o 'name="csrf" value="[^"]*"' | head -1 | cut -d'"' -f4; }
@@ -357,15 +360,15 @@ XC=$(csrf "$CJ") CC="$W/carol.cookies"
 "${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d "username=carol" "$U/admin/users" > "$W/users.html"
 CPW=$(pw "$W/users.html")
 [ -n "$CPW" ] && grep -q 'Password for carol (shown once)' "$W/users.html" && ok "web: create a user (password shown once)" || fail "web: create user"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d "username=bad name" "$U/admin/users" | grep -q 'invalid user name' && ok "web: invalid user name refused" || fail "web: user name"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d "username=carol" "$U/admin/users" | grep -q 'already exists' && ok "web: duplicate user refused" || fail "web: duplicate user"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d "username=bad name" "$U/admin/users" | contains 'invalid user name' && ok "web: invalid user name refused" || fail "web: user name"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d "username=carol" "$U/admin/users" | contains 'already exists' && ok "web: duplicate user refused" || fail "web: duplicate user"
 CID=$(uid carol) AID=$(uid admin)
 [ "$(code -c "$CC" -d "username=carol&password=$CPW&next=/" "$U/login")" = 303 ] && ok "web: the new user logs in" || fail "web: carol login"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" -d admin=1 "$U/admin/users/$CID/admin"
 [ "$(code -b "$CC" "$U/admin/users")" = 200 ] && ok "web: make admin (applies to a live session)" || fail "web: make admin"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" -d admin=0 "$U/admin/users/$CID/admin"
 [ "$(code -b "$CC" "$U/admin/users")" = 403 ] && ok "web: remove admin" || fail "web: remove admin"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d admin=0 "$U/admin/users/$AID/admin" | grep -q 'last enabled administrator' && ok "web: the last admin can't be demoted" || fail "web: last admin"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d admin=0 "$U/admin/users/$AID/admin" | contains 'last enabled administrator' && ok "web: the last admin can't be demoted" || fail "web: last admin"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" "$U/admin/users/$CID/disable"
 [ "$(code -b "$CC" "$U/")" = 303 ] && ok "web: disable a user" || fail "web: disable"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" "$U/admin/users/$CID/enable"
@@ -375,40 +378,40 @@ CPW2=$(pw "$W/reset.html")
   && ok "web: enable + reset password (old one stops working)" || fail "web: reset password"
 LOC=$("${C[@]}" -b "$CJ" -o /dev/null -w '%{redirect_url}' --data-urlencode "csrf=$XC" --data-urlencode $'names=*.ops.lan\n10.30.0.0/16' -d 'name=ops&profile=tls-server&max_days=30&description=Operations' "$U/teams")
 OPS=$(echo "$LOC" | sed -n 's#.*/teams/\([0-9]*\)?created=1#\1#p')
-[ -n "$OPS" ] && "${C[@]}" -b "$CJ" "$U/teams/$OPS" | grep -q 'profiles: tls-server · names: \*.ops.lan, 10.30.0.0/16 · ≤ 30 days' && ok "web: create a team" || fail "web: create team ($LOC)"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'name=bad&names=a.*.lan' "$U/teams" | grep -q 'only allowed as a leading' && ok "web: invalid team pattern refused" || fail "web: team pattern"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'name=ops&names=*.x.lan' "$U/teams" | grep -q 'already exists' && ok "web: duplicate team refused" || fail "web: duplicate team"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" --data-urlencode $'names=*.ops.lan\n*.infra.lan' -d 'profile=tls-server&max_days=30' "$U/teams/$OPS" | grep -q 'names: \*.ops.lan, \*.infra.lan' && ok "web: update a team's names" || fail "web: update team"
-"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'username=nobody&role=viewer' "$U/teams/$OPS/members" | grep -q 'No user named .*nobody' && ok "web: unknown member refused" || fail "web: unknown member"
+[ -n "$OPS" ] && "${C[@]}" -b "$CJ" "$U/teams/$OPS" | contains 'profiles: tls-server · names: \*.ops.lan, 10.30.0.0/16 · ≤ 30 days' && ok "web: create a team" || fail "web: create team ($LOC)"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'name=bad&names=a.*.lan' "$U/teams" | contains 'only allowed as a leading' && ok "web: invalid team pattern refused" || fail "web: team pattern"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'name=ops&names=*.x.lan' "$U/teams" | contains 'already exists' && ok "web: duplicate team refused" || fail "web: duplicate team"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" --data-urlencode $'names=*.ops.lan\n*.infra.lan' -d 'profile=tls-server&max_days=30' "$U/teams/$OPS" | contains 'names: \*.ops.lan, \*.infra.lan' && ok "web: update a team's names" || fail "web: update team"
+"${C[@]}" -b "$CJ" --data-urlencode "csrf=$XC" -d 'username=nobody&role=viewer' "$U/teams/$OPS/members" | contains 'No user named .*nobody' && ok "web: unknown member refused" || fail "web: unknown member"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" -d 'username=carol&role=admin' "$U/teams/$OPS/members"
 CC2=$(csrf "$CC")
 [ "$(code -b "$CC" --data-urlencode "csrf=$CC2" -d 'names=*.lan' "$U/teams/$OPS")" = 403 ] && ok "web: a team admin can't change the team's names" || fail "web: team admin policy"
 "${C[@]}" -b "$CC" -o /dev/null --data-urlencode "csrf=$CC2" -d 'username=bob&role=viewer' "$U/teams/$OPS/members"
 "${C[@]}" -b "$CC" -o /dev/null --data-urlencode "csrf=$CC2" -d 'username=bob&role=operator' "$U/teams/$OPS/members"
-"$SRV" --data-dir "$D" user list | grep -q '^bob .*ops:operator' && ok "web: a team admin adds a member and changes the role" || fail "web: team admin members"
+"$SRV" --data-dir "$D" user list | contains '^bob .*ops:operator' && ok "web: a team admin adds a member and changes the role" || fail "web: team admin members"
 "${C[@]}" -b "$CC" -o /dev/null --data-urlencode "csrf=$CC2" "$U/teams/$OPS/members/$(uid bob)/remove"
-! "$SRV" --data-dir "$D" user list | grep -q '^bob .*ops:' && ok "web: a team admin removes a member" || fail "web: remove member"
+! "$SRV" --data-dir "$D" user list | contains '^bob .*ops:' && ok "web: a team admin removes a member" || fail "web: remove member"
 [ "$(code -b "$CC" --data-urlencode "csrf=$CC2" -d 'username=bob&role=admin' "$U/teams/1/members")" = 404 ] && ok "web: a team admin can't touch other teams" || fail "web: other team"
-"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" -d 'emails=ops@ops.lan&webhook_url=http://10.0.0.1/x&webhook_kind=slack&endpoints=1' "$U/teams/$OPS/notify" | grep -q 'is not allowed' \
+"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" -d 'emails=ops@ops.lan&webhook_url=http://10.0.0.1/x&webhook_kind=slack&endpoints=1' "$U/teams/$OPS/notify" | contains 'is not allowed' \
   && ok "web: team webhook outside the allow-list refused" || fail "web: notify SSRF"
-"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" -d "emails=ops@ops.lan&webhook_url=http://127.0.0.1:$HOOKP/hook&webhook_kind=slack&endpoints=1" "$U/teams/$OPS/notify" | grep -q 'Notification settings saved' \
+"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" -d "emails=ops@ops.lan&webhook_url=http://127.0.0.1:$HOOKP/hook&webhook_kind=slack&endpoints=1" "$U/teams/$OPS/notify" | contains 'Notification settings saved' \
   && ok "web: team notification settings" || fail "web: notify settings"
-"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" "$U/teams/$OPS/notify/test" | grep -q 'Test sent' && tail -1 "$W/hooks.txt" | jq -e '.text | contains("Test notification for team ops")' >/dev/null \
+"${C[@]}" -b "$CC" --data-urlencode "csrf=$CC2" "$U/teams/$OPS/notify/test" | contains 'Test sent' && tail -1 "$W/hooks.txt" | jq -e '.text | contains("Test notification for team ops")' >/dev/null \
   && ok "web: send test (Slack format)" || fail "web: send test"
-"${C[@]}" -b "$CC" "$U/settings" | grep -q "/teams/$OPS\">ops</a>" && ok "web: settings list the user's teams" || fail "web: settings teams"
-[ "$(code -b "$CC" "$U/certs/$PAY")" = 404 ] && ! "${C[@]}" -b "$CA" "$U/certs/$PAY" | grep -q 'web:carol' && ! "${C[@]}" -b "$CA" "$U/audit" | grep -q 'web:carol' \
-  && "${C[@]}" -b "$CJ" "$U/certs/$PAY" | grep -q 'web:carol' && ok "probing another team's certificate is visible to admins only" || fail "history: probe visibility"
+"${C[@]}" -b "$CC" "$U/settings" | contains "/teams/$OPS\">ops</a>" && ok "web: settings list the user's teams" || fail "web: settings teams"
+[ "$(code -b "$CC" "$U/certs/$PAY")" = 404 ] && ! "${C[@]}" -b "$CA" "$U/certs/$PAY" | contains 'web:carol' && ! "${C[@]}" -b "$CA" "$U/audit" | contains 'web:carol' \
+  && "${C[@]}" -b "$CJ" "$U/certs/$PAY" | contains 'web:carol' && ok "probing another team's certificate is visible to admins only" || fail "history: probe visibility"
 "${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$XC" "$U/teams/$OPS/delete"
-[ "$(code -b "$CC" "$U/teams/$OPS")" = 404 ] && ! "${C[@]}" -b "$CJ" "$U/teams" | grep -q ">ops<" && ok "web: delete a team" || fail "web: delete team"
+[ "$(code -b "$CC" "$U/teams/$OPS")" = 404 ] && ! "${C[@]}" -b "$CJ" "$U/teams" | contains ">ops<" && ok "web: delete a team" || fail "web: delete team"
 kill $HPID $MPID 2>/dev/null || true
 
 # 7. docs, installers, skill
 curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh" && sh -n "$W/linux.sh" && ok "linux.sh is valid sh" || fail "linux.sh is valid sh"
 grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" "$W/linux.sh" && ok "linux.sh pins the root SHA-256" || fail "linux.sh pins the root SHA-256"
-curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | grep -q "$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" && ok "windows.ps1 pins the root thumbprint" || fail "windows.ps1 pins the root thumbprint"
-curl -fsS "http://127.0.0.1:$HTTP/skill/notario.zip" -o "$W/skill.zip" && unzip -l "$W/skill.zip" | grep -q 'notario/SKILL.md' && ok "skill zip" || fail "skill zip"
-unzip -p "$W/skill.zip" notario/SKILL.md | head -3 | grep -q '^name: notario' && ok "SKILL.md front matter" || fail "SKILL.md front matter"
-for t in overview trust services acme code-signing api; do curl -fsS "http://127.0.0.1:$HTTP/docs/$t" | grep -q '<article' || fail "docs $t"; done
+curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | contains "$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" && ok "windows.ps1 pins the root thumbprint" || fail "windows.ps1 pins the root thumbprint"
+curl -fsS "http://127.0.0.1:$HTTP/skill/notario.zip" -o "$W/skill.zip" && unzip -l "$W/skill.zip" | contains 'notario/SKILL.md' && ok "skill zip" || fail "skill zip"
+unzip -p "$W/skill.zip" notario/SKILL.md | head -3 | contains '^name: notario' && ok "SKILL.md front matter" || fail "SKILL.md front matter"
+for t in overview trust services acme code-signing api; do curl -fsS "http://127.0.0.1:$HTTP/docs/$t" | contains '<article' || fail "docs $t"; done
 ok "docs pages render"
 
 if command -v docker >/dev/null && docker image inspect debian:bookworm-slim >/dev/null 2>&1; then
@@ -439,7 +442,7 @@ if [ "${SKIP_ACME:-0}" != 1 ] && command -v docker >/dev/null; then
   fi
   ACME_BY=$("${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates?q=app.localhost" | jq -r '[.[] | select(.source == "acme")][0].requested_by')
   [[ "$ACME_BY" =~ ^acme:lego#[0-9]+$ ]] && ok "ACME cert names its account by EAB label ($ACME_BY)" || fail "ACME requested_by is '$ACME_BY'"
-  "${C[@]}" -b "$CJ" "$U/certs?acme_account=${ACME_BY##*#}" | grep -q 'app.localhost' \
+  "${C[@]}" -b "$CJ" "$U/certs?acme_account=${ACME_BY##*#}" | contains 'app.localhost' \
     && ok "web: per-account certificate list (/certs?acme_account=)" || fail "web: /certs?acme_account="
   if "${LEGO[@]}" --domains app.localhost --http --http.port ":$H01" renew --days 365 > "$W/lego-renew.log" 2>&1; then
     ok "lego renewed over ACME (existing account)"
@@ -494,10 +497,10 @@ grep -q '^https_proxy_protocol = true' "$D/config.toml" || fail "enable https_pr
 "$SRV" --data-dir "$D" serve > "$W/server2.log" 2>&1 &
 SPID=$!
 for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
-"${C[@]}" --haproxy-clientip 203.0.113.7 "$U/install" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | grep -q 'client=203.0.113.7 .*path=/install'  \
+"${C[@]}" --haproxy-clientip 203.0.113.7 "$U/install" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | contains 'client=203.0.113.7 .*path=/install'  \
   && ok "HTTPS with a PROXY v1 header logs the announced client IP" || fail "HTTPS with a PROXY v1 header logs the announced client IP"
 if "${C[@]}" -o /dev/null "$U/health" 2>/dev/null; then fail "HTTPS without a PROXY header was accepted"; else ok "HTTPS without a PROXY header is refused"; fi
-curl -fsS -H 'X-Real-IP: 198.51.100.9' "http://127.0.0.1:$HTTP/ca/root.crt" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | grep -q 'client=198.51.100.9 .*path=/ca/root.crt'  \
+curl -fsS -H 'X-Real-IP: 198.51.100.9' "http://127.0.0.1:$HTTP/ca/root.crt" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | contains 'client=198.51.100.9 .*path=/ca/root.crt'  \
   && ok "HTTP X-Real-IP from a trusted proxy is used" || fail "HTTP X-Real-IP from a trusted proxy is used"
 
 echo
