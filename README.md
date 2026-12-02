@@ -14,6 +14,9 @@ It has not been independently audited: read [Security notes](#security-notes) an
 - **REST API** and the **`notario` CLI** for scripts and CI, with **scoped API tokens**: limit a
   token to some actions (`read`, `issue`, `revoke`, `keys`, `audit`), profiles, names such as
   `*.k8s.lan`, a maximum validity and an expiry date.
+- **Single sign-on (OIDC)** for the web UI, e.g. through Authelia or Keycloak: accounts are
+  created at first login, the administrator flag follows a group, and local passwords stay for
+  break-glass. See [Single sign-on](#single-sign-on-oidc).
 - **Users, teams and roles.** Teams own the certificates for their names (`*.payments.lan`,
   `10.20.0.0/16`); members are viewers, operators or team admins. Team tokens and team ACME keys
   can never do more than their team. See [Users and teams](#users-and-teams).
@@ -198,6 +201,52 @@ The same is available in the web UI under **Users** and **Teams**. **Upgrading:*
 existed before teams become administrators, and existing tokens and EAB keys stay global, so
 nothing changes until you create teams.
 
+## Single sign-on (OIDC)
+
+The web UI can log people in through an OpenID Connect provider (Authelia, Keycloak, …):
+authorization code with PKCE, `state`, `nonce` and a browser-binding cookie. The REST API,
+the CLI and ACME are not affected.
+
+1. Register Notario at the provider as a **confidential** client: `client_secret_basic`, the
+   authorization code grant only, scopes `openid profile email groups`, and the redirect URI
+   `https://<hostname>/auth/callback`.
+2. Put the client secret in a file only the server can read (or in
+   `NOTARIO_OIDC_CLIENT_SECRET`) and configure it:
+
+   ```toml
+   [oidc]
+   enabled = true
+   issuer = "https://auth.example.lan"      # exactly as the provider publishes it
+   client_id = "notario"
+   client_secret_file = "/var/lib/notario/oidc-client-secret"
+   admin_group = "notario-admins"            # these become administrators
+   user_group = "notario-users"              # these may log in (admin_group may too)
+   button_label = "Sign in with SSO"
+   password_login = true                     # keep the break-glass password form
+   # redirect_url = "https://ca.example.lan/auth/callback"   # default: https_url + /auth/callback
+   # ca_file = "/etc/notario/idp-ca.pem"     # only if the provider's certificate is not from this CA
+   ```
+3. Restart the server. The login page shows the button.
+
+How accounts work:
+
+- **Matched by subject, never by name.** The first SSO login creates the account, keyed on the
+  provider's `sub`, with the name from `preferred_username` and no usable password. Renaming the
+  user at the provider changes nothing here.
+- **A name that is already a local account is refused**, so nobody takes over `admin` by
+  creating an `admin` at the provider. The error shows the subject. An administrator links the
+  two on the server with `notario-server user link-oidc <name> <sub>`; the account keeps its
+  password. `user unlink-oidc <name>` undoes it.
+- **Roles:** membership of `admin_group` sets the administrator flag at every login (the last
+  enabled administrator is never demoted). People in neither group are refused. Team
+  memberships are managed in Notario as before. **Disabled** in Notario wins over the provider.
+- **Break-glass:** keep at least one local administrator with a password (the one `init`
+  created). The provider is contacted only when someone clicks the button, so Notario starts
+  and keeps issuing certificates while it is down, including the provider's own certificate.
+  `password_login = false` hides the form and refuses `POST /login`; turn it back on to recover.
+- Logins are audited as `auth.login` with `method` `oidc` or `password`; accounts created by
+  SSO as `user.create` with `source: oidc`.
+
 ## Notifications
 
 Once a day, after `notify.hour_utc`, every active certificate that crosses one of
@@ -318,6 +367,12 @@ from = "Notario <notario@example.com>"
 - **The intermediate key and `master.key` live in the data dir**, mode 0600, which is 0700.
   Anyone who can read them can issue certificates that every client trusts. Name
   constraints (`--permit-dns`) limit the damage if they leak.
+- **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
+  `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
+  `state` is single-use, expires after 10 minutes and is bound to the browser that started the
+  login. Answers from the provider are size-limited and redirects are not followed. The
+  provider's TLS certificate must chain to this CA's root, the built-in roots or `oidc.ca_file`.
+  MFA is the provider's job (Authelia: `authorization_policy: two_factor`).
 - **Web UI:** argon2 passwords, HttpOnly + Secure + SameSite cookies, and per-session CSRF
   tokens. The API uses bearer tokens, stored hashed. Failed logins are rate limited per client
   IP (20, then one every 15 s) and per user name (10, then one a minute); the server answers
@@ -347,7 +402,7 @@ from = "Notario <notario@example.com>"
   - OCSP (revocation is via CRL).
   - The tls-alpn-01 challenge.
   - A built-in RFC 3161 timestamp server (use a public TSA when code signing).
-  - Single sign-on (OIDC) and MFA.
+  - Built-in MFA for local accounts (use single sign-on with a provider that does MFA).
 
 ## Development
 

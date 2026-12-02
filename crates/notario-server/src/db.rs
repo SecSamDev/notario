@@ -344,9 +344,22 @@ pub struct User {
     pub is_admin: bool,
     pub disabled: bool,
     pub created_at: i64,
+    /// OpenID Connect subject this user logs in as (single sign-on), if linked.
+    pub oidc_sub: Option<String>,
 }
 
-const USER_COLS: &str = "id, username, password_hash, is_admin, disabled, created_at";
+/// Password hash of users created by single sign-on: not a PHC string, so no password
+/// ever matches it (`verify_password` returns false).
+pub const NO_PASSWORD: &str = "!oidc";
+
+impl User {
+    /// Has a password that can be used to log in (break-glass accounts).
+    pub fn has_password(&self) -> bool {
+        self.password_hash != NO_PASSWORD
+    }
+}
+
+const USER_COLS: &str = "id, username, password_hash, is_admin, disabled, created_at, oidc_sub";
 
 pub async fn user_by_name(db: &Db, name: &str) -> Result<Option<User>> {
     Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users WHERE username = ?")))
@@ -363,7 +376,9 @@ pub async fn get_user(db: &Db, id: i64) -> Result<Option<User>> {
 }
 
 pub async fn list_users(db: &Db) -> Result<Vec<User>> {
-    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users ORDER BY username"))).fetch_all(db).await?)
+    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users ORDER BY username")))
+        .fetch_all(db)
+        .await?)
 }
 
 /// User names: letters, digits and `._@-`, at most 64 characters.
@@ -415,11 +430,13 @@ pub async fn set_user_admin(db: &Db, id: i64, admin: bool) -> Result<bool> {
 /// disable the last enabled admin.
 pub async fn set_user_disabled(db: &Db, id: i64, disabled: bool) -> Result<bool> {
     let r = if disabled {
-        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE users SET disabled = 1 WHERE id = ? AND (is_admin = 0 OR {OTHER_ADMIN})")))
-            .bind(id)
-            .bind(id)
-            .execute(db)
-            .await?
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE users SET disabled = 1 WHERE id = ? AND (is_admin = 0 OR {OTHER_ADMIN})"
+        )))
+        .bind(id)
+        .bind(id)
+        .execute(db)
+        .await?
     } else {
         sqlx::query("UPDATE users SET disabled = 0 WHERE id = ?").bind(id).execute(db).await?
     };
@@ -427,6 +444,44 @@ pub async fn set_user_disabled(db: &Db, id: i64, disabled: bool) -> Result<bool>
         delete_user_sessions(db, id).await?;
     }
     Ok(r.rows_affected() == 1)
+}
+
+pub async fn user_by_oidc_sub(db: &Db, sub: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM users WHERE oidc_sub = ?")))
+        .bind(sub)
+        .fetch_optional(db)
+        .await?)
+}
+
+/// Create a user that logs in only through single sign-on. Fails when the name is taken.
+pub async fn create_oidc_user(db: &Db, name: &str, sub: &str, admin: bool) -> Result<i64> {
+    if user_by_name(db, name).await?.is_some() {
+        anyhow::bail!("user '{name}' already exists");
+    }
+    let r: (i64,) = sqlx::query_as(
+        "INSERT INTO users (username, password_hash, created_at, is_admin, oidc_sub) VALUES (?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(name)
+    .bind(NO_PASSWORD)
+    .bind(now())
+    .bind(admin)
+    .bind(sub)
+    .fetch_one(db)
+    .await?;
+    Ok(r.0)
+}
+
+/// Link a user to an OpenID Connect subject, or unlink it with `None`. Fails when another
+/// user already has that subject.
+pub async fn set_oidc_sub(db: &Db, id: i64, sub: Option<&str>) -> Result<()> {
+    if let Some(s) = sub
+        && let Some(other) = user_by_oidc_sub(db, s).await?
+        && other.id != id
+    {
+        anyhow::bail!("subject is already linked to user '{}'", other.username);
+    }
+    sqlx::query("UPDATE users SET oidc_sub = ? WHERE id = ?").bind(sub).bind(id).execute(db).await?;
+    Ok(())
 }
 
 pub async fn upsert_user(db: &Db, name: &str, password_hash: &str) -> Result<()> {
@@ -473,7 +528,7 @@ pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
         csrf: String,
     }
     let r = sqlx::query_as::<_, Row>(
-        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, s.csrf
+        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, u.oidc_sub, s.csrf
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
     )
@@ -597,10 +652,12 @@ pub async fn list_tokens(db: &Db, teams: Option<&[i64]>) -> Result<Vec<ApiToken>
 }
 
 pub async fn get_token(db: &Db, id: i64) -> Result<Option<ApiToken>> {
-    Ok(sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!("SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.id = ?")))
-        .bind(id)
-        .fetch_optional(db)
-        .await?)
+    Ok(sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(db)
+    .await?)
 }
 
 pub async fn delete_token(db: &Db, id: i64) -> Result<bool> {
@@ -618,10 +675,12 @@ pub async fn delete_expired_tokens(db: &Db, teams: Option<&[i64]>) -> Result<Vec
 
 /// Look up a token by hash. Records its use unless it has expired.
 pub async fn use_token(db: &Db, token_hash: &str) -> Result<Option<ApiToken>> {
-    let t = sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!("SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.token_hash = ?")))
-        .bind(token_hash)
-        .fetch_optional(db)
-        .await?;
+    let t = sqlx::query_as::<_, ApiToken>(sqlx::AssertSqlSafe(format!(
+        "SELECT {TOKEN_COLS} FROM {TOKEN_FROM} WHERE a.token_hash = ?"
+    )))
+    .bind(token_hash)
+    .fetch_optional(db)
+    .await?;
     if let Some(t) = &t
         && !t.is_expired()
     {
@@ -854,7 +913,9 @@ pub async fn team_notify(db: &Db, team_id: i64) -> Result<TeamNotify> {
 }
 
 pub async fn all_team_notify(db: &Db) -> Result<Vec<TeamNotify>> {
-    Ok(sqlx::query_as::<_, TeamNotify>(sqlx::AssertSqlSafe(format!("SELECT {NOTIFY_COLS} FROM teams"))).fetch_all(db).await?)
+    Ok(sqlx::query_as::<_, TeamNotify>(sqlx::AssertSqlSafe(format!("SELECT {NOTIFY_COLS} FROM teams")))
+        .fetch_all(db)
+        .await?)
 }
 
 pub async fn set_team_notify(

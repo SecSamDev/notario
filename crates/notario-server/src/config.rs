@@ -45,6 +45,76 @@ pub struct Config {
     pub scanner: ScannerConfig,
     #[serde(default)]
     pub notify: NotifyConfig,
+    #[serde(default)]
+    pub oidc: OidcConfig,
+}
+
+/// Single sign-on for the web UI through an OpenID Connect provider (oidc.rs, web/sso.rs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OidcConfig {
+    pub enabled: bool,
+    /// Issuer URL, exactly as the provider publishes it, e.g. `https://auth.example.lan`.
+    pub issuer: String,
+    pub client_id: String,
+    /// File with the client secret (or set NOTARIO_OIDC_CLIENT_SECRET).
+    pub client_secret_file: Option<PathBuf>,
+    /// Defaults to `{https_base}/auth/callback`; register exactly this URL at the provider.
+    pub redirect_url: Option<String>,
+    /// Members are global administrators (re-read at every login).
+    pub admin_group: String,
+    /// Members may log in. Members of admin_group may too.
+    pub user_group: String,
+    /// Text of the login button.
+    pub button_label: String,
+    /// Keep the username/password form (break-glass accounts). Off: hidden, and POST /login
+    /// is refused; turn it back on to recover with `notario-server user set-password`.
+    pub password_login: bool,
+    /// Extra PEM trust anchors for the provider's TLS certificate, when it is not issued by
+    /// this CA (this CA's root is always trusted).
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        OidcConfig {
+            enabled: false,
+            issuer: String::new(),
+            client_id: "notario".into(),
+            client_secret_file: None,
+            redirect_url: None,
+            admin_group: "notario-admins".into(),
+            user_group: "notario-users".into(),
+            button_label: "Sign in with SSO".into(),
+            password_login: true,
+            ca_file: None,
+        }
+    }
+}
+
+impl OidcConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let u = url::Url::parse(&self.issuer).context("oidc.issuer is not a URL")?;
+        let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        anyhow::ensure!(
+            u.scheme() == "https" || (u.scheme() == "http" && loopback),
+            "oidc.issuer must be https:// (http only for a loopback test provider)"
+        );
+        anyhow::ensure!(u.query().is_none() && u.fragment().is_none(), "oidc.issuer must not have a query or fragment");
+        anyhow::ensure!(!self.client_id.is_empty(), "oidc.client_id is empty");
+        anyhow::ensure!(
+            !self.admin_group.is_empty() && !self.user_group.is_empty(),
+            "oidc.admin_group and oidc.user_group must be set"
+        );
+        if let Some(r) = &self.redirect_url {
+            let r = url::Url::parse(r).context("oidc.redirect_url is not a URL")?;
+            anyhow::ensure!(r.fragment().is_none(), "oidc.redirect_url must not have a fragment");
+        }
+        Ok(())
+    }
 }
 
 /// Expiry and endpoint notifications (notify.rs).
@@ -274,6 +344,7 @@ impl Config {
             audit: AuditConfig::default(),
             scanner: ScannerConfig::default(),
             notify: NotifyConfig::default(),
+            oidc: OidcConfig::default(),
         }
     }
 
@@ -281,6 +352,7 @@ impl Config {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.notify.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.oidc.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);
         }
@@ -311,6 +383,11 @@ impl Config {
             Some(443) | None => format!("https://{}", self.hostname),
             Some(p) => format!("https://{}:{p}", self.hostname),
         }
+    }
+
+    /// Where the OIDC provider sends the browser back to.
+    pub fn oidc_redirect_url(&self) -> String {
+        self.oidc.redirect_url.clone().unwrap_or_else(|| format!("{}/auth/callback", self.https_base()))
     }
 
     pub fn ca_urls(&self) -> notario_core::CaUrls {

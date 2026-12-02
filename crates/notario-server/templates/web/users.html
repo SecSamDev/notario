@@ -23,7 +23,7 @@
   {% for r in users %}
   {% let x = r.user %}
   <tr{% if x.disabled %} class="muted"{% endif %}>
-    <td>{{ x.username }} {% if x.is_admin %}<span class="badge valid">admin</span>{% endif %}{% if x.disabled %} <span class="badge revoked">disabled</span>{% endif %}</td>
+    <td>{{ x.username }} {% if x.is_admin %}<span class="badge valid">admin</span>{% endif %}{% if x.disabled %} <span class="badge revoked">disabled</span>{% endif %}{% if x.oidc_sub.is_some() %} <span class="badge" title="Logs in through single sign-on. The admin flag follows the provider's admin group at each login.">SSO</span>{% endif %}{% if !x.has_password() %} <span class="small muted">no password</span>{% endif %}</td>
     <td class="small">{% if r.teams.is_empty() %}<span class="muted">none</span>{% else %}{{ r.teams }}{% endif %}</td>
     <td class="small">{{ crate::db::fmt_date(x.created_at) }}</td>
     <td class="nowrap">

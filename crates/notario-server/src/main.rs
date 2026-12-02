@@ -11,6 +11,7 @@ mod db;
 mod error;
 mod jobs;
 mod notify;
+mod oidc;
 mod paths;
 mod public;
 mod ratelimit;
@@ -166,6 +167,11 @@ enum UserCmd {
     },
     /// List users, their teams and roles.
     List,
+    /// Link a user to a single sign-on subject (the `sub` shown when an SSO login was refused
+    /// because the name was taken). The user keeps their password.
+    LinkOidc { name: String, sub: String },
+    /// Remove a user's single sign-on link.
+    UnlinkOidc { name: String },
 }
 
 #[derive(Subcommand)]
@@ -542,6 +548,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         hex::decode(master_hex.trim())?.try_into().map_err(|_| anyhow::anyhow!("master.key must be 32 bytes hex"))?;
     let db = db::open(&data.db()).await?;
     let acme = acme::AcmeState::new(&cfg.acme)?;
+    let oidc =
+        if cfg.oidc.enabled { Some(oidc::Provider::new(&cfg.oidc, cfg.oidc_redirect_url(), &root_der)?) } else { None };
     Ok(AppState(Arc::new(Inner {
         cfg,
         data: data.clone(),
@@ -554,6 +562,7 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         scan_lock: tokio::sync::Mutex::new(()),
         acme,
         login_limiter: ratelimit::LoginLimiter::default(),
+        oidc,
         tls: std::sync::OnceLock::new(),
     })))
 }
@@ -653,13 +662,33 @@ async fn user_cmd(data: &DataDir, cmd: UserCmd) -> Result<()> {
                     .map(|m| format!("{}:{}", m.team.name, m.role))
                     .collect::<Vec<_>>()
                     .join(",");
-                let flags = [(u.is_admin, "admin"), (u.disabled, "disabled")]
+                let flags = [(u.is_admin, "admin"), (u.disabled, "disabled"), (u.oidc_sub.is_some(), "sso")]
                     .iter()
                     .filter(|f| f.0)
                     .map(|f| f.1)
                     .collect::<Vec<_>>()
                     .join(",");
                 println!("{:<24} {:<16} {}", u.username, if flags.is_empty() { "-" } else { &flags }, teams);
+            }
+        }
+        UserCmd::LinkOidc { name, sub } => {
+            anyhow::ensure!(!sub.is_empty() && sub.len() <= 256, "the subject must have 1-256 characters");
+            let u = user(name).await?;
+            db::set_oidc_sub(&db, u.id, Some(&sub)).await?;
+            cli_audit(&db, "user.oidc_link", &u.username, serde_json::json!({ "sub": sub })).await;
+            println!("{} now logs in through single sign-on as {sub}.", u.username);
+        }
+        UserCmd::UnlinkOidc { name } => {
+            let u = user(name).await?;
+            db::set_oidc_sub(&db, u.id, None).await?;
+            cli_audit(&db, "user.oidc_unlink", &u.username, serde_json::json!({})).await;
+            if u.has_password() {
+                println!("{} is no longer linked to single sign-on.", u.username);
+            } else {
+                println!(
+                    "{} is no longer linked to single sign-on and has no password: set one with `user set-password`, or disable it.",
+                    u.username
+                );
             }
         }
     }

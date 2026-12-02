@@ -25,6 +25,8 @@ pub struct Inner {
     pub acme: AcmeState,
     /// Failed-login throttling.
     pub login_limiter: crate::ratelimit::LoginLimiter,
+    /// Single sign-on (None when `[oidc]` is disabled).
+    pub oidc: Option<crate::oidc::Provider>,
     /// Handle to hot-reload the HTTPS certificate.
     pub tls: std::sync::OnceLock<axum_server::tls_rustls::RustlsConfig>,
 }

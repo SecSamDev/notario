@@ -1,6 +1,7 @@
 //! Server-rendered web UI.
 
 mod admin;
+mod sso;
 mod teams;
 
 use crate::acme;
@@ -309,6 +310,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings/password", post(change_password))
         .merge(admin::router())
         .merge(teams::router())
+        .merge(sso::router())
 }
 
 #[derive(Deserialize)]
@@ -324,6 +326,21 @@ struct LoginPage {
     ctx: Ctx,
     error: Option<String>,
     next: String,
+    /// Label of the single sign-on button, when SSO is on.
+    sso: Option<String>,
+    password_login: bool,
+}
+
+impl LoginPage {
+    fn new(s: &AppState, error: Option<String>, next: String) -> Self {
+        let sso = s.oidc.as_ref().map(|_| s.cfg.oidc.button_label.clone());
+        LoginPage { ctx: Ctx::anon("login"), error, next, sso, password_login: password_login_allowed(s) }
+    }
+}
+
+/// The username/password form is on unless SSO is on and `oidc.password_login` is off.
+fn password_login_allowed(s: &AppState) -> bool {
+    s.oidc.is_none() || s.cfg.oidc.password_login
 }
 
 #[derive(Deserialize)]
@@ -338,8 +355,8 @@ fn safe_next(next: Option<&str>) -> String {
     }
 }
 
-async fn login_page(Query(q): Query<NextQuery>) -> Response {
-    render(LoginPage { ctx: Ctx::anon("login"), error: None, next: safe_next(q.next.as_deref()) })
+async fn login_page(State(s): State<AppState>, Query(q): Query<NextQuery>) -> Response {
+    render(LoginPage::new(&s, None, safe_next(q.next.as_deref())))
 }
 
 #[derive(Deserialize)]
@@ -354,6 +371,9 @@ async fn login(
     crate::clientip::MaybeClientIp(ip): crate::clientip::MaybeClientIp,
     Form(f): Form<LoginForm>,
 ) -> WebResult {
+    if !password_login_allowed(&s) {
+        return Err(ServiceError::not_found("password login is turned off; use single sign-on").into());
+    }
     let next = safe_next(f.next.as_deref());
     let name = f.username.trim();
     if let Err(wait) = s.login_limiter.check(ip, name) {
@@ -363,11 +383,11 @@ async fn login(
             "auth.login",
             Some(name),
             Outcome::Denied,
-            json!({ "reason": "rate limited" }),
+            json!({ "method": "password", "reason": "rate limited" }),
         )
         .await;
         let msg = format!("Too many failed logins. Try again in {wait} seconds.");
-        let mut r = render(LoginPage { ctx: Ctx::anon("login"), error: Some(msg), next });
+        let mut r = render(LoginPage::new(&s, Some(msg), next));
         *r.status_mut() = StatusCode::TOO_MANY_REQUESTS;
         r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
         return Ok(r);
@@ -386,22 +406,35 @@ async fn login(
     };
     if !ok {
         s.login_limiter.failed(ip, name);
-        let detail =
-            if user.as_ref().is_some_and(|u| u.disabled) { json!({ "reason": "disabled" }) } else { json!({}) };
+        let detail = if user.as_ref().is_some_and(|u| u.disabled) {
+            json!({ "method": "password", "reason": "disabled" })
+        } else {
+            json!({ "method": "password" })
+        };
         audit::record(&s.db, &Actor::web(name, ip), "auth.login", Some(name), Outcome::Failed, detail).await;
-        let mut r =
-            render(LoginPage { ctx: Ctx::anon("login"), error: Some("Wrong username or password.".into()), next });
+        let mut r = render(LoginPage::new(&s, Some("Wrong username or password.".into()), next));
         *r.status_mut() = StatusCode::UNAUTHORIZED;
         return Ok(r);
     }
     let user = user.unwrap();
     s.login_limiter.succeeded(name);
+    open_session(&s, &user, ip, &next, json!({ "method": "password" })).await
+}
+
+/// Log `user` in: a new session, the audit record, and the redirect to `next`.
+async fn open_session(
+    s: &AppState,
+    user: &db::User,
+    ip: Option<IpAddr>,
+    next: &str,
+    detail: serde_json::Value,
+) -> WebResult {
     let token = random_token(32);
     db::create_session(&s.db, &sha256_hex(token.as_bytes()), user.id, &random_token(24), SESSION_TTL).await?;
-    audit::record(&s.db, &Actor::web(&user.username, ip), "auth.login", Some(&user.username), Outcome::Ok, json!({}))
+    audit::record(&s.db, &Actor::web(&user.username, ip), "auth.login", Some(&user.username), Outcome::Ok, detail)
         .await;
-    let mut r = Redirect::to(&next).into_response();
-    r.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, SESSION_TTL));
+    let mut r = Redirect::to(next).into_response();
+    r.headers_mut().append(header::SET_COOKIE, session_cookie(&token, SESSION_TTL));
     Ok(r)
 }
 
