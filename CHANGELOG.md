@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
 ### Added
 
 - The intermediate key can live on a PKCS#11 token (YubiKey, TPM, HSM, SoftHSM2) instead of

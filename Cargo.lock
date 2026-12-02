@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "notario"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "notario-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cryptoki",
  "getrandom 0.4.3",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "notario-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
