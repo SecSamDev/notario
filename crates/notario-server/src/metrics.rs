@@ -47,13 +47,18 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Add one to a counter.
 pub fn inc(name: &'static str, labels: &[(&'static str, &str)]) {
+    inc_by(name, labels, 1);
+}
+
+/// Add `n` to a counter.
+pub fn inc_by(name: &'static str, labels: &[(&'static str, &str)], n: u64) {
     let labels: Labels = labels.iter().map(|(k, v)| (*k, (*v).to_string())).collect();
     let mut r = registry();
     let series = r.counters.entry(name).or_default();
     if series.len() >= MAX_SERIES && !series.contains_key(&labels) {
         return;
     }
-    *series.entry(labels).or_default() += 1;
+    *series.entry(labels).or_default() += n;
 }
 
 /// Record one signing operation (`op` = leaf, crl).
@@ -130,6 +135,8 @@ const COUNTER_HELP: &[(&str, &str)] = &[
     ),
     ("notario_acme_errors_total", "ACME error responses by RFC 8555 error type."),
     ("notario_signing_errors_total", "Failed signing operations by operation (leaf, crl)."),
+    ("notario_audit_forward_sent_total", "Audit events written to the SIEM connection ([audit.forward])."),
+    ("notario_audit_forward_errors_total", "Audit forwarding failures by stage (connect, tls, write, db)."),
 ];
 
 /// Counters and the signing histogram.
@@ -222,6 +229,23 @@ pub async fn render(s: &AppState) -> anyhow::Result<String> {
             &[],
             t,
         );
+    }
+
+    if s.cfg.audit.forward.enabled {
+        out.gauge(
+            "notario_audit_forward_connected",
+            "1 while the audit forwarder holds a connection to the SIEM.",
+            &[],
+            u8::from(crate::forward::connected()),
+        );
+        if let Some(c) = crate::forward::cursor(&s.db).await? {
+            out.gauge(
+                "notario_audit_forward_lag_events",
+                "Audit events recorded but not yet sent to the SIEM.",
+                &[],
+                c.lag,
+            );
+        }
     }
 
     render_registry(&mut out);

@@ -332,15 +332,93 @@ impl Default for ScannerConfig {
 
 /// Audit log (web UI → Audit, `GET /api/v1/audit`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct AuditConfig {
     /// Events older than this are deleted (checked daily).
     pub retention_days: u32,
+    /// Send every event to a SIEM as RFC 5424 syslog (forward.rs).
+    #[serde(skip_serializing_if = "ForwardConfig::is_default")]
+    pub forward: ForwardConfig,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
-        AuditConfig { retention_days: 365 }
+        AuditConfig { retention_days: 365, forward: ForwardConfig::default() }
+    }
+}
+
+/// `[audit.forward]`: syslog over TLS (RFC 5425) to a SIEM. Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ForwardConfig {
+    pub enabled: bool,
+    /// `host:port` of the receiver, e.g. `siem.lan:6514`.
+    pub target: String,
+    /// TLS (default). `false` sends plain TCP, meant for a relay on the same host.
+    pub tls: bool,
+    /// Extra trust anchors (PEM) for the receiver's certificate. Notario's own root is
+    /// always trusted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// Name to check on the receiver's certificate; defaults to the host in `target`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Client certificate chain and key (PEM) for receivers that require one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert_file: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_key_file: Option<PathBuf>,
+}
+
+impl Default for ForwardConfig {
+    fn default() -> Self {
+        ForwardConfig {
+            enabled: false,
+            target: String::new(),
+            tls: true,
+            ca_file: None,
+            server_name: None,
+            client_cert_file: None,
+            client_key_file: None,
+        }
+    }
+}
+
+impl ForwardConfig {
+    fn is_default(&self) -> bool {
+        *self == ForwardConfig::default()
+    }
+
+    /// `(host, port)` from `target`. Accepts `host:port` and `[v6]:port`.
+    pub fn host_port(&self) -> Result<(String, u16)> {
+        let t = self.target.trim();
+        let (host, port) =
+            t.rsplit_once(':').with_context(|| format!("audit.forward.target '{t}' is not host:port"))?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let port: u16 = port.parse().with_context(|| format!("audit.forward.target '{t}': bad port"))?;
+        anyhow::ensure!(
+            !host.is_empty() && port != 0 && !host.contains(char::is_whitespace),
+            "audit.forward.target '{t}' is not host:port"
+        );
+        Ok((host.to_string(), port))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.host_port()?;
+        anyhow::ensure!(
+            self.client_cert_file.is_some() == self.client_key_file.is_some(),
+            "audit.forward: set client_cert_file and client_key_file together"
+        );
+        if !self.tls {
+            anyhow::ensure!(
+                self.ca_file.is_none() && self.client_cert_file.is_none() && self.server_name.is_none(),
+                "audit.forward: ca_file, server_name and client certificates need tls = true"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -454,6 +532,7 @@ impl Config {
         cfg.oidc.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.keys.intermediate.validate("intermediate").with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.audit.forward.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);
         }

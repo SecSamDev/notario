@@ -20,11 +20,17 @@ All notable changes to this project are documented here. The format follows
   token). They cover certificates by state and expiry, CRL freshness, CA expiry, endpoint
   scan results, issuance, signing latency and errors, audit events, ACME errors and HTTP
   responses. The README has example alert rules.
+- Audit log forwarding to a SIEM (`[audit.forward]`, off by default): every event, CLI
+  ones included, goes out as RFC 5424 syslog over TLS (RFC 5425) with a flat ECS JSON body.
+  `ca_file` trusts the receiver's CA; client certificates are optional. The audit table is
+  the outbox, so nothing is lost while the SIEM is down. `notario-server audit forward-cursor`
+  shows what is waiting or replays events; metrics show lag and errors.
 
 ### Changed
 
 - Certificates and CRLs are signed off the async workers, so a slow token doesn't stall
   requests.
+- An `[audit]` section in `config.toml` no longer has to set `retention_days`.
 
 ## [0.3.0] - 2026-12-02
 

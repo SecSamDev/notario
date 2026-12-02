@@ -427,6 +427,86 @@ CC2=$(csrf "$CC")
 [ "$(code -b "$CC" "$U/teams/$OPS")" = 404 ] && ! "${C[@]}" -b "$CJ" "$U/teams" | contains ">ops<" && ok "web: delete a team" || fail "web: delete team"
 kill $HPID $MPID 2>/dev/null || true
 
+# 6i. audit forwarding: RFC 5424 over TLS to a catcher with its own CA (like usiemd's)
+SYSP=18514
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$W/siem-ca.key" -out "$W/siem-ca.pem" -days 2 \
+  -subj /CN=e2e-siem-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$W/siem.key" -out "$W/siem.csr" -subj /CN=siem.lan 2>/dev/null
+printf 'subjectAltName=DNS:siem.lan\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n' > "$W/siem.ext"
+openssl x509 -req -in "$W/siem.csr" -CA "$W/siem-ca.pem" -CAkey "$W/siem-ca.key" -CAcreateserial -days 2 -extfile "$W/siem.ext" -out "$W/siem.pem" 2>/dev/null
+cat > "$W/syslog.py" <<'PY'
+import socket, ssl, sys
+port, cert, key, out = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert, key)
+srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port)); srv.listen(5)
+while True:
+    raw, _ = srv.accept()
+    try:
+        c = ctx.wrap_socket(raw, server_side=True)
+    except (ssl.SSLError, OSError):
+        raw.close(); continue
+    buf = b""
+    while True:
+        try:
+            d = c.recv(65536)
+        except (ssl.SSLError, OSError):
+            break
+        if not d:
+            break
+        buf += d
+        while b" " in buf:
+            n, rest = buf.split(b" ", 1)
+            if not n.isdigit():
+                sys.exit("not octet-counted: %r" % buf[:40])
+            if len(rest) < int(n):
+                break
+            with open(out, "ab") as f:
+                f.write(rest[:int(n)] + b"\n")
+            buf = rest[int(n):]
+    c.close()
+PY
+start_syslog() {
+  python3 -I "$W/syslog.py" $SYSP "$W/siem.pem" "$W/siem.key" "$W/syslog.txt" & YPID=$!
+  for _ in $(seq 100); do (: < "/dev/tcp/127.0.0.1/$SYSP") 2>/dev/null && break; sleep 0.1; done
+}
+# Wait up to 60 s for a pattern in a file.
+wait_for() { for _ in $(seq 300); do grep -q "$1" "$2" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+start_syslog
+trap 'kill $SPID $YPID 2>/dev/null || true' EXIT
+printf '\n[audit.forward]\nenabled = true\ntarget = "127.0.0.1:%s"\nserver_name = "siem.lan"\nca_file = "%s"\n' $SYSP "$W/siem-ca.pem" >> "$D/config.toml"
+kill $SPID; wait $SPID 2>/dev/null || true
+"$SRV" --data-dir "$D" serve >> "$W/server.log" 2>&1 &
+SPID=$!
+for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+"${C[@]}" "${AUTH[@]}" -d '{"common_name":"fwd.lan","days":30}' "$U/api/v1/certificates" >/dev/null
+wait_for '"event.action":"cert.issue"' "$W/syslog.txt" && ok "forward: an API issuance reaches the syslog receiver over TLS" || fail "forward: nothing received $(tail -5 "$W/server.log")"
+L=$(grep -m1 '"event.action":"cert.issue"' "$W/syslog.txt")
+RE='^<110>1 [0-9-]+T[0-9:]+Z ca\.lan notario [0-9]+ cert\.issue - \{'
+[[ "$L" =~ $RE ]] && ok "forward: RFC 5424 header (facility audit, MSGID = action)" || fail "forward: header '$L'"
+jq -e '.["event.dataset"] == "notario.audit" and .["notario.actor"] == "token:e2e" and .["user.name"] == "e2e" and .["event.outcome"] == "success" and (.["event.id"] | test("^[0-9]+$")) and .["notario.detail"].cn == "fwd.lan"' <<<"${L#* - }" >/dev/null \
+  && ok "forward: flat ECS fields in the JSON body" || fail "forward: body '${L#* - }'"
+! grep -q 'auth.password_change' "$W/syslog.txt" && ok "forward: enabling it does not resend the history" || fail "forward: history was sent"
+echo "frank-password-123" | "$SRV" --data-dir "$D" user add frank --password-stdin >/dev/null
+wait_for '"event.action":"user.create".*"notario.target":"frank"\|"notario.target":"frank".*"event.action":"user.create"' "$W/syslog.txt" \
+  && ok "forward: events written by the CLI are sent too" || fail "forward: CLI event"
+kill $YPID; wait $YPID 2>/dev/null || true
+"$SRV" --data-dir "$D" user disable frank >/dev/null
+"$SRV" --data-dir "$D" audit forward-cursor | contains 'Waiting: *[1-9]' && ok "forward: events wait while the receiver is down" || fail "forward: cursor $("$SRV" --data-dir "$D" audit forward-cursor)"
+met() { curl -fsS -H "Authorization: Bearer $(cat "$W/metrics-token")" "http://127.0.0.1:$MET/metrics"; }
+for _ in $(seq 150); do met | contains '^notario_audit_forward_errors_total{stage="connect"} [1-9]' && break; sleep 0.2; done
+met | contains '^notario_audit_forward_errors_total{stage="connect"} [1-9]' && met | contains '^notario_audit_forward_connected 0$' \
+  && ok "metrics: the forwarder reports the receiver down" || fail "metrics: forward errors $(met | grep forward)"
+start_syslog
+wait_for '"event.action":"user.disable"' "$W/syslog.txt" && ok "forward: sent after the receiver is back (nothing lost)" || fail "forward: event lost during the outage"
+for _ in $(seq 50); do "$SRV" --data-dir "$D" audit forward-cursor | contains 'Waiting: *0 ' && break; sleep 0.2; done
+"$SRV" --data-dir "$D" audit forward-cursor | contains 'Waiting: *0 ' && ok "audit forward-cursor: nothing waiting" || fail "forward-cursor: $("$SRV" --data-dir "$D" audit forward-cursor)"
+met > "$W/metrics-fwd.txt"
+awk '/^notario_audit_forward_sent_total / {ok=$2>=3} END {exit !ok}' "$W/metrics-fwd.txt" && contains '^notario_audit_forward_lag_events 0$' < "$W/metrics-fwd.txt" \
+  && contains '^notario_audit_forward_connected 1$' < "$W/metrics-fwd.txt" \
+  && ok "metrics: audit forwarding sent, lag and connection" || fail "metrics: forwarding $(grep forward "$W/metrics-fwd.txt")"
+kill $YPID 2>/dev/null || true
+
 # 7. docs, installers, skill
 curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh" && sh -n "$W/linux.sh" && ok "linux.sh is valid sh" || fail "linux.sh is valid sh"
 grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" "$W/linux.sh" && ok "linux.sh pins the root SHA-256" || fail "linux.sh pins the root SHA-256"

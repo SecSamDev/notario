@@ -24,7 +24,8 @@ It has not been independently audited: read [Security notes](#security-notes) an
   the team that owns each expiring certificate or failing endpoint.
 - **Audit log.** Issuance, renewal, revocation, key and PFX downloads, logins, users, teams,
   tokens, EAB keys and ACME accounts, with actor and client IP. In the web UI (**Audit**, and a history on each
-  certificate), at `GET /api/v1/audit` and with `notario audit`.
+  certificate), at `GET /api/v1/audit` and with `notario audit`. It can also be
+  [forwarded to a SIEM](#forwarding-the-audit-log-to-a-siem) as syslog over TLS.
 - **Endpoint scanner.** Connects to every name of the active TLS server certificates (plus
   `host:port` entries you add) and reports what each one really serves: `outdated` when a renewed
   certificate was never deployed, `foreign` for another CA's certificate, expiring, revoked,
@@ -350,6 +351,7 @@ from = "Notario <notario@example.com>"
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
+| `audit.forward.*` | off | Send audit events to a SIEM as syslog over TLS. See [Forwarding the audit log to a SIEM](#forwarding-the-audit-log-to-a-siem) |
 | `scanner.enabled` | `true` | Scheduled endpoint scans (the first one a minute after start). Manual scans from the web UI always work |
 | `scanner.interval_hours` | 6 | How often every endpoint is scanned |
 | `scanner.timeout_secs` | 5 | Connect and TLS handshake timeout, each |
@@ -410,6 +412,8 @@ scrape_configs:
 | `notario_audit_events_total{action,outcome}` | Every audit event: logins, refusals, revocations, `notify.failed`, … |
 | `notario_acme_errors_total{type}` | ACME errors by RFC 8555 type |
 | `notario_http_requests_total{area,code}` | Responses by area (`api`, `acme`, `web`, `public`) and status class |
+| `notario_audit_forward_lag_events`, `notario_audit_forward_connected` | Audit events not yet sent to the SIEM, and whether the forwarder is connected (only with `[audit.forward]`) |
+| `notario_audit_forward_sent_total`, `notario_audit_forward_errors_total{stage}` | Events sent to the SIEM, and failures (`connect`, `tls`, `write`, `db`) |
 
 Gauges are read from the database at every scrape. Counters start at zero when the server
 starts. Times are Unix timestamps, so alerts subtract `time()`:
@@ -429,7 +433,52 @@ groups:
         expr: increase(notario_signing_errors_total[15m]) > 0
       - alert: NotarioNotificationsFailing
         expr: increase(notario_audit_events_total{action="notify.failed"}[1d]) > 0
+      - alert: NotarioAuditForwardStuck
+        expr: notario_audit_forward_lag_events > 0
+        for: 15m
 ```
+
+## Forwarding the audit log to a SIEM
+
+Notario can send every audit event to a SIEM as it happens, as RFC 5424 syslog over TLS with
+octet counting (RFC 5425, usually port 6514). That includes events written by CLI commands.
+A copy outside the CA host survives if the CA host is broken or compromised, and lets the
+SIEM alert on refusals, revocations or logins.
+
+```toml
+[audit.forward]
+enabled = true
+target = "siem.lan:6514"
+ca_file = "/etc/notario/siem-ca.pem"        # the receiver's CA, if Notario's root did not sign it
+# server_name = "siem.lan"                  # name on the receiver's certificate; default: host of target
+# client_cert_file = "/etc/notario/siem-client.pem"   # if the receiver requires a client certificate
+# client_key_file  = "/etc/notario/siem-client.key"
+# tls = false                               # plain TCP, for a relay on the same host only
+```
+
+Each event is one message: facility `log audit`, severity info (ok), notice (denied) or
+warning (failed), APP-NAME `notario` and MSGID the action. The body is JSON with flat ECS
+keys:
+
+```
+<110>1 2026-12-02T20:50:31Z ca.lan notario 1311046 cert.issue - {"@timestamp":"2026-12-02T20:50:31Z","event.action":"cert.issue","event.dataset":"notario.audit","event.id":"128","event.kind":"event","event.module":"notario","event.outcome":"success","host.name":"ca.lan","message":"cert.issue by token:e2e on 434c51cce698e0de9193f0848d43f0f1: ok","notario.actor":"token:e2e","notario.detail":{"cn":"fwd.lan","profile":"tls-server","source":"api"},"notario.outcome":"ok","notario.target":"434c51cce698e0de9193f0848d43f0f1","service.name":"notario","service.version":"0.4.0","source.ip":"127.0.0.1","user.name":"e2e"}
+```
+
+- **Nothing is lost while the SIEM is down.** The audit table is the outbox: the server sends
+  the events after the last one written to the receiver, and retries with backoff (a single
+  warning in the log). Delivery is at least once, so after a reconnect a few events may arrive
+  twice; `event.id` tells them apart. Syslog has no acknowledgements, so a batch written just
+  as the receiver crashes can be lost; the database stays the record.
+- **The first start begins after the newest event**, so enabling it does not send the whole
+  history. `notario-server audit forward-cursor` shows how many events are waiting;
+  `--set 0` sends again everything still in the database (`--set N` from event N + 1).
+- **usiemd:** enable `[syslog] tls = "0.0.0.0:6514"`, copy usiemd's `<data_dir>/tls/ca.pem` to
+  `ca_file`, and use a target name that is in usiemd's `api.names`. If usiemd sets
+  `tls_client_ca`, issue a client certificate with `usiemd node issue notario`. Rules can match
+  `event.dataset:notario.audit`.
+- **rsyslog / syslog-ng / other SIEMs:** any RFC 5425 receiver works (rsyslog `imtcp` with the
+  `gtls` stream driver, syslog-ng `syslog(transport(tls))`).
+- In Docker, mount `ca_file` (and the client certificate) into the container.
 
 ## Operations
 
@@ -457,7 +506,8 @@ groups:
   2. Distribute the CRL.
   3. Bootstrap a new intermediate.
 - **Logs:** `NOTARIO_LOG=debug notario-server serve` (logs go to stderr). Every request gets an
-  access-log line with the client IP. Audit events (target `audit`) are logged as well as stored.
+  access-log line with the client IP. Audit events (target `audit`) are logged as well as stored,
+  and can be [forwarded to a SIEM](#forwarding-the-audit-log-to-a-siem).
 
 ## Security notes
 

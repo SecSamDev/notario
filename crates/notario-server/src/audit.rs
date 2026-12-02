@@ -1,4 +1,5 @@
-//! Audit log: who did what, from where. Stored in `audit_events` and mirrored to tracing.
+//! Audit log: who did what, from where. Stored in `audit_events` and mirrored to tracing;
+//! forward.rs sends it on to a SIEM when `[audit.forward]` is enabled.
 
 use crate::db::{Db, now};
 use serde::{Deserialize, Serialize};
@@ -77,8 +78,9 @@ pub async fn record(db: &Db, actor: &Actor, action: &str, target: Option<&str>, 
     .bind(detail)
     .execute(db)
     .await;
-    if let Err(e) = r {
-        tracing::error!("writing audit event {action} failed: {e}");
+    match r {
+        Ok(_) => crate::forward::wake(),
+        Err(e) => tracing::error!("writing audit event {action} failed: {e}"),
     }
 }
 

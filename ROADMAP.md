@@ -33,7 +33,7 @@ Later candidates, not scheduled:
 
 - [x] 0.4.0 slice 1: key backend abstraction (`CaKey`, PKCS#11). Done 2026-12-02 and tested with SoftHSM2 (unit round trip + e2e section 10). Committed on `feat/0.4-hardening`.
 - [x] 0.4.0 slice 2: `/metrics` (Prometheus text on a separate plain-HTTP listener, off by default, optional bearer token). Done 2026-12-02; e2e 177 checks green, including SoftHSM and lego. Committed on `feat/0.4-hardening`.
-- [ ] 0.4.0 slice 3: audit forwarding to the SIEM
+- [x] 0.4.0 slice 3: audit forwarding to the SIEM (RFC 5425 syslog over TLS, flat ECS JSON). Done 2026-12-02; full e2e 187 checks green (section 6i, plus SoftHSM and lego). Committed on `feat/0.4-hardening`. Changed from the plan below: the audit table is the outbox (a cursor in `audit_forward`), not an in-memory queue, so CLI events and events written during an outage are sent too. Follow-up in the usiem repo: rules on `event.dataset:notario.audit`.
 - [ ] 0.4.0 slice 4: TOTP
 - [ ] 0.5.0 SSH CA
 - [ ] 0.6.0 code signing + TSA
@@ -113,7 +113,7 @@ Notes for later slices:
 
 ### 5. TOTP for local accounts
 
-- Migration `0010_mfa.sql`:
+- Migration `0011_mfa.sql` (`0010` is the audit forward cursor):
   - `user_totp(user_id PK, secret_enc, enabled_at, last_step)`. The secret is sealed with
     the `KeyVault` (`crypto.rs:44-69`).
   - `user_recovery_codes(user_id, code_hash, used_at)`.

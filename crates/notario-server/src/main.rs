@@ -9,6 +9,7 @@ mod config;
 mod crypto;
 mod db;
 mod error;
+mod forward;
 mod jobs;
 mod keystore;
 mod metrics;
@@ -156,6 +157,21 @@ enum Cmd {
     Backup {
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Audit log forwarding to a SIEM ([audit.forward]).
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Show the last audit event id sent to the SIEM and how many are waiting, or move it
+    /// with --set (the running server sends everything after it; --set 0 replays all).
+    ForwardCursor {
+        #[arg(long)]
+        set: Option<i64>,
     },
 }
 
@@ -414,6 +430,7 @@ fn main() -> Result<()> {
             Ok(())
         }),
         Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
+        Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
     }
 }
 
@@ -590,12 +607,44 @@ async fn status(data: &DataDir) -> Result<()> {
         "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
         st.active, st.expiring, st.expired, st.revoked
     );
+    let f = &s.cfg.audit.forward;
+    if f.enabled {
+        let waiting =
+            forward::cursor(&s.db).await?.map_or("not started yet".to_string(), |c| format!("{} waiting", c.lag));
+        println!("Audit forward:  {} ({waiting})", f.target);
+    }
     println!(
         "Web UI / API:   {}/\nACME:           {}/acme/directory\nInstallers:     {}/install",
         s.cfg.https_base(),
         s.cfg.https_base(),
         s.cfg.http_base()
     );
+    Ok(())
+}
+
+async fn forward_cursor(data: &DataDir, set: Option<i64>) -> Result<()> {
+    let cfg = Config::load(&data.config())?;
+    let db = db::open(&data.db()).await?;
+    if let Some(id) = set {
+        anyhow::ensure!(id >= 0, "--set takes an audit event id (0 = replay everything)");
+        forward::set_cursor(&db, id).await?;
+        cli_audit(&db, "audit.forward_cursor", &id.to_string(), serde_json::Value::Null).await;
+    }
+    let f = &cfg.audit.forward;
+    println!(
+        "Forwarding:     {}",
+        if f.enabled { format!("to {} ({})", f.target, if f.tls { "TLS" } else { "plain TCP" }) } else { "off".into() }
+    );
+    match forward::cursor(&db).await? {
+        Some(c) => println!(
+            "Cursor:         event {} (moved {})\nWaiting:        {} event(s)",
+            c.last_id,
+            db::fmt_date(c.updated_at),
+            c.lag
+        ),
+        None => println!("Cursor:         not set yet (the server starts after the newest event)"),
+    }
+    db.close().await;
     Ok(())
 }
 
@@ -883,6 +932,11 @@ async fn serve(data: DataDir) -> Result<()> {
     let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(data.tls_cert(), data.tls_key()).await?;
     let _ = state.tls.set(tls_config.clone());
     state.current_crl().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let forwarder = if state.cfg.audit.forward.enabled {
+        Some(forward::Sender::new(&state.cfg.audit.forward, &state.root_der).context("audit.forward")?)
+    } else {
+        None
+    };
 
     let http_addr: SocketAddr = state.cfg.http_listen.parse().context("invalid http_listen")?;
     let https_addr: SocketAddr = state.cfg.https_listen.parse().context("invalid https_listen")?;
@@ -910,6 +964,9 @@ async fn serve(data: DataDir) -> Result<()> {
         .with_state(state.clone());
 
     jobs::spawn(state.clone());
+    if let Some(sender) = forwarder {
+        forward::spawn(state.db.clone(), sender, state.cfg.hostname.clone());
+    }
 
     let handle = axum_server::Handle::new();
     let h = handle.clone();
