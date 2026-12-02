@@ -52,7 +52,7 @@ HMAC=$(echo "$EAB" | awk '/HMAC key/ {print $4}')
 "$SRV" --data-dir "$D" serve > "$W/server.log" 2>&1 &
 SPID=$!
 trap 'kill $SPID 2>/dev/null || true' EXIT
-for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
 
 C=(curl -fsS --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1")
 U="https://ca.lan:$HTTPS"
@@ -340,14 +340,17 @@ PY
 python3 -I "$W/hook.py" $HOOKP "$W/hooks.txt" & HPID=$!
 python3 -I "$W/smtp.py" $SMTPP "$W/mail.txt" & MPID=$!
 trap 'kill $SPID $HPID $MPID 2>/dev/null || true' EXIT
-sleep 0.5
+# Wait until both sinks accept connections; a fixed sleep raced under load.
+for port in $HOOKP $SMTPP; do
+  for _ in $(seq 100); do (: < "/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
+done
 sed -i 's/^webhook_allowed_hosts = \[/webhook_allowed_hosts = ["127.0.0.1", /' "$D/config.toml"
 printf '\n[notify.smtp]\nhost = "127.0.0.1"\nport = %s\ntls = "none"\nfrom = "Notario <notario@ca.lan>"\n' $SMTPP >> "$D/config.toml"
 # The running server reads config.toml only at start.
 kill $SPID; wait $SPID 2>/dev/null || true
 "$SRV" --data-dir "$D" serve >> "$W/server.log" 2>&1 &
 SPID=$!
-for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
 if "$SRV" --data-dir "$D" team notify payments --webhook http://10.0.0.1/x >/dev/null 2>&1; then fail "webhook to a host outside the allow-list accepted"; else ok "notify: webhook hosts are limited (SSRF guard)"; fi
 "$SRV" --data-dir "$D" team notify payments --email ops@payments.lan --webhook "http://127.0.0.1:$HOOKP/hook" --kind json >/dev/null && ok "CLI: team notification settings" || fail "CLI: team notify"
 "${C[@]}" "${AUTH[@]}" -d '{"common_name":"soon.payments.lan","days":5}' "$U/api/v1/certificates" >/dev/null
@@ -451,7 +454,7 @@ if [ "${SKIP_ACME:-0}" != 1 ] && command -v docker >/dev/null; then
   mkdir -p "$W/lego"
   LEGO=(docker run --rm --network host --add-host ca.lan:127.0.0.1 --user "$(id -u):$(id -g)"
         -v "$W/root/root.crt:/root.crt:ro" -v "$W/lego:/data" -e LEGO_CA_CERTIFICATES=/root.crt
-        goacme/lego:v4.20.4 --server "https://ca.lan:$HTTPS/acme/directory" --path /data --email e2e@homelab.lan
+        goacme/lego:v4.20.4 --server "https://ca.lan:$HTTPS/acme/directory" --path /data --email e2e@homelab.lan --http-timeout 120
         --eab --kid "$KID" --hmac "$HMAC")
   if "${LEGO[@]}" --accept-tos --domains app.localhost --http --http.port ":$H01" run > "$W/lego.log" 2>&1; then
     openssl verify -CAfile "$W/root/root.crt" -untrusted "$W/intermediate.crt" "$W/lego/certificates/app.localhost.crt" >/dev/null \
@@ -463,7 +466,7 @@ if [ "${SKIP_ACME:-0}" != 1 ] && command -v docker >/dev/null; then
   [[ "$ACME_BY" =~ ^acme:lego#[0-9]+$ ]] && ok "ACME cert names its account by EAB label ($ACME_BY)" || fail "ACME requested_by is '$ACME_BY'"
   "${C[@]}" -b "$CJ" "$U/certs?acme_account=${ACME_BY##*#}" | contains 'app.localhost' \
     && ok "web: per-account certificate list (/certs?acme_account=)" || fail "web: /certs?acme_account="
-  if "${LEGO[@]}" --domains app.localhost --http --http.port ":$H01" renew --days 365 > "$W/lego-renew.log" 2>&1; then
+  if "${LEGO[@]}" --domains app.localhost --http --http.port ":$H01" renew --days 365 --no-random-sleep > "$W/lego-renew.log" 2>&1; then
     ok "lego renewed over ACME (existing account)"
   else
     tail -30 "$W/lego-renew.log"; fail "ACME renewal with lego"
@@ -515,7 +518,7 @@ sed -i 's/^https_proxy_protocol = false$/https_proxy_protocol = true/' "$D/confi
 grep -q '^https_proxy_protocol = true' "$D/config.toml" || fail "enable https_proxy_protocol"
 "$SRV" --data-dir "$D" serve > "$W/server2.log" 2>&1 &
 SPID=$!
-for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
 "${C[@]}" --haproxy-clientip 203.0.113.7 "$U/install" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | contains 'client=203.0.113.7 .*path=/install'  \
   && ok "HTTPS with a PROXY v1 header logs the announced client IP" || fail "HTTPS with a PROXY v1 header logs the announced client IP"
 if "${C[@]}" -o /dev/null "$U/health" 2>/dev/null; then fail "HTTPS without a PROXY header was accepted"; else ok "HTTPS without a PROXY header is refused"; fi
@@ -553,7 +556,7 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
   HPID=$!
   trap 'kill $SPID $HPID 2>/dev/null || true' EXIT
-  for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HHTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+  for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HHTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
   HC=(curl -fsS --cacert "$W/root/root.crt" --resolve "ca.lan:$HHTTPS:127.0.0.1")
   HU="https://ca.lan:$HHTTPS"
   "${HC[@]}" "$HU/health" >/dev/null && ok "pkcs11: the server's own HTTPS certificate was signed on the token" || fail "pkcs11: HTTPS with the token-signed server certificate"
