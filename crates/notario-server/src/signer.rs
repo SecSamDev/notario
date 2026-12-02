@@ -9,7 +9,7 @@ use crate::state::AppState;
 use anyhow::Context;
 use notario_core::ca::{RevokedEntry, parse_reason};
 use notario_core::names::parse_sans;
-use notario_core::{KeyAlgorithm, KeyPair, LeafRequest, Profile, Subject, csr, export, keys};
+use notario_core::{KeyAlgorithm, KeyPair, LeafRequest, Profile, PublicKeyData, Subject, csr, export, keys};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::IpAddr;
@@ -93,6 +93,15 @@ fn default_key_for(profile: Profile) -> KeyAlgorithm {
 }
 
 impl AppState {
+    /// Issue a leaf off the async workers: a signature on a token can take a while.
+    async fn sign_leaf(&self, req: LeafRequest, spki: Vec<u8>) -> ServiceResult<notario_core::Issued> {
+        let st = self.clone();
+        let urls = self.cfg.ca_urls();
+        Ok(tokio::task::spawn_blocking(move || st.ca.issue_leaf(&req, &spki, &urls))
+            .await
+            .context("signing task")??)
+    }
+
     /// Apply the caller's grants to a request about to be signed. When the caller did not ask
     /// for a validity, the grant's `max_days` caps the default instead of refusing.
     async fn enforce(&self, origin: &Origin<'_>, req: &mut LeafRequest, explicit_days: bool) -> ServiceResult<()> {
@@ -158,7 +167,7 @@ impl AppState {
         self.enforce(&origin, &mut req, p.days.is_some_and(|d| d > 0)).await?;
         let alg = p.key_type.unwrap_or(default_key_for(p.profile));
         let key = tokio::task::spawn_blocking(move || alg.generate()).await.context("key generation task")??;
-        let issued = self.ca.issue_leaf_with_key(&req, &key, &self.cfg.ca_urls())?;
+        let issued = self.sign_leaf(req, key.subject_public_key_info()).await?;
         let row = self.store(&issued, p.profile, Some(&key), &origin, None).await?;
         Ok(IssuedWithKey { row, key_pem: Some(key.serialize_pem()) })
     }
@@ -184,7 +193,7 @@ impl AppState {
             req.sans = parsed.sans.clone();
         }
         self.enforce(&origin, &mut req, p.days.is_some_and(|d| d > 0)).await?;
-        let issued = self.ca.issue_leaf(&req, &parsed.spki_der, &self.cfg.ca_urls())?;
+        let issued = self.sign_leaf(req, parsed.spki_der.clone()).await?;
         self.store(&issued, p.profile, None, &origin, None).await
     }
 
@@ -197,9 +206,9 @@ impl AppState {
     ) -> ServiceResult<CertRow> {
         let mut req = req.clone();
         self.enforce(&origin, &mut req, true).await?;
-        let req = &req;
-        let issued = self.ca.issue_leaf(req, spki_der, &self.cfg.ca_urls())?;
-        self.store(&issued, req.profile, None, &origin, None).await
+        let profile = req.profile;
+        let issued = self.sign_leaf(req, spki_der.to_vec()).await?;
+        self.store(&issued, profile, None, &origin, None).await
     }
 
     /// Re-issue a certificate with the same names and key, and a fresh validity period.
@@ -226,7 +235,7 @@ impl AppState {
             Some(enc) => Some(keys::load_pkcs8_der(&self.vault.open(enc)?)?),
             None => None,
         };
-        let issued = self.ca.issue_leaf(&req, &spki, &self.cfg.ca_urls())?;
+        let issued = self.sign_leaf(req, spki).await?;
         self.store(&issued, profile, key.as_ref(), &origin, Some(&old.serial)).await
     }
 
@@ -275,11 +284,16 @@ impl AppState {
         let now = OffsetDateTime::now_utc();
         let next = now + Duration::hours(self.cfg.crl.validity_hours.max(2) as i64);
         let number = prev.map(|p| p.crl_number + 1).unwrap_or(1);
-        let der = self.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next)?;
+        let st = self.clone();
+        let count = revoked.len();
+        let der =
+            tokio::task::spawn_blocking(move || st.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next))
+                .await
+                .context("CRL signing task")??;
         let state =
             CrlState { crl_number: number, der, this_update: now.unix_timestamp(), next_update: next.unix_timestamp() };
         db::put_crl(&self.db, &state).await?;
-        tracing::info!(crl_number = number, revoked = revoked.len(), "CRL signed");
+        tracing::info!(crl_number = number, revoked = count, "CRL signed");
         Ok(state)
     }
 

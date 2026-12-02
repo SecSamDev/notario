@@ -6,6 +6,7 @@ use crate::inspect::{self, CertInfo};
 use crate::keys::KeyAlgorithm;
 use crate::names::San;
 use crate::profiles::{INTERMEDIATE_DAYS, Profile, ROOT_DAYS};
+use crate::signing::CaKey;
 use crate::{Error, Result};
 use rand::RngCore;
 use rcgen::{
@@ -150,25 +151,27 @@ pub fn create_root(subject: &Subject, alg: KeyAlgorithm, days: Option<u32>) -> R
 }
 
 /// Create a CSR for an intermediate CA (generated on the server; signed offline by the root).
-pub fn create_ca_csr(subject: &Subject, key: &KeyPair) -> Result<String> {
+/// The key may be in memory or on a token.
+pub fn create_ca_csr(subject: &Subject, key: &CaKey) -> Result<String> {
     let mut params = CertificateParams::default();
     params.distinguished_name = subject.to_dn();
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
-    Ok(params.serialize_request(key)?.pem()?)
+    Ok(params.serialize_request(key).map_err(|e| key.explain(e))?.pem()?)
 }
 
-/// A CA certificate together with its private key.
+/// A CA certificate together with its signing key.
 pub struct CertificateAuthority {
     cert_pem: String,
     cert_der: Vec<u8>,
-    key: KeyPair,
+    key: CaKey,
     info: CertInfo,
 }
 
 impl CertificateAuthority {
-    /// Load a CA from its certificate PEM and private key. Fails if they don't match.
-    pub fn new(cert_pem: &str, key: KeyPair) -> Result<Self> {
+    /// Load a CA from its certificate PEM and signing key. Fails if they don't match.
+    pub fn new(cert_pem: &str, key: impl Into<CaKey>) -> Result<Self> {
+        let key = key.into();
         let p = pem::parse(cert_pem)?;
         let cert_der = p.contents().to_vec();
         let info = inspect::parse_der(&cert_der)?;
@@ -191,12 +194,17 @@ impl CertificateAuthority {
     pub fn info(&self) -> &CertInfo {
         &self.info
     }
-    pub fn key(&self) -> &KeyPair {
+    pub fn key(&self) -> &CaKey {
         &self.key
     }
 
-    fn issuer(&self) -> Result<Issuer<'static, &KeyPair>> {
+    fn issuer(&self) -> Result<Issuer<'static, &CaKey>> {
         Ok(Issuer::from_ca_cert_der(&self.cert_der.as_slice().into(), &self.key)?)
+    }
+
+    /// Sign with this CA's key and explain token failures.
+    fn signed<T>(&self, r: std::result::Result<T, rcgen::Error>) -> Result<T> {
+        r.map_err(|e| self.key.explain(e))
     }
 
     fn clamp_days(&self, days: u32) -> u32 {
@@ -227,7 +235,7 @@ impl CertificateAuthority {
         }
         validity(&mut params, self.clamp_days(opts.days));
         let pk = SubjectPublicKeyInfo::from_der(&csr.spki_der)?;
-        let cert = params.signed_by(&pk, &self.issuer()?)?;
+        let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
         Issued::from_cert(cert)
     }
 
@@ -303,7 +311,7 @@ impl CertificateAuthority {
         }
         validity(&mut params, self.clamp_days(req.days));
         let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
-        let cert = params.signed_by(&pk, &self.issuer()?)?;
+        let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
         Issued::from_cert(cert)
     }
 
@@ -336,7 +344,7 @@ impl CertificateAuthority {
                 .collect(),
             key_identifier_method: rcgen::KeyIdMethod::Sha256,
         };
-        let crl = params.signed_by(&self.issuer()?)?;
+        let crl = self.signed(params.signed_by(&self.issuer()?))?;
         Ok(crl.der().to_vec())
     }
 }

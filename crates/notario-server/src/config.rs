@@ -47,6 +47,69 @@ pub struct Config {
     pub notify: NotifyConfig,
     #[serde(default)]
     pub oidc: OidcConfig,
+    /// Where the signing keys live.
+    #[serde(default, skip_serializing_if = "KeysConfig::is_default")]
+    pub keys: KeysConfig,
+}
+
+/// Signing keys (`[keys.intermediate]`). By default the intermediate key is the file
+/// `intermediate.key` in the data directory; it can live on a PKCS#11 token instead.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeysConfig {
+    pub intermediate: KeyConfig,
+}
+
+impl KeysConfig {
+    fn is_default(&self) -> bool {
+        *self == KeysConfig::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyBackend {
+    /// A PEM file in the data directory, optionally passphrase-protected.
+    #[default]
+    File,
+    /// A non-extractable key on a PKCS#11 token (YubiKey, TPM, HSM, SoftHSM).
+    Pkcs11,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeyConfig {
+    pub backend: KeyBackend,
+    /// PKCS#11 module, e.g. `/usr/lib/x86_64-linux-gnu/libykcs11.so`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<PathBuf>,
+    /// Token label (`pkcs11-tool -L`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_label: Option<String>,
+    /// Label of the key pair on the token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_label: Option<String>,
+    /// File with the user PIN (or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11_PIN_FILE, or the systemd
+    /// credential `notario-pkcs11-pin`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_file: Option<PathBuf>,
+}
+
+impl KeyConfig {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        if self.backend == KeyBackend::Pkcs11 {
+            for (field, set) in [
+                ("module", self.module.is_some()),
+                ("token_label", self.token_label.as_deref().is_some_and(|s| !s.is_empty())),
+                ("key_label", self.key_label.as_deref().is_some_and(|s| !s.is_empty())),
+            ] {
+                if !set {
+                    anyhow::bail!("keys.{name}: backend = \"pkcs11\" needs `{field}`");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Single sign-on for the web UI through an OpenID Connect provider (oidc.rs, web/sso.rs).
@@ -345,6 +408,7 @@ impl Config {
             scanner: ScannerConfig::default(),
             notify: NotifyConfig::default(),
             oidc: OidcConfig::default(),
+            keys: KeysConfig::default(),
         }
     }
 
@@ -353,6 +417,7 @@ impl Config {
         let mut cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.notify.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.oidc.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.keys.intermediate.validate("intermediate").with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);
         }

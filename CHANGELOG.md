@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The intermediate key can live on a PKCS#11 token (YubiKey, TPM, HSM, SoftHSM2) instead of
+  `intermediate.key`. `init --pkcs11-module … --pkcs11-token …` generates it on the token as
+  non-extractable, and `[keys.intermediate]` in `config.toml` selects it. The PIN comes from
+  `pin_file`, `NOTARIO_PKCS11_PIN`, `NOTARIO_PKCS11_PIN_FILE` or the systemd credential
+  `notario-pkcs11-pin`. Built in by default (cargo feature `pkcs11`).
+- `init --key-type` chooses the intermediate key type (default `ecdsa-p384`).
+- `status` shows where the intermediate key lives; `backup` warns that a token key is not in
+  the backup.
+
+### Changed
+
+- Certificates and CRLs are signed off the async workers, so a slow token doesn't stall
+  requests.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added

@@ -2,13 +2,14 @@
 # End-to-end test: offline root → server bootstrap → API/CLI issuance → CRL → installers → ACME.
 # Usage: scripts/e2e.sh WORKDIR    (WORKDIR must be a new or disposable directory)
 # Needs cargo, curl, jq, openssl, unzip. Docker is used for the installer and ACME checks
-# (skipped when unavailable; SKIP_ACME=1 skips ACME).
+# (skipped when unavailable; SKIP_ACME=1 skips ACME). SoftHSM2 is used for the PKCS#11 checks
+# (softhsm2-util on PATH, or SOFTHSM2_UTIL and SOFTHSM2_MODULE; skipped when missing).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 W=${1:?usage: scripts/e2e.sh WORKDIR}
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
-for sub in root data home out lego; do
+for sub in root data home out lego data-hsm softhsm; do
   [ -e "${W:?}/$sub" ] && { echo "$W/$sub already exists; use a fresh WORKDIR" >&2; exit 1; }
 done
 HTTP=18080 HTTPS=18443 H01=5002
@@ -502,6 +503,60 @@ for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1
 if "${C[@]}" -o /dev/null "$U/health" 2>/dev/null; then fail "HTTPS without a PROXY header was accepted"; else ok "HTTPS without a PROXY header is refused"; fi
 curl -fsS -H 'X-Real-IP: 198.51.100.9' "http://127.0.0.1:$HTTP/ca/root.crt" >/dev/null && sleep 0.3 && sed 's/\x1b\[[0-9;]*m//g' "$W/server2.log" | contains 'client=198.51.100.9 .*path=/ca/root.crt'  \
   && ok "HTTP X-Real-IP from a trusted proxy is used" || fail "HTTP X-Real-IP from a trusted proxy is used"
+
+# 10. Intermediate key on a PKCS#11 token (SoftHSM2): a second server, its own data dir
+SOFTHSM2_UTIL=${SOFTHSM2_UTIL:-$(command -v softhsm2-util || true)}
+if [ -z "${SOFTHSM2_MODULE:-}" ]; then
+  for m in /usr/lib/softhsm/libsofthsm2.so /usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so /usr/lib64/pkcs11/libsofthsm2.so /usr/local/lib/softhsm/libsofthsm2.so; do
+    [ -e "$m" ] && SOFTHSM2_MODULE=$m && break
+  done
+fi
+if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
+  mkdir -p "$W/softhsm/tokens"
+  printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$W/softhsm/tokens" > "$W/softhsm/softhsm2.conf"
+  export SOFTHSM2_CONF="$W/softhsm/softhsm2.conf"
+  "$SOFTHSM2_UTIL" --module "$SOFTHSM2_MODULE" --init-token --free --label e2e-ca --pin 246810 --so-pin 13579135 >/dev/null
+  printf '246810\n' > "$W/softhsm/pin"
+  HD="$W/data-hsm" HHTTP=18090 HHTTPS=18453
+  NOTARIO_PKCS11_PIN_FILE="$W/softhsm/pin" "$SRV" --data-dir "$HD" init --hostname ca.lan --extra-name 127.0.0.1 \
+    --http-listen 127.0.0.1:$HHTTP --https-listen 127.0.0.1:$HHTTPS \
+    --pkcs11-module "$SOFTHSM2_MODULE" --pkcs11-token e2e-ca --pkcs11-pin-file "$W/softhsm/pin" > "$W/init-hsm.txt"
+  [ ! -e "$HD/intermediate.key" ] && grep -q '^backend = "pkcs11"' "$HD/config.toml" && ok "pkcs11 init: no key file, token backend in config.toml" || fail "pkcs11 init: no key file, token backend in config.toml"
+  if NOTARIO_PKCS11_PIN_FILE="$W/softhsm/pin" "$SRV" --data-dir "$HD" init --hostname ca.lan \
+      --pkcs11-module "$SOFTHSM2_MODULE" --pkcs11-token e2e-ca >/dev/null 2>&1; then
+    fail "a second pkcs11 init over the same data dir was accepted"
+  else ok "a second init over a token-backed data dir is refused"; fi
+  "$NOTARIO" root sign-intermediate --dir "$W/root" --csr "$HD/intermediate.csr" --out "$W/intermediate-hsm.crt" >/dev/null
+  "$SRV" --data-dir "$HD" import-intermediate --cert "$W/intermediate-hsm.crt" --root "$W/root/root.crt" >/dev/null \
+    && ok "import-intermediate matches the certificate against the token key" || fail "import-intermediate with the token key"
+  "$SRV" --data-dir "$HD" status | contains "PKCS#11, token 'e2e-ca', key 'notario-intermediate'" && ok "status shows the token key" || fail "status shows the token key"
+  HTOKEN=$("$SRV" --data-dir "$HD" token e2e-hsm)
+  "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
+  HPID=$!
+  trap 'kill $SPID $HPID 2>/dev/null || true' EXIT
+  for _ in $(seq 50); do curl -fsS "http://127.0.0.1:$HHTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+  HC=(curl -fsS --cacert "$W/root/root.crt" --resolve "ca.lan:$HHTTPS:127.0.0.1")
+  HU="https://ca.lan:$HHTTPS"
+  "${HC[@]}" "$HU/health" >/dev/null && ok "pkcs11: the server's own HTTPS certificate was signed on the token" || fail "pkcs11: HTTPS with the token-signed server certificate"
+  "${HC[@]}" -H "Authorization: Bearer $HTOKEN" -H 'Content-Type: application/json' \
+    -d '{"common_name":"hsm.lan","days":30}' "$HU/api/v1/certificates" > "$W/issue-hsm.json"
+  jq -r .certificate_pem "$W/issue-hsm.json" > "$W/leaf-hsm.pem"
+  HSERIAL=$(jq -r .certificate.serial "$W/issue-hsm.json")
+  openssl verify -CAfile "$W/root/root.crt" -untrusted "$W/intermediate-hsm.crt" -purpose sslserver "$W/leaf-hsm.pem" >/dev/null \
+    && ok "pkcs11: issued certificate verifies (openssl)" || fail "pkcs11: issued certificate verifies (openssl)"
+  "${HC[@]}" -H "Authorization: Bearer $HTOKEN" -H 'Content-Type: application/json' -d '{"reason":"superseded"}' \
+    "$HU/api/v1/certificates/$HSERIAL/revoke" >/dev/null
+  curl -fsS "http://127.0.0.1:$HHTTP/crl/intermediate.crl" -o "$W/hsm.crl"
+  openssl crl -inform DER -in "$W/hsm.crl" -CAfile <(cat "$W/intermediate-hsm.crt" "$W/root/root.crt") -noout 2>&1 | contains 'verify OK' \
+    && ok "pkcs11: CRL signature verifies against the intermediate" || fail "pkcs11: CRL signature verifies"
+  openssl crl -inform DER -in "$W/hsm.crl" -noout -text | tr 'a-f' 'A-F' | contains "$(echo "$HSERIAL" | tr 'a-f' 'A-F')" \
+    && ok "pkcs11: revoked serial is in the CRL" || fail "pkcs11: revoked serial is in the CRL"
+  kill $HPID; wait $HPID 2>/dev/null || true
+  "$SRV" --data-dir "$HD" backup --out "$W/hsm-backup.tar.gz" | contains 'NOT in the backup' && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -q intermediate.key \
+    && ok "pkcs11: backup warns that the token key is not included" || fail "pkcs11: backup warning"
+else
+  echo "SKIP PKCS#11 checks (no softhsm2-util / libsofthsm2.so)"
+fi
 
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

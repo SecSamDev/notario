@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["pkcs11"]
+# Keys on PKCS#11 tokens. The module is loaded at runtime, so this adds no link dependency.
+pkcs11 = ["notario-core/pkcs11"]
+
 [dependencies]
 notario-core.workspace = true
 anyhow.workspace = true

@@ -12,7 +12,7 @@ struct Pki {
 fn pki() -> Pki {
     let (root_key, root) = create_root(&Subject::cn("Test Root CA"), KeyAlgorithm::EcdsaP384, None).unwrap();
     let root_ca = CertificateAuthority::new(&root.pem, root_key).unwrap();
-    let int_key = KeyAlgorithm::EcdsaP384.generate().unwrap();
+    let int_key = notario_core::CaKey::from(KeyAlgorithm::EcdsaP384.generate().unwrap());
     let csr = create_ca_csr(&Subject::cn("Test Intermediate CA"), &int_key).unwrap();
     let parsed = parse_csr(csr.as_bytes()).unwrap();
     assert!(parsed.requests_ca);

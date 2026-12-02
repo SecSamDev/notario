@@ -16,6 +16,8 @@ pub enum Error {
     Pkcs12(String),
     #[error("policy violation: {0}")]
     Policy(String),
+    #[error("hardware key: {0}")]
+    Hsm(String),
     #[error("chain verification failed: {0}")]
     Chain(String),
 }

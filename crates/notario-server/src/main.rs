@@ -10,6 +10,7 @@ mod crypto;
 mod db;
 mod error;
 mod jobs;
+mod keystore;
 mod notify;
 mod oidc;
 mod paths;
@@ -47,32 +48,52 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args)]
+struct InitArgs {
+    /// DNS name clients use for this server, e.g. ca.lan
+    #[arg(long)]
+    hostname: String,
+    /// Extra names or IPs for the server's HTTPS certificate.
+    #[arg(long = "extra-name")]
+    extra_names: Vec<String>,
+    /// Common name of the intermediate CA.
+    #[arg(long, default_value = "Homelab Intermediate CA")]
+    ca_name: String,
+    #[arg(long, default_value = "Homelab")]
+    org: String,
+    #[arg(long, default_value = "admin")]
+    admin_user: String,
+    #[arg(long, default_value = "0.0.0.0:80")]
+    http_listen: String,
+    #[arg(long, default_value = "0.0.0.0:443")]
+    https_listen: String,
+    /// Encrypt the intermediate key with a passphrase (prompted; at runtime read from
+    /// NOTARIO_KEY_PASSPHRASE, NOTARIO_KEY_PASSPHRASE_FILE or the systemd credential notario-key-passphrase).
+    #[arg(long, conflicts_with = "pkcs11_module")]
+    encrypt_key: bool,
+    /// Generate the intermediate key on a PKCS#11 token instead of a file: path of the module,
+    /// e.g. /usr/lib/x86_64-linux-gnu/libykcs11.so. The PIN is read from NOTARIO_PKCS11_PIN,
+    /// NOTARIO_PKCS11_PIN_FILE, the systemd credential notario-pkcs11-pin or the terminal.
+    #[arg(long, requires = "pkcs11_token")]
+    pkcs11_module: Option<PathBuf>,
+    /// Label of the PKCS#11 token.
+    #[arg(long)]
+    pkcs11_token: Option<String>,
+    /// Label for the new key pair on the token.
+    #[arg(long, default_value = "notario-intermediate")]
+    pkcs11_key_label: String,
+    /// File with the PIN, written to config.toml so the server can read it at start.
+    #[arg(long)]
+    pkcs11_pin_file: Option<PathBuf>,
+    /// Intermediate key type: ecdsa-p384 (default), ecdsa-p256, rsa3072, rsa4096.
+    #[arg(long, default_value = "ecdsa-p384")]
+    key_type: KeyAlgorithm,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Create the data directory, the intermediate key and its CSR (step 1 of the bootstrap).
-    Init {
-        /// DNS name clients use for this server, e.g. ca.lan
-        #[arg(long)]
-        hostname: String,
-        /// Extra names or IPs for the server's HTTPS certificate.
-        #[arg(long = "extra-name")]
-        extra_names: Vec<String>,
-        /// Common name of the intermediate CA.
-        #[arg(long, default_value = "Homelab Intermediate CA")]
-        ca_name: String,
-        #[arg(long, default_value = "Homelab")]
-        org: String,
-        #[arg(long, default_value = "admin")]
-        admin_user: String,
-        #[arg(long, default_value = "0.0.0.0:80")]
-        http_listen: String,
-        #[arg(long, default_value = "0.0.0.0:443")]
-        https_listen: String,
-        /// Encrypt the intermediate key with a passphrase (prompted; at runtime read from
-        /// NOTARIO_KEY_PASSPHRASE, NOTARIO_KEY_PASSPHRASE_FILE or the systemd credential notario-key-passphrase).
-        #[arg(long)]
-        encrypt_key: bool,
-    },
+    Init(InitArgs),
     /// Import the intermediate certificate signed by the offline root (step 2 of the bootstrap).
     ImportIntermediate {
         /// Intermediate certificate (PEM) produced by `notario root sign-intermediate`.
@@ -267,18 +288,7 @@ fn main() -> Result<()> {
     let data = DataDir(cli.data_dir.clone());
     let rt = tokio::runtime::Runtime::new()?;
     match cli.cmd {
-        Cmd::Init { hostname, extra_names, ca_name, org, admin_user, http_listen, https_listen, encrypt_key } => rt
-            .block_on(init(
-                &data,
-                hostname,
-                extra_names,
-                ca_name,
-                org,
-                admin_user,
-                http_listen,
-                https_listen,
-                encrypt_key,
-            )),
+        Cmd::Init(args) => rt.block_on(init(&data, args)),
         Cmd::ImportIntermediate { cert, root } => import_intermediate(&data, &cert, &root),
         Cmd::Serve => rt.block_on(serve(data)),
         Cmd::Status => rt.block_on(status(&data)),
@@ -406,51 +416,59 @@ fn main() -> Result<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn init(
-    data: &DataDir,
-    hostname: String,
-    extra_names: Vec<String>,
-    ca_name: String,
-    org: String,
-    admin_user: String,
-    http_listen: String,
-    https_listen: String,
-    encrypt_key: bool,
-) -> Result<()> {
-    if data.intermediate_key().exists() {
-        bail!("{} already exists; refusing to overwrite an existing CA", data.intermediate_key().display());
+async fn init(data: &DataDir, a: InitArgs) -> Result<()> {
+    if data.intermediate_key().exists() || data.intermediate_cert().exists() {
+        bail!("{} already holds a CA; refusing to overwrite it", data.root().display());
     }
-    notario_core::names::validate_dns_name(&hostname).context("invalid --hostname")?;
+    if data.config().exists()
+        && Config::load(&data.config()).is_ok_and(|c| c.keys.intermediate.backend == config::KeyBackend::Pkcs11)
+    {
+        bail!("{} is already initialised with a key on a PKCS#11 token", data.root().display());
+    }
+    notario_core::names::validate_dns_name(&a.hostname).context("invalid --hostname")?;
     std::fs::create_dir_all(data.root())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(data.root(), std::fs::Permissions::from_mode(0o700))?;
     }
-    let mut cfg = Config::new(&hostname);
-    cfg.extra_names = extra_names;
-    cfg.http_listen = http_listen;
-    cfg.https_listen = https_listen;
-    cfg.save(&data.config())?;
+    let mut cfg = Config::new(&a.hostname);
+    cfg.extra_names = a.extra_names;
+    cfg.http_listen = a.http_listen;
+    cfg.https_listen = a.https_listen;
 
-    write_private(&data.master_key(), hex::encode(crypto::random_bytes::<32>()).as_bytes())?;
-
-    let key = KeyAlgorithm::EcdsaP384.generate()?;
-    let subject = Subject { common_name: ca_name.clone(), organization: Some(org), ..Default::default() };
-    let csr = notario_core::ca::create_ca_csr(&subject, &key)?;
-    let key_pem = if encrypt_key {
-        let p1 = rpassword::prompt_password("Passphrase for the intermediate key: ")?;
-        let p2 = rpassword::prompt_password("Repeat passphrase: ")?;
-        if p1 != p2 || p1.len() < 8 {
-            bail!("passphrases differ or are shorter than 8 characters");
-        }
-        keys::encrypt_pem(&key, &p1)?
+    let subject = Subject { common_name: a.ca_name.clone(), organization: Some(a.org), ..Default::default() };
+    let csr = if let Some(module) = a.pkcs11_module {
+        cfg.keys.intermediate = config::KeyConfig {
+            backend: config::KeyBackend::Pkcs11,
+            module: Some(module),
+            token_label: a.pkcs11_token,
+            key_label: Some(a.pkcs11_key_label),
+            pin_file: a.pkcs11_pin_file,
+        };
+        new_token_key(&cfg, a.key_type, &subject)?
     } else {
-        key.serialize_pem()
+        let key = a.key_type.generate()?;
+        let key_pem = if a.encrypt_key {
+            let p1 = rpassword::prompt_password("Passphrase for the intermediate key: ")?;
+            let p2 = rpassword::prompt_password("Repeat passphrase: ")?;
+            if p1 != p2 || p1.len() < 8 {
+                bail!("passphrases differ or are shorter than 8 characters");
+            }
+            keys::encrypt_pem(&key, &p1)?
+        } else {
+            key.serialize_pem()
+        };
+        let key = notario_core::CaKey::from(key);
+        let csr = notario_core::ca::create_ca_csr(&subject, &key)?;
+        write_private(&data.intermediate_key(), key_pem.as_bytes())?;
+        csr
     };
-    write_private(&data.intermediate_key(), key_pem.as_bytes())?;
+    // Only now that the key exists: a failed token setup leaves nothing behind.
+    cfg.save(&data.config())?;
+    write_private(&data.master_key(), hex::encode(crypto::random_bytes::<32>()).as_bytes())?;
     std::fs::write(data.intermediate_csr(), &csr)?;
+    let admin_user = a.admin_user;
 
     let db = db::open(&data.db()).await?;
     let password = crypto::random_token(15);
@@ -473,37 +491,16 @@ async fn init(
     Ok(())
 }
 
-fn read_passphrase() -> Result<String> {
-    if let Ok(p) = std::env::var("NOTARIO_KEY_PASSPHRASE") {
-        return Ok(p);
-    }
-    let file = std::env::var("NOTARIO_KEY_PASSPHRASE_FILE").map(PathBuf::from).ok().or_else(|| {
-        std::env::var("CREDENTIALS_DIRECTORY").ok().map(|d| PathBuf::from(d).join("notario-key-passphrase"))
-    });
-    if let Some(f) = file.filter(|f| f.exists()) {
-        return Ok(std::fs::read_to_string(&f)?.trim_end_matches(['\r', '\n']).to_string());
-    }
-    if atty_stdin() {
-        return Ok(rpassword::prompt_password("Intermediate key passphrase: ")?);
-    }
-    bail!(
-        "the intermediate key is encrypted: set NOTARIO_KEY_PASSPHRASE, NOTARIO_KEY_PASSPHRASE_FILE or the systemd credential notario-key-passphrase"
-    )
+#[cfg(feature = "pkcs11")]
+fn new_token_key(cfg: &Config, alg: KeyAlgorithm, subject: &Subject) -> Result<String> {
+    let key = keystore::generate_on_token(&cfg.keys.intermediate, alg)?;
+    println!("Generated the intermediate key on the token ({}).", keystore::describe(&key));
+    Ok(notario_core::ca::create_ca_csr(subject, &key)?)
 }
 
-fn atty_stdin() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-}
-
-fn load_intermediate_key(data: &DataDir) -> Result<notario_core::KeyPair> {
-    let pem = std::fs::read_to_string(data.intermediate_key())
-        .with_context(|| format!("reading {} (did you run `init`?)", data.intermediate_key().display()))?;
-    if keys::is_encrypted_pem(&pem) {
-        Ok(keys::decrypt_pem(&pem, &read_passphrase()?)?)
-    } else {
-        Ok(keys::load_pem(&pem)?)
-    }
+#[cfg(not(feature = "pkcs11"))]
+fn new_token_key(_: &Config, _: KeyAlgorithm, _: &Subject) -> Result<String> {
+    bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)")
 }
 
 fn import_intermediate(data: &DataDir, cert: &std::path::Path, root: &std::path::Path) -> Result<()> {
@@ -513,7 +510,8 @@ fn import_intermediate(data: &DataDir, cert: &std::path::Path, root: &std::path:
     let root_der = inspect::pem_bundle_to_ders(&root_pem)?.remove(0);
     inspect::verify_signed_by(&root_der, &root_der).context("root certificate is not a self-signed CA")?;
     inspect::verify_signed_by(&int_der, &root_der).context("intermediate is not signed by this root")?;
-    let key = load_intermediate_key(data)?;
+    let cfg = Config::load(&data.config())?;
+    let key = keystore::load_intermediate(data, &cfg)?;
     let ca = CertificateAuthority::new(&notario_core::export::cert_pem(&int_der), key)
         .context("intermediate certificate does not match the key created by `init`")?;
     std::fs::write(data.intermediate_cert(), notario_core::export::cert_pem(&int_der))?;
@@ -538,8 +536,9 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
             data.intermediate_csr().display()
         );
     }
-    let key = load_intermediate_key(data)?;
-    let ca = CertificateAuthority::new(&std::fs::read_to_string(data.intermediate_cert())?, key)?;
+    let key = keystore::load_intermediate(data, &cfg)?;
+    let ca = CertificateAuthority::new(&std::fs::read_to_string(data.intermediate_cert())?, key)
+        .context("the intermediate key does not match intermediate.crt")?;
     let root_pem = std::fs::read_to_string(data.root_cert())?;
     let root_der = inspect::pem_bundle_to_ders(&root_pem)?.remove(0);
     inspect::verify_signed_by(ca.cert_der(), &root_der).context("intermediate is not signed by root.crt")?;
@@ -580,10 +579,11 @@ async fn status(data: &DataDir) -> Result<()> {
         s.root_thumbprint()
     );
     println!(
-        "Intermediate:   {}\n  expires       {}\n  SHA-256       {}",
+        "Intermediate:   {}\n  expires       {}\n  SHA-256       {}\n  key           {}",
         int.subject,
         db::fmt_date(int.not_after.unix_timestamp()),
-        int.sha256
+        int.sha256,
+        keystore::describe(s.ca.key())
     );
     println!(
         "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
@@ -861,7 +861,18 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
     }
-    println!("Backup written to {} (contains the intermediate key and master key: keep it safe).", out.display());
+    let on_token =
+        Config::load(&data.config()).is_ok_and(|c| c.keys.intermediate.backend == config::KeyBackend::Pkcs11);
+    if on_token {
+        println!(
+            "Backup written to {} (contains master.key: keep it safe).\n\
+             The intermediate key is on a PKCS#11 token and is NOT in the backup. Losing the token\n\
+             means rotating the intermediate (sign a new one with the offline root).",
+            out.display()
+        );
+    } else {
+        println!("Backup written to {} (contains the intermediate key and master key: keep it safe).", out.display());
+    }
     Ok(())
 }
 

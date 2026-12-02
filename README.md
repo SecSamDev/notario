@@ -81,7 +81,8 @@ notario-server --data-dir /var/lib/notario init --hostname ca.lan --extra-name 1
 
 Add `--encrypt-key` to protect the intermediate key with a passphrase. The server then reads
 the passphrase from `NOTARIO_KEY_PASSPHRASE`, `NOTARIO_KEY_PASSPHRASE_FILE` or the systemd
-credential `notario-key-passphrase`.
+credential `notario-key-passphrase`. Or keep the key on a hardware token: see
+[Keys on a hardware token](#keys-on-a-hardware-token-pkcs11).
 
 ### 4. Sign the intermediate, on the offline machine
 
@@ -149,6 +150,48 @@ The image also contains `notario` for Linux and Windows. They are offered at
 
 `deploy/notario-server.service` runs as an unprivileged `notario` user with
 `CAP_NET_BIND_SERVICE` and a strict sandbox.
+
+## Keys on a hardware token (PKCS#11)
+
+The intermediate key can live on a PKCS#11 token instead of in `intermediate.key`: a YubiKey
+(`libykcs11`), a TPM (`libtpm2_pkcs11`), an HSM, or SoftHSM2 for testing. The key is generated
+on the token as sensitive and non-extractable. Notario only asks the token to sign, so a
+stolen data directory or backup can't issue certificates.
+
+```sh
+printf '%s\n' "$PIN" > /etc/notario/pkcs11-pin && chmod 600 /etc/notario/pkcs11-pin
+notario-server --data-dir /var/lib/notario init --hostname ca.lan \
+  --pkcs11-module /usr/lib/x86_64-linux-gnu/libykcs11.so --pkcs11-token "YubiKey PIV #12345678" \
+  --pkcs11-pin-file /etc/notario/pkcs11-pin        # key label: --pkcs11-key-label (notario-intermediate)
+# then sign intermediate.csr offline and import-intermediate as usual
+```
+
+`init` writes the choice to `config.toml`:
+
+```toml
+[keys.intermediate]
+backend = "pkcs11"
+module = "/usr/lib/x86_64-linux-gnu/libykcs11.so"
+token_label = "YubiKey PIV #12345678"
+key_label = "notario-intermediate"
+pin_file = "/etc/notario/pkcs11-pin"     # or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11_PIN_FILE, systemd credential notario-pkcs11-pin
+```
+
+- **Key types:** ECDSA P-256 and P-384 (default `--key-type ecdsa-p384`) and RSA ≥ 2048. Hashing
+  is done by Notario; the token does plain `CKM_ECDSA` / `CKM_RSA_PKCS`, which every token supports.
+- **Existing key pairs:** to use a key created with the token's own tools, set `key_label` to its
+  label. Both halves must carry it, because the public key is read to build certificates.
+- **Moving a running CA to a token** means a new intermediate. Follow the intermediate
+  rotation steps under [Operations](#operations): `init --pkcs11-…` into a new data dir, sign it
+  offline, then switch over. Clients don't notice, because they trust the root.
+- **Backups** don't contain the key. `backup` says so. If you lose the token, you rotate the
+  intermediate.
+- **Docker:** pass the device and the module into the container, e.g. `devices: ["/dev/bus/usb"]`
+  and a volume with the module. A YubiKey over PC/SC also needs `pcscd`, either on the host with
+  its socket mounted, or in the container.
+- If the token is unplugged, signing fails and the error says so. Each later signature looks
+  the token up again by its label. If the module doesn't notice the token coming back, restart
+  the server.
 
 ## Users and teams
 
@@ -302,6 +345,7 @@ from = "Notario <notario@example.com>"
 | `acme.allow_ip_identifiers` | `true` | Private/loopback IPs only |
 | `acme.cert_days` | 90 | ACME certificate lifetime |
 | `acme.dns_resolvers` | system | DNS servers for dns-01, e.g. `["10.0.0.1"]` or `["10.0.0.1:5353"]` |
+| `keys.intermediate.backend` | `file` | `file` (`intermediate.key`) or `pkcs11`, with `module`, `token_label`, `key_label`, `pin_file`. See [Keys on a hardware token](#keys-on-a-hardware-token-pkcs11) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
@@ -366,7 +410,10 @@ from = "Notario <notario@example.com>"
   PKCS#8, readable by OpenSSL. It is only needed to sign or revoke intermediates.
 - **The intermediate key and `master.key` live in the data dir**, mode 0600, which is 0700.
   Anyone who can read them can issue certificates that every client trusts. Name
-  constraints (`--permit-dns`) limit the damage if they leak.
+  constraints (`--permit-dns`) limit the damage if they leak. With the key on a
+  [PKCS#11 token](#keys-on-a-hardware-token-pkcs11), a copy of the data dir no longer signs. An
+  attacker on the running server still can, while the token is plugged in and the PIN is
+  readable.
 - **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
   `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
   `state` is single-use, expires after 10 minutes and is bound to the browser that started the
@@ -408,6 +455,8 @@ from = "Notario <notario@example.com>"
 
 ```sh
 cargo test --workspace                 # unit + chain tests (webpki, CRL, PFX, JWS)
+# PKCS#11 round trip against SoftHSM2 (skipped unless set):
+#   NOTARIO_TEST_PKCS11_MODULE=…/libsofthsm2.so NOTARIO_TEST_PKCS11_TOKEN=… NOTARIO_TEST_PKCS11_PIN=… cargo test -p notario-core --features pkcs11
 scripts/e2e.sh /tmp/notario-e2e           # full bootstrap + API + CLI + web + installers + ACME (lego in docker)
 cargo deny check                       # licenses, RustSEC advisories, sources (deny.toml)
 ```
@@ -424,6 +473,8 @@ cargo deny check                       # licenses, RustSEC advisories, sources (
 - `linux.sh` inside a Debian container.
 - lego issuing, renewing and revoking over ACME, and with a team EAB key (team names only,
   validity capped, account deactivated when the key is deleted).
+- A second server whose intermediate key is on a SoftHSM2 token: init, import, its own HTTPS
+  certificate, issuance, the CRL and the backup warning (skipped without `softhsm2-util`).
 - `scripts/acme_probe.py`:
   - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
     cross-account access.

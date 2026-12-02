@@ -1,0 +1,335 @@
+# Roadmap
+
+Planned on 2026-12-02 after comparing Notario 0.3.0 with step-ca, Vault/OpenBao PKI, EJBCA,
+FreeIPA/Dogtag and AD CS.
+
+- **Where Notario leads:** team ownership of names, the endpoint scanner and expiry
+  notifications.
+- **What it lacks:**
+  - SSH certificates;
+  - keys in an HSM or token;
+  - remote code signing and a timestamp authority;
+  - metrics, SIEM export and MFA for local accounts.
+
+**Order:** 0.4.0 hardening and operations, then 0.5.0 SSH CA, then 0.6.0 code signing and TSA.
+
+**Decisions:**
+
+- Signing keys have a per-key approval flag, off by default.
+- Local MFA is TOTP (no passkeys).
+- The new scopes `ssh-user`, `ssh-host` and `sign` are never part of `*`.
+
+Later candidates, not scheduled:
+
+- SCEP;
+- ACME ARI (RFC 9773) and the ACME profiles extension;
+- tls-alpn-01;
+- admin-defined certificate profiles;
+- a `notario agent` for non-ACME renewal;
+- an inventory of external certificates;
+- OCSP (low priority).
+
+## Status
+
+- [x] 0.4.0 slice 1: key backend abstraction (`CaKey`, PKCS#11). Done 2026-12-02 and tested with SoftHSM2 (unit round trip + e2e section 10). Committed on `feat/0.4-hardening`.
+- [ ] 0.4.0 slice 2: `/metrics`
+- [ ] 0.4.0 slice 3: audit forwarding to the SIEM
+- [ ] 0.4.0 slice 4: TOTP
+- [ ] 0.5.0 SSH CA
+- [ ] 0.6.0 code signing + TSA
+
+Notes for later slices:
+
+- `CaKey::sign_message` (`notario-core/src/signing.rs`) is the hook for the SSH CA, the TSA and
+  signing keys. They can use `Pkcs11Key::open` and `generate` with their own labels.
+- SoftHSM2 without root: `apt-get download softhsm2 libsofthsm2 softhsm2-common`, `dpkg -x`
+  them into a scratch dir, then set `SOFTHSM2_UTIL` and `SOFTHSM2_MODULE` for `scripts/e2e.sh`.
+- Not tested yet: a real YubiKey (`libykcs11`), and Docker USB passthrough.
+
+## 0.4.0: hardening and operations
+
+### 1. Key backend abstraction (notario-core)
+
+- New `notario-core/src/signing.rs`:
+  - `enum CaKey { Software(rcgen::KeyPair), Pkcs11(Pkcs11Key) }`.
+  - It implements rcgen 0.14 `SigningKey` + `PublicKeyData`, plus a plain
+    `fn sign(&self, msg) -> Result<Vec<u8>>` that SSH, the TSA and code signing reuse later.
+- `CertificateAuthority.key` (`ca.rs:162-200`) becomes `CaKey`:
+  - `issuer()` is generic over it;
+  - the SPKI check in `new()` (`ca.rs:179`) uses `PublicKeyData::der_bytes`.
+- PKCS#11 support uses the `cryptoki` crate (Apache-2.0, allowed by deny.toml) behind a cargo
+  feature `pkcs11`. It is on in release and Docker builds.
+  - `Pkcs11Key` holds module path, token, key label/id and PIN (from file, env or systemd
+    credential, like `read_passphrase` `main.rs:476`).
+  - It opens a session per sign and handles ECDSA P-256/P-384 and RSA-PKCS#1 (YubiKey PIV,
+    SoftHSM2, tpm2-pkcs11).
+- Server signing calls (`signer.rs:161,187,201,229`, the CRL at `ca.rs:316`) go through
+  `spawn_blocking`.
+
+### 2. Server wiring
+
+- Config: `[keys.intermediate] backend = "file" | "pkcs11"`, `module`, `token_label`,
+  `key_label`, `pin_file`. File stays the default.
+- `init --pkcs11 ...` generates a non-extractable key on the token and writes the CSR (around
+  `main.rs:410-452`).
+- `load_intermediate_key` (`main.rs:499`) and `load_state` (`main.rs:533-568`) choose the
+  backend.
+- `backup` (`main.rs:844-851`) skips the key file for PKCS#11 and prints a warning.
+- README: moving the live khorinis intermediate to a YubiKey means a planned intermediate
+  rotation (the existing procedure). Document USB passthrough for Docker.
+
+### 3. Prometheus `/metrics`
+
+- `[metrics] enabled = false`, `listen = "127.0.0.1:9469"`, optional `bearer_token_file`.
+- It runs as a separate listener in `serve()` (`main.rs:868-925`), so the edge never exposes it.
+- The text exposition is written by hand (no new dependency).
+- A `Metrics` struct of atomics goes in `Inner` (`state.rs:12-32`).
+- Counters:
+  - issued, renewed and revoked, by profile and source;
+  - ACME orders and failures;
+  - HTTP responses by status class (a layer next to `client_ip_layer`);
+  - audit events by outcome;
+  - notification failures.
+- Gauges, refreshed on the hourly tick in `jobs.rs:22-30`:
+  - active certificates;
+  - certificates expiring within 7 and 30 days;
+  - CRL age and seconds to next update;
+  - days until the intermediate expires;
+  - endpoints with problems.
+
+### 4. SIEM audit forwarding
+
+- `[audit.forward] enabled, target = "corristo.myrtana.local:6514"`, `tls = true`,
+  `ca_file`, `format = "ecs"`.
+- Transport: RFC 5424 syslog over TLS with octet counting (RFC 5425). This is what usiemd
+  accepts on 6514.
+- `audit::record` (`audit.rs:116-142`) sends to a bounded `mpsc` held in `Inner`. A tokio task
+  connects, sends and reconnects with backoff.
+  - When the queue is full, events are dropped and counted in a metric. The database stays the
+    system of record.
+- The message body is ECS-shaped JSON with `event.action`, `event.outcome`, `user.name`
+  (actor), `source.ip`, `notario.target` and `notario.detail`.
+- Follow-up in the usiem repo (not in this plan): a `notario` parser.
+
+### 5. TOTP for local accounts
+
+- Migration `0010_mfa.sql`:
+  - `user_totp(user_id PK, secret_enc, enabled_at, last_step)`. The secret is sealed with
+    the `KeyVault` (`crypto.rs:44-69`).
+  - `user_recovery_codes(user_id, code_hash, used_at)`.
+- RFC 6238 is implemented with ring `HMAC_SHA1_FOR_LEGACY_USE_ONLY`: 30 s step, ±1 step, and
+  `last_step` blocks replays.
+- The QR code is a server-side SVG using the `qrcode` crate (MIT/Apache, no JS).
+- Login (`web/mod.rs:369-422`):
+  - After the password check, a user with TOTP gets a 5-minute pending cookie instead of
+    `open_session`. `/login/2fa` checks the code under the same `login_limiter` and then calls
+    `open_session`.
+  - OIDC logins (`web/sso.rs:147`) are not affected.
+- Enrolment and disabling are on the settings page (`templates/web/settings.html`), with 10
+  recovery codes shown once.
+- `notario-server user reset-mfa <name>` is the break-glass reset.
+- Option `auth.require_mfa_for_admins = false`. When true, a password-login administrator
+  without TOTP is sent to enrolment.
+- Audit:
+  - `mfa.enroll`, `mfa.disable`, `mfa.reset` and `mfa.recovery_used`;
+  - `auth.login` detail gains `mfa: true`.
+
+### e2e (new section 10, before the summary at `e2e.sh:505`)
+
+- SoftHSM2:
+  - `init --pkcs11`, sign the CSR, issue a certificate and `openssl verify` it;
+  - check the CRL is signed by the token key.
+  - The section is skipped if `softhsm2-util` is missing.
+- `/metrics`: scrape it and grep the counters after an issuance.
+- Forwarding: a python TLS syslog catcher receives a `cert.issue` event.
+- TOTP: enrol with a computed code (python `hmac`), log in with a code, see a replay refused,
+  log in with a recovery code.
+
+---
+
+## 0.5.0: SSH certificate authority
+
+### 1. Keys and core
+
+- Dependency: `ssh-key` with the `ed25519`, `ecdsa` and `rsa` features (Apache-2.0/MIT). Its
+  certificate `Builder` signs through a `signature::Signer` adapter over `CaKey::sign`.
+- There are two CAs, `ssh-user-ca` and `ssh-host-ca`. Each uses Ed25519 in a file (sealed by
+  the vault) or ECDSA on PKCS#11.
+- `notario-server ssh init` creates them on existing installs; `init` creates them on new ones.
+  Backup includes them.
+- KRL: a small hand-written writer in `notario-core/src/ssh_krl.rs` (OpenSSH PROTOCOL.krl,
+  certificate section with a serial list per CA). It is tested with `ssh-keygen -Q -f krl`.
+
+### 2. CLI login through the web UI (device flow hosted by Notario)
+
+- Notario runs the device flow itself instead of the identity provider. It reuses the existing
+  web login (SSO, or password + TOTP), so Authelia needs no device-grant support.
+- `POST /api/v1/device` returns `device_code`, `user_code` and `verification_uri`
+  (`/device`).
+- On `/device` the user logs in, sees the code, client IP and requested lifetime, and confirms.
+- The CLI polls `POST /api/v1/device/token` (RFC 8628 errors `authorization_pending` and
+  `slow_down`) and receives a **user session token**:
+  - 12 h by default, a new `api_tokens.kind = 'session'`;
+  - it acts as `Principal::from_memberships` of that user, not as a token layer;
+  - it is audited as `cli:<user>`.
+- Migration `0011_ssh.sql` adds `device_codes`, `api_tokens.kind`, `ssh_certs` and
+  `krl_state`.
+- CLI: `notario login --web` (`client.rs:174`). The config stores the token and its expiry.
+  `notario logout` revokes it.
+
+### 3. Issuance
+
+- `ssh_certs(serial, ca_kind, key_id, principals JSON, pubkey_fp, valid_after,
+  valid_before, requested_by, team_id, revoked_at)`.
+- **User certificates:**
+  - `POST /api/v1/ssh/user {public_key, principals?, hours?}`.
+  - Principals are the username plus the team's `ssh_principals` (a new JSON column on
+    `teams`) for every team where the user is at least an operator.
+  - Default 16 h; `ssh.user_max_hours = 24`.
+  - Extensions: pty and port/agent forwarding, configurable.
+  - Scope `ssh-user` (all roles, session tokens only by default).
+- **Host certificates:**
+  - `POST /api/v1/ssh/host {public_key, names[]}`.
+  - Names are checked with `NamePattern` (`scope.rs:60-113`) against the token's and team's
+    patterns.
+  - Default 30 days.
+  - Scope `ssh-host` (operator and above; explicit on tokens).
+- Revocation: `POST /api/v1/ssh/{serial}/revoke` regenerates the KRL under a lock, as
+  `refresh_crl` does (`signer.rs:262`). The KRL is also refreshed on the hourly job.
+- Public routes (`public.rs:103-141`):
+  - `/ssh/user_ca.pub` and `/ssh/host_ca.pub`;
+  - `/ssh/krl`;
+  - `/ssh/known_hosts` (an `@cert-authority` line with `ssh.host_patterns`, default from
+    `acme.allowed_suffixes`).
+- Audit: `ssh.user.issue`, `ssh.host.issue`, `ssh.revoke`, `device.approve`,
+  `device.deny`. `scope_for` (`audit.rs:157-196`) learns SSH targets so teams see their events.
+
+### 4. Clients and installers
+
+- `notario ssh login`:
+  - logs in through the web if there is no valid session;
+  - uses or creates `~/.ssh/notario_ed25519` and writes `-cert.pub`;
+  - with `--agent`, runs `ssh-add -t <ttl>`;
+  - works on Linux and Windows.
+- `notario ssh host-cert --token ... [--renew]` signs `/etc/ssh/ssh_host_*_key.pub`.
+- `linux.sh` gains three opt-in flags:
+  - `--ssh-client`: adds the `@cert-authority` line to `/etc/ssh/ssh_known_hosts`.
+  - `--ssh-server`:
+    - installs `TrustedUserCAKeys` and `RevokedKeys` (the KRL is fetched first so sshd never
+      sees a missing file) through a drop-in in `sshd_config.d`;
+    - adds a systemd timer for the KRL;
+    - runs `sshd -t` before reloading;
+    - never removes existing authentication methods.
+  - `--ssh-host-token T`: issues the host certificate, sets `HostCertificate` and adds a
+    renewal timer.
+- `--uninstall` reverts all of this. `windows.ps1` gets `-SshClient` (OpenSSH
+  `ssh_known_hosts`).
+- Web UI: an **SSH** page (certificates, revoke, CA keys, sign a pasted public key) and the
+  `/device` approval page.
+- Docs and skill: a new `ssh.md` topic in `templates/skill/`, registered in `TOPICS`
+  (`public.rs:80-101`).
+
+### e2e (section 11)
+
+- `ssh-keygen -L` on the issued user and host certificates.
+- An `openssh-server` container accepts a user certificate, and refuses it after revocation
+  and a KRL refresh.
+- The device flow is approved through the web forms using the existing csrf helpers
+  (`e2e.sh:356-358`).
+- Principals outside the user's teams are refused, `*` tokens can't issue SSH certificates,
+  and `linux.sh --ssh-server` runs inside Debian.
+
+---
+
+## 0.6.0: code-signing service and timestamp authority
+
+### 1. Managed signing keys
+
+- Migration `0012_signing.sql` adds `signing_keys`:
+  - `id, name, team_id, cert_serial, key_ref, backend, require_approval, created_by`;
+  - `key_ref` is a vault-sealed PKCS#8 or a PKCS#11 label.
+- Created with `notario-server signing-key create NAME --team T [--pkcs11] [--approval]` or in
+  the web UI. This generates the key and issues a `code-signing` certificate (`ca.rs:274`).
+- `certificates.exportable = 0` makes `key_pem`, `pfx` and `bundle_zip`
+  (`signer.rs:296-319`) refuse. Existing downloadable code-signing certificates are unchanged.
+
+### 2. Signing API
+
+- `POST /api/v1/sign {key, digest_alg: sha256|sha384, digest: b64, file_name, reason}`.
+- Without approval it returns `{signature}` immediately (RSA PKCS#1 v1.5 or ECDSA over the
+  pre-hashed digest).
+- With approval it returns 202 `{request_id}`. Then `GET /api/v1/sign/{id}`.
+  - The request waits in `sign_requests` for a team admin or administrator.
+  - Four-eyes: the requester can't approve their own request.
+  - Requests expire after 1 h.
+- Scope `sign` (team admin and above; explicit on tokens). The token's or team's grant must
+  include the key.
+- Audit `sign.request`, `sign.approve`, `sign.deny` and `sign.issue`, with the digest and file
+  name. Metrics count signatures.
+
+### 3. Client side
+
+- `notario sign digest --key K --in f.dig --out f.dig.signed` uses the signtool
+  `/dg` → external sign → `/di` format.
+- On Windows, `notario sign file X.exe|.msi|.ps1 --key K` runs:
+  1. `signtool /dg` with the certificate from `GET /api/v1/sign/keys/{k}/cert`;
+  2. the signing call;
+  3. `signtool /di`;
+  4. `signtool timestamp /tr https://ca/tsa /td sha256`.
+- The exact `.dig`/`.signed` encoding must be checked against real signtool on win11-vm before
+  building on it (first task of the release).
+- Integrate with signtool-rs and the battleguard xtask later (separate repositories).
+
+### 4. RFC 3161 TSA
+
+- `POST /tsa` (`application/timestamp-query`) is public on HTTP and HTTPS.
+- A new `Profile::Timestamping`: critical EKU `timeStamping`, digitalSignature, 5 years.
+- The TSA key is created by `notario-server tsa init` (file or PKCS#11), its certificate is
+  issued by the intermediate, and a rotation warning appears in the jobs.
+- TSTInfo and CMS SignedData are built with the `cms`, `x509-cert` and `der` crates, which are
+  already in the lockfile through p12-keystore.
+  - `cms` 0.3 is a release candidate. Pin it, and fall back to hand-built `der` 0.8 structures
+    if it causes trouble.
+- Supported: SHA-256/384/512 message imprints, the nonce and certReq. Policy OID comes from
+  config. Accuracy is 1 s.
+- Request parsing is size-bounded and fuzzed (`cargo fuzz` target `tsa_request`).
+
+### e2e (section 12)
+
+- `openssl ts -query | curl /tsa | openssl ts -verify` against the chain.
+- Sign a digest and verify it with `openssl pkeyutl` against the certificate.
+- Approval flow: pending, self-approval refused, approved by a second user, returns the
+  signature.
+- Downloading a managed key is refused.
+- Manual check on win11-vm: sign an MSI with `notario sign file`, then `signtool verify /pa /tw`.
+
+---
+
+## Critical files
+
+- `crates/notario-core/src/{ca.rs,keys.rs,profiles.rs}`, plus the new `signing.rs` and
+  `ssh_krl.rs`.
+- `crates/notario-server/src/`:
+  - `{main.rs,state.rs,signer.rs,jobs.rs,audit.rs,scope.rs,authz.rs,config.rs,public.rs}`;
+  - `api/mod.rs` and `web/mod.rs`;
+  - new `metrics.rs`, `forward.rs`, `totp.rs`, `ssh.rs`, `device.rs`, `codesign.rs`,
+    `tsa.rs`.
+- Migrations `0010_mfa`, `0011_ssh`, `0012_signing`.
+- `crates/notario/src/{main.rs,client.rs}`, plus the new `ssh.rs` and `sign.rs`.
+- `templates/install/{linux.sh,windows.ps1}`, `templates/skill/*.md` and `templates/web/*`.
+- `scripts/e2e.sh`, `deny.toml` (only if a new license appears), `Dockerfile` (SoftHSM for
+  tests, the pkcs11 feature).
+
+## Verification, per release
+
+1. `cargo fmt --check && cargo clippy --workspace --all-features -- -D warnings &&
+   cargo test --workspace && cargo deny check`.
+2. `scripts/e2e.sh /mnt/data/...` on a fresh work dir with the new section green (and earlier
+   sections unchanged).
+3. An upgrade test:
+   - copy the khorinis backup (`~gorn/backups/...`) into a local Docker run of the new image;
+   - check that migrations apply;
+   - check that existing tokens, EAB keys, OIDC login and edge ACME renewal still work;
+   - check that `*` tokens did not gain new scopes.
+4. Only when asked: release with the `release` skill and deploy to khorinis with
+   `homelab-deploy`, taking a pre-upgrade backup first.
