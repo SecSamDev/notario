@@ -31,23 +31,51 @@ pub fn router() -> Router<AppState> {
         .route("/audit", get(audit_list))
         .route("/token", get(whoami))
         .route("/endpoints", get(endpoints))
+        .route("/logout", post(logout))
+        .merge(device::router())
+}
+
+mod device;
+
+/// Prefix of command-line session tokens (`notario login --web`); API tokens are
+/// `notario_<random>`.
+pub const CLI_TOKEN_PREFIX: &str = "notario_cli_";
+
+/// What authenticated an API call.
+pub enum Credential {
+    /// An API token, with its own spec (reported by whoami) and its team (team tokens only).
+    Token { spec: TokenSpec, team: Option<db::Team> },
+    /// A command-line session acting as a user.
+    Session {
+        id: i64,
+        user_id: i64,
+        expires_at: i64,
+        /// `(team, role)` of each membership.
+        teams: Vec<(String, String)>,
+        /// An administrator whose rights wait for a second factor.
+        needs_mfa: bool,
+    },
 }
 
 /// Authenticated API caller.
 pub struct ApiCaller {
-    /// Token name (`team/name` for team tokens).
+    /// Token name (`team/name` for team tokens), or the user name for sessions.
     pub name: String,
     pub ip: Option<IpAddr>,
-    /// The token's own spec (reported by whoami).
-    pub spec: TokenSpec,
     pub principal: Principal,
-    /// The owning team (team tokens only).
-    pub team: Option<db::Team>,
+    pub credential: Credential,
 }
 
 impl ApiCaller {
     pub fn actor(&self) -> Actor {
-        Actor::token(&self.name, self.ip)
+        match self.credential {
+            Credential::Token { .. } => Actor::token(&self.name, self.ip),
+            Credential::Session { .. } => Actor::cli_user(&self.name, self.ip),
+        }
+    }
+    /// `token:<name>` or `cli:<user>`, as recorded in `requested_by`.
+    fn requested_by(&self) -> String {
+        self.actor().who
     }
     fn origin<'a>(&'a self, requested_by: &'a str) -> Origin<'a> {
         Origin { source: "api", requested_by, acme_account_id: None, ip: self.ip, policy: Some(&self.principal) }
@@ -113,7 +141,25 @@ impl FromRequestParts<AppState> for ApiCaller {
             .map(str::trim)
             .ok_or_else(|| ServiceError::Unauthorized("missing 'Authorization: Bearer <token>' header".into()))?;
         let ip = crate::clientip::ClientIp::of(parts);
-        match db::use_token(&state.db, &sha256_hex(auth.as_bytes())).await? {
+        let hash = sha256_hex(auth.as_bytes());
+        if auth.starts_with(CLI_TOKEN_PREFIX)
+            && let Some(c) = db::use_cli_session(&state.db, &hash).await?
+        {
+            let (principal, memberships, needs_mfa) = crate::web::user_principal(state, &c.user, &c.auth).await?;
+            return Ok(ApiCaller {
+                name: c.user.username.clone(),
+                ip,
+                principal,
+                credential: Credential::Session {
+                    id: c.id,
+                    user_id: c.user.id,
+                    expires_at: c.expires_at,
+                    teams: memberships.into_iter().map(|m| (m.team.name, m.role)).collect(),
+                    needs_mfa,
+                },
+            });
+        }
+        match db::use_token(&state.db, &hash).await? {
             Some(t) if t.is_expired() => {
                 let name = t.display_name();
                 audit::record(
@@ -141,12 +187,15 @@ impl FromRequestParts<AppState> for ApiCaller {
                 let spec = t.spec();
                 Ok(ApiCaller {
                     principal: Principal::from_token(&name, spec.clone(), team.as_ref()),
-                    spec,
+                    credential: Credential::Token { spec, team },
                     name,
                     ip,
-                    team,
                 })
             }
+            // Expired, revoked, or the user was disabled: all end the session for good.
+            None if auth.starts_with(CLI_TOKEN_PREFIX) => Err(ServiceError::Unauthorized(
+                "command-line session expired or revoked: run `notario login --web`".into(),
+            )),
             None => {
                 let client = ip.map(|i| i.to_string()).unwrap_or_else(|| "-".into());
                 tracing::warn!(%client, "API call with unknown token");
@@ -244,7 +293,7 @@ struct IssueBody {
 
 async fn issue(State(s): State<AppState>, c: ApiCaller, Json(body): Json<IssueBody>) -> ServiceResult<Response> {
     c.require(&s, Scope::Issue, "issue").await?;
-    let by = format!("token:{}", c.name);
+    let by = c.requested_by();
     let origin = c.origin(&by);
     let (row, key) = match body.csr.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         Some(csr) => (s.issue_from_csr(csr.as_bytes(), &body.params, origin).await?, None),
@@ -390,7 +439,7 @@ async fn renew(
     c.require(&s, Scope::Issue, "renew").await?;
     let old = c.cert(&s, &serial, Scope::Issue, "renew").await?;
     let days = body.and_then(|b| b.0.days);
-    let by = format!("token:{}", c.name);
+    let by = c.requested_by();
     let row = s.renew(&old.serial, days, c.origin(&by)).await?;
     // The renewed certificate reuses the stored key: only hand it out with the keys scope.
     let key = if row.has_key() && c.principal.allows_cert(Scope::Keys, &row) { Some(s.key_pem(&row)?) } else { None };
@@ -494,8 +543,29 @@ async fn audit_list(
 /// The calling token's own scopes and constraints, and its team's for team tokens (both
 /// apply).
 async fn whoami(c: ApiCaller) -> Json<Value> {
-    let spec = &c.spec;
+    let (spec, team) = match &c.credential {
+        Credential::Token { spec, team } => (spec, team),
+        Credential::Session { expires_at, teams, needs_mfa, .. } => {
+            return Json(json!({
+                "kind": "session",
+                "name": c.name,
+                "user": c.name,
+                "admin": c.principal.admin,
+                "needs_mfa": needs_mfa,
+                "teams": teams.iter().map(|(t, r)| json!({ "team": t, "role": r })).collect::<Vec<_>>(),
+                "expires_at": rfc3339(*expires_at),
+                "summary": if c.principal.admin {
+                    "administrator".to_string()
+                } else if teams.is_empty() {
+                    "no team memberships".to_string()
+                } else {
+                    teams.iter().map(|(t, r)| format!("{r} in {t}")).collect::<Vec<_>>().join(", ")
+                },
+            }));
+        }
+    };
     Json(json!({
+        "kind": "token",
         "name": c.name,
         "scopes": spec.scopes,
         "profiles": spec.profiles,
@@ -503,8 +573,8 @@ async fn whoami(c: ApiCaller) -> Json<Value> {
         "max_days": spec.max_days,
         "expires_at": spec.expires_at.map(rfc3339),
         "summary": spec.summary(),
-        "team": c.team.as_ref().map(|t| &t.name),
-        "team_policy": c.team.as_ref().map(|t| {
+        "team": team.as_ref().map(|t| &t.name),
+        "team_policy": team.as_ref().map(|t| {
             let ts = t.spec(&["*"]);
             json!({
                 "profiles": ts.profiles,
@@ -514,6 +584,18 @@ async fn whoami(c: ApiCaller) -> Json<Value> {
             })
         }),
     }))
+}
+
+/// End the calling command-line session (`notario logout`).
+async fn logout(State(s): State<AppState>, c: ApiCaller) -> ServiceResult<Json<Value>> {
+    let Credential::Session { id, user_id, .. } = c.credential else {
+        return Err(ServiceError::bad(
+            "this is an API token, not a command-line session; delete it in the web UI under Tokens",
+        ));
+    };
+    db::delete_cli_session(&s.db, user_id, id).await?;
+    audit::record(&s.db, &c.actor(), "auth.logout", Some(&c.name), Outcome::Ok, json!({ "session": "cli" })).await;
+    Ok(Json(json!({ "logged_out": true })))
 }
 
 #[derive(Deserialize, Default)]

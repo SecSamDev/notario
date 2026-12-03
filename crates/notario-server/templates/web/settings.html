@@ -55,6 +55,33 @@
   {% endif %}
 </div>
 {% endif %}
+<h2 id="cli-sessions">Command-line sessions</h2>
+{% if cli_sessions.is_empty() %}
+<p class="muted">None. <code>notario login --web</code> opens one after you approve it on <a href="/device">/device</a>.</p>
+{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Client</th><th>From</th><th>Opened</th><th>Last used</th><th>Expires</th><th></th></tr></thead>
+  <tbody>
+  {% for c in cli_sessions %}
+  <tr>
+    <td>{{ c.client }} <span class="small muted">({{ c.auth }})</span></td>
+    <td><code>{{ c.ip }}</code></td>
+    <td class="small">{{ c.created }}</td>
+    <td class="small">{{ c.last_used }}</td>
+    <td class="small">{{ c.expires }}</td>
+    <td>
+      <form method="post" action="/settings/cli-sessions/{{ c.id }}/revoke" data-confirm="End this command-line session?">
+        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+        <button type="submit" class="danger small">End</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
 <h2>Your teams</h2>
 {% if ctx.is_admin %}
 <p class="muted">You are an administrator: you can see and do everything.</p>

@@ -8,6 +8,7 @@ mod clientip;
 mod config;
 mod crypto;
 mod db;
+mod device;
 mod error;
 mod forward;
 mod jobs;
@@ -782,6 +783,7 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         acme,
         login_limiter: ratelimit::LoginLimiter::default(),
         pending_2fa: Default::default(),
+        device: Default::default(),
         oidc,
         tls: std::sync::OnceLock::new(),
     })))

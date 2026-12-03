@@ -5,10 +5,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
     pub server: Option<String>,
     pub token: Option<String>,
+    /// Unix time a command-line session (`login --web`) ends; None for API tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at: Option<i64>,
+}
+
+/// Prefix of command-line session tokens (`notario login --web`).
+const CLI_TOKEN_PREFIX: &str = "notario_cli_";
+
+fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn fmt_time(t: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(t)
+        .ok()
+        .and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok())
+        .unwrap_or_else(|| t.to_string())
 }
 
 pub fn config_dir() -> PathBuf {
@@ -31,14 +48,20 @@ pub fn root_file() -> PathBuf {
     config_dir().join("root.crt")
 }
 
+/// The saved configuration, without the environment overrides.
+fn load_file_config() -> ClientConfig {
+    std::fs::read_to_string(config_file()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The saved configuration; `NOTARIO_URL` and `NOTARIO_TOKEN` override it.
 pub fn load_config() -> ClientConfig {
-    let mut c: ClientConfig =
-        std::fs::read_to_string(config_file()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+    let mut c = load_file_config();
     if let Ok(u) = std::env::var("NOTARIO_URL") {
         c.server = Some(u);
     }
     if let Ok(t) = std::env::var("NOTARIO_TOKEN") {
         c.token = Some(t);
+        c.token_expires_at = None;
     }
     c
 }
@@ -111,9 +134,12 @@ impl Api {
     pub fn from_config() -> Result<Api> {
         let c = load_config();
         let server = c.server.context(
-            "no server configured: run `notario login --server https://ca.lan --token ...` or set NOTARIO_URL",
+            "no server configured: run `notario login --server https://ca.lan --web` (or --token ...) or set NOTARIO_URL",
         )?;
-        let token = c.token.context("no API token: run `notario login` or set NOTARIO_TOKEN")?;
+        let token = c.token.context("not logged in: run `notario login --web`, or set NOTARIO_TOKEN")?;
+        if token.starts_with(CLI_TOKEN_PREFIX) && c.token_expires_at.is_some_and(|t| t <= now()) {
+            bail!("your command-line session has expired: run `notario login --web`");
+        }
         Api::new(&server, &token)
     }
 
@@ -159,6 +185,11 @@ impl Api {
         )
     }
 
+    /// POST without a token and without turning error statuses into errors (device flow).
+    fn post_anonymous(&self, path: &str, body: &Value) -> Result<reqwest::blocking::Response> {
+        self.http.post(format!("{}{path}", self.base)).json(body).send().context("contacting the CA server")
+    }
+
     pub fn post(&self, path: &str, body: &Value) -> Result<reqwest::blocking::Response> {
         Self::check(
             self.http
@@ -171,20 +202,142 @@ impl Api {
     }
 }
 
-pub fn login(server: &str, token: &str, fp: Option<&str>) -> Result<()> {
-    let server = server.trim_end_matches('/').to_string();
-    let pem = fetch_root_unverified(&server)?;
+/// The server to log in to: `--server`, else the saved one.
+fn login_server(server: Option<&str>) -> Result<String> {
+    let s = match server {
+        Some(s) => s.to_string(),
+        None => load_config().server.context("no server configured: pass --server https://ca.lan")?,
+    };
+    Ok(s.trim_end_matches('/').to_string())
+}
+
+/// Download and pin the server's root, unless it is already pinned for this server (and no
+/// fingerprint was given to check against).
+fn pin_root(server: &str, fp: Option<&str>) -> Result<()> {
+    let saved = load_file_config();
+    let same = saved.server.as_deref().map(|s| s.trim_end_matches('/')) == Some(server);
+    if same && fp.is_none() && root_file().exists() {
+        return Ok(());
+    }
+    let pem = fetch_root_unverified(server)?;
     confirm_root(&pem, fp)?;
     std::fs::create_dir_all(config_dir())?;
     std::fs::write(root_file(), &pem)?;
+    Ok(())
+}
+
+/// Log in with an API token.
+pub fn login(server: Option<&str>, token: &str, fp: Option<&str>) -> Result<()> {
+    let server = login_server(server)?;
+    pin_root(&server, fp)?;
     let api = Api::new(&server, token)?;
     let info: Value = api.get("/ca")?.json()?;
-    save_config(&ClientConfig { server: Some(server.clone()), token: Some(token.to_string()) })?;
+    save_config(&ClientConfig {
+        server: Some(server.clone()),
+        token: Some(token.to_string()),
+        token_expires_at: None,
+    })?;
     println!(
         "Logged in to {server}\n  intermediate: {}\n  config: {}",
         info["intermediate"]["subject"].as_str().unwrap_or("?"),
         config_file().display()
     );
+    Ok(())
+}
+
+/// This machine's name, shown on the approval page.
+fn hostname() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(h) = std::env::var(var)
+            && !h.trim().is_empty()
+        {
+            return h.trim().to_string();
+        }
+    }
+    for f in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(h) = std::fs::read_to_string(f)
+            && !h.trim().is_empty()
+        {
+            return h.trim().to_string();
+        }
+    }
+    "unknown".into()
+}
+
+/// Log in through the browser: the server shows a code, the user approves it on `/device`
+/// and this gets a command-line session token.
+pub fn login_web(server: Option<&str>, fp: Option<&str>, hours: Option<u32>) -> Result<()> {
+    let server = login_server(server)?;
+    pin_root(&server, fp)?;
+    let api = Api::new(&server, "")?;
+    let resp = api.post_anonymous("/device", &json!({ "client": hostname(), "hours": hours }))?;
+    let start: Value = Api::check(resp)?.json()?;
+    let device_code = start["device_code"].as_str().context("server sent no device code")?.to_string();
+    let user_code = start["user_code"].as_str().unwrap_or("?");
+    let expires_in = start["expires_in"].as_u64().unwrap_or(600);
+    let mut interval = start["interval"].as_u64().unwrap_or(5).clamp(1, 60);
+    let url = start["verification_uri_complete"].as_str().or(start["verification_uri"].as_str()).unwrap_or("");
+    eprintln!("Open this page in a browser, log in and approve the request:\n\n  {url}\n");
+    eprintln!("Check that the page shows the code {user_code}. It expires in {} minutes.", expires_in.div_ceil(60));
+    eprintln!("Waiting for approval…");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_in + 5);
+    let ok = loop {
+        if std::time::Instant::now() > deadline {
+            bail!("the code expired before it was approved; run `notario login --web` again");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+        let resp = api.post_anonymous("/device/token", &json!({ "device_code": device_code }))?;
+        let status = resp.status();
+        let body: Value = resp.json().unwrap_or(Value::Null);
+        if status.is_success() {
+            break body;
+        }
+        match body["error"].as_str() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => interval += 5,
+            Some("access_denied") => bail!("the login was denied in the browser"),
+            Some("expired_token") => bail!("the code expired or was already used; run `notario login --web` again"),
+            _ => bail!(
+                "server returned {status}: {}",
+                body["error_description"].as_str().or(body["error"].as_str()).unwrap_or("unexpected answer")
+            ),
+        }
+    };
+    let token = ok["access_token"].as_str().context("server sent no token")?.to_string();
+    let expires_at = now() + ok["expires_in"].as_i64().unwrap_or(0);
+    save_config(&ClientConfig {
+        server: Some(server.clone()),
+        token: Some(token),
+        token_expires_at: Some(expires_at),
+    })?;
+    println!(
+        "Logged in to {server} as {} until {}\n  config: {}",
+        ok["user"].as_str().unwrap_or("?"),
+        fmt_time(expires_at),
+        config_file().display()
+    );
+    Ok(())
+}
+
+/// End the command-line session on the server (if it is one) and forget the token.
+pub fn logout() -> Result<()> {
+    let mut c = load_file_config();
+    let Some(token) = c.token.take() else {
+        println!("Not logged in.");
+        return Ok(());
+    };
+    if token.starts_with(CLI_TOKEN_PREFIX) {
+        match c.server.as_deref().map(|s| Api::new(s, &token).and_then(|a| a.post("/logout", &json!({})))) {
+            Some(Ok(_)) => println!("Ended the command-line session on {}.", c.server.as_deref().unwrap_or("")),
+            Some(Err(e)) => eprintln!("warning: could not end the session on the server ({e:#}); it ends on its own"),
+            None => {}
+        }
+    } else {
+        println!("The API token itself still works; delete it in the web UI under Tokens if you no longer need it.");
+    }
+    c.token_expires_at = None;
+    save_config(&c)?;
+    println!("Removed the token from {}", config_file().display());
     Ok(())
 }
 
@@ -392,6 +545,15 @@ pub fn whoami(json_out: bool) -> Result<()> {
     let v: Value = api.get("/token")?.json()?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    if v["kind"] == "session" {
+        println!("User:      {} (command-line session)", v["user"].as_str().unwrap_or(""));
+        println!("Rights:    {}", v["summary"].as_str().unwrap_or(""));
+        if v["needs_mfa"] == true {
+            println!("           Administrator rights need a second factor: approve from a web session with 2FA.");
+        }
+        println!("Expires:   {}", v["expires_at"].as_str().unwrap_or("?"));
         return Ok(());
     }
     let list = |k: &str| match v[k].as_array() {

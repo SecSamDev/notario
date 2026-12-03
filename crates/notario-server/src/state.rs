@@ -29,6 +29,8 @@ pub struct Inner {
     pub login_limiter: crate::ratelimit::LoginLimiter,
     /// Logins waiting for their second factor.
     pub pending_2fa: crate::web::mfa::PendingLogins,
+    /// Command-line logins waiting for approval in the browser.
+    pub device: crate::device::DeviceFlows,
     /// Single sign-on (None when `[oidc]` is disabled).
     pub oidc: Option<crate::oidc::Provider>,
     /// Handle to hot-reload the HTTPS certificate.

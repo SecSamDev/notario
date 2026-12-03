@@ -1,0 +1,48 @@
+{% extends "web/base.html" %}
+{% block title %}Command-line login{% endblock %}
+{% block content %}
+<div class="card login" style="max-width: 560px">
+  <h1>Command-line login</h1>
+  {% if let Some(e) = error %}<div class="flash err">{{ e }}</div>{% endif %}
+  {% match step %}
+  {% when Step::Enter %}
+  <p>Enter the code that <code>notario login --web</code> shows in your terminal.</p>
+  <form method="post" action="/device" class="stack">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <label>Code
+      <input type="text" name="code" value="{{ code }}" required autofocus maxlength="32" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" style="font-family: monospace; font-size: 1.3em; letter-spacing: .1em">
+    </label>
+    <button type="submit">Continue</button>
+  </form>
+  {% when Step::Confirm %}
+  <p>A command-line client asks to act as <strong>{{ ctx.user.as_deref().unwrap_or_default() }}</strong>.</p>
+  <p style="font-family: monospace; font-size: 1.6em; letter-spacing: .15em; text-align: center" id="device-code">{{ code }}</p>
+  <dl class="kv small">
+    <dt>Requested from</dt><dd><code>{{ requested_from }}</code>{% if same_ip %} (this address){% endif %}</dd>
+    <dt>Client name</dt><dd>{{ client }} <span class="muted">(as the client reports it)</span></dd>
+    <dt>Session lifetime</dt><dd>{{ hours }} hours</dd>
+    <dt>Code expires</dt><dd>in {{ expires_min }} minutes</dd>
+  </dl>
+  <div class="flash warn">Only approve if you ran <code>notario login</code> yourself just now and the terminal shows this same code. Whoever holds the session can do everything you can.</div>
+  <div class="actions">
+    <form method="post" action="/device/approve">
+      <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+      <input type="hidden" name="code" value="{{ code }}">
+      <button type="submit">Approve</button>
+    </form>
+    <form method="post" action="/device/deny">
+      <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+      <input type="hidden" name="code" value="{{ code }}">
+      <button type="submit" class="danger">Deny</button>
+    </form>
+  </div>
+  {% when Step::Done with { approved } %}
+  {% if approved %}
+  <div class="flash ok">Approved. The terminal logs in within a few seconds; you can close this tab.</div>
+  <p class="small muted">The session ({{ client }}, {{ hours }} hours) is listed in <a href="/settings#cli-sessions">Settings</a>, where you can end it.</p>
+  {% else %}
+  <div class="flash ok">Denied. The command-line client gets no access.</div>
+  {% endif %}
+  {% endmatch %}
+</div>
+{% endblock %}

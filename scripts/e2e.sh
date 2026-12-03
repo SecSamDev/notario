@@ -804,5 +804,105 @@ else
   echo "SKIP SSH checks (no ssh-keygen)"
 fi
 
+# 12. command-line login approved in the browser (device flow)
+# Section 9 left HTTPS expecting a PROXY header; back to plain HTTPS.
+sed -i 's/^https_proxy_protocol = true$/https_proxy_protocol = false/' "$D/config.toml"
+restart_server
+# Start `notario login --web` in the background with its own config dir ($1); sets DLPID and UC.
+devlogin() {
+  XDG_CONFIG_HOME="$1" "$NOTARIO" login --web --server "https://127.0.0.1:$HTTPS" --fingerprint "$FP" "${@:2}" > "$1.out" 2>&1 &
+  DLPID=$!
+  for _ in $(seq 100); do grep -q 'expires in' "$1.out" 2>/dev/null && break; sleep 0.1; done
+  UC=$(grep -o 'shows the code [B-Z]\{4\}-[B-Z]\{4\}' "$1.out" | awk '{print $4}')
+}
+# Approve (or deny: $3) the code $2 in the browser session $1.
+approve() {
+  local x; x=$(csrf "$1")
+  "${C[@]}" -b "$1" --data-urlencode "csrf=$x" --data-urlencode "code=$2" "$U/device/${3:-approve}"
+}
+clitoken() { sed -n 's/^token = "\(.*\)"$/\1/p' "$1/notario/config.toml"; }
+DA="$W/alice-dev.cookies" DB="$W/bob-dev.cookies"
+pwlogin "$DA" alice alice-password-123 >/dev/null
+pwlogin "$DB" bob bob-password-1234 >/dev/null
+devlogin "$W/cli-alice"
+[ -n "$UC" ] && contains "/device?code=$UC" < "$W/cli-alice.out" && ok "device: login --web prints the approval URL and the code" || fail "device: CLI output $(cat "$W/cli-alice.out")"
+[ "$(code "$U/device?code=$UC")" = 303 ] && ok "device: /device needs a web login" || fail "device: anonymous /device"
+"${C[@]}" -b "$DA" "$U/device?code=$UC" | contains "value=\"$UC\"" && ok "device: the code from the link is filled in" || fail "device: prefilled code"
+LOWER=$(echo "$UC" | tr 'A-Z-' 'a-z ')
+"${C[@]}" -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" --data-urlencode "code=$LOWER" "$U/device" > "$W/device-confirm.html"
+contains "id=\"device-code\">$UC<" < "$W/device-confirm.html" && contains '<code>127.0.0.1</code>' < "$W/device-confirm.html" && contains '12 hours' < "$W/device-confirm.html" \
+  && ok "device: the confirm page shows the code, address and lifetime (code typed in lower case)" || fail "device: confirm page"
+approve "$DA" "$UC" | contains 'Approved' && ok "device: approved in the browser" || fail "device: approve"
+wait $DLPID && contains 'Logged in to .* as alice until' < "$W/cli-alice.out" && ok "device: the CLI gets its session" || fail "device: CLI login $(cat "$W/cli-alice.out")"
+ATOK=$(clitoken "$W/cli-alice")
+[[ "$ATOK" == notario_cli_* ]] && [ "$(stat -c %a "$W/cli-alice/notario/config.toml")" = 600 ] && ok "device: session token saved with mode 600" || fail "device: saved token"
+XDG_CONFIG_HOME="$W/cli-alice" "$NOTARIO" whoami | contains 'alice (command-line session)' && XDG_CONFIG_HOME="$W/cli-alice" "$NOTARIO" whoami | contains 'admin in payments' \
+  && ok "device: whoami shows the user and their teams" || fail "device: whoami"
+XDG_CONFIG_HOME="$W/cli-alice" "$NOTARIO" issue dev.payments.lan --out "$W/out/dev" >/dev/null && ok "device: the session issues inside the user's team" || fail "device: issue"
+DEVSERIAL=$(XDG_CONFIG_HOME="$W/cli-alice" "$NOTARIO" list -q dev.payments.lan --json | jq -r '.[0].serial')
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$DEVSERIAL" | jq -e '.requested_by == "cli:alice"' >/dev/null \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=cert.issue&target=$DEVSERIAL" | jq -e '.[0].actor == "cli:alice"' >/dev/null \
+  && ok "device: actions are recorded as cli:<user>" || fail "device: actor"
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=200" > "$W/audit-device.json"
+jq -e 'any(.[]; .action=="device.approve" and .actor=="web:alice" and .target=="alice")
+  and any(.[]; .action=="auth.login" and .actor=="cli:alice" and .detail.method=="device" and .detail.hours==12)' "$W/audit-device.json" >/dev/null \
+  && ok "audit: device.approve and auth.login (method device)" || fail "audit: device events"
+[ "$(code -H "Cookie: notario_session=$ATOK" "$U/")" = 303 ] && ok "device: the CLI token is not a web session" || fail "device: CLI token as cookie"
+[ "$(code -H "Authorization: Bearer $(sed -n 's/.*notario_session\t//p' "$DA")" "$U/api/v1/token")" = 401 ] && ok "device: a web session cookie is not an API credential" || fail "device: cookie as bearer"
+[ "$(code -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" -d code=BBBB-BBBB "$U/device")" = 404 ] && contains 'No login is waiting' < "$W/last.json" \
+  && ok "device: an unknown code is refused" || fail "device: unknown code"
+
+# A viewer's session can do what a viewer can, no more.
+devlogin "$W/cli-bob"
+approve "$DB" "$UC" >/dev/null; wait $DLPID
+if XDG_CONFIG_HOME="$W/cli-bob" "$NOTARIO" issue v.payments.lan --out "$W/out/v" > "$W/cli-bob-issue.txt" 2>&1; then fail "device: a viewer's session issued"; fi
+contains '403' < "$W/cli-bob-issue.txt" && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=access.denied" | jq -e 'any(.[]; .actor=="cli:bob")' >/dev/null \
+  && ok "device: a viewer's session can't issue (403, audited)" || fail "device: viewer issue"
+XDG_CONFIG_HOME="$W/cli-bob" "$NOTARIO" list --json | jq -e 'any(.[]; .common_name=="dev.payments.lan")' >/dev/null && ok "device: a viewer's session lists the team's certificates" || fail "device: viewer list"
+
+# Deny, polling rules, lifetime cap.
+devlogin "$W/cli-deny"
+approve "$DA" "$UC" deny | contains 'Denied' && ok "device: denied in the browser" || fail "device: deny"
+if wait $DLPID; then fail "device: the CLI logged in after a denial"; fi
+contains 'denied in the browser' < "$W/cli-deny.out" && [ -z "$(clitoken "$W/cli-deny" 2>/dev/null)" ] && ok "device: the CLI reports the denial and saves nothing" || fail "device: CLI after deny"
+jq -e 'any(.[]; .action=="device.deny")' <("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=device.deny") >/dev/null && ok "audit: device.deny" || fail "audit: device.deny"
+"${C[@]}" -H 'Content-Type: application/json' -d '{"client":"curl","hours":1000}' "$U/api/v1/device" > "$W/device-start.json"
+DC=$(jq -r .device_code "$W/device-start.json")
+[ "$(jq -r .hours "$W/device-start.json")" = 12 ] && jq -e '.interval == 5 and .expires_in == 600' "$W/device-start.json" >/dev/null \
+  && ok "device: the requested lifetime is capped by auth.cli_session_hours" || fail "device: start $(cat "$W/device-start.json")"
+poll() { code -H 'Content-Type: application/json' -d "{\"device_code\":\"$1\"}" "$U/api/v1/device/token" >/dev/null; jq -r .error "$W/last.json"; }
+[ "$(poll "$DC")" = authorization_pending ] && [ "$(poll "$DC")" = slow_down ] && [ "$(poll nonsense)" = expired_token ] \
+  && ok "device: authorization_pending, slow_down and expired_token" || fail "device: poll errors"
+
+# Ending sessions: logout, Settings, disabling the user, 2FA policy.
+devlogin "$W/cli-alice2"
+approve "$DA" "$UC" >/dev/null; wait $DLPID
+A2TOK=$(clitoken "$W/cli-alice2")
+XDG_CONFIG_HOME="$W/cli-alice2" "$NOTARIO" logout | contains 'Ended the command-line session' && [ -z "$(clitoken "$W/cli-alice2")" ] \
+  && [ "$(code -H "Authorization: Bearer $A2TOK" "$U/api/v1/token")" = 401 ] && contains 'notario login --web' < "$W/last.json" \
+  && ok "device: notario logout ends the session on the server" || fail "device: logout"
+"${C[@]}" -b "$DA" "$U/settings" > "$W/settings-cli.html"
+SID=$(grep -o 'settings/cli-sessions/[0-9]*/revoke' "$W/settings-cli.html" | head -1 | cut -d/ -f3)
+[ "$(grep -c 'settings/cli-sessions/[0-9]*/revoke' "$W/settings-cli.html")" = 1 ] && contains '<code>127.0.0.1</code>' < "$W/settings-cli.html" \
+  && ok "settings: lists the user's own command-line sessions" || fail "settings: CLI sessions"
+"${C[@]}" -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" "$U/settings/cli-sessions/$SID/revoke" | contains 'Command-line session ended' \
+  && ! XDG_CONFIG_HOME="$W/cli-alice" "$NOTARIO" whoami > "$W/cli-revoked.txt" 2>&1 && contains 'expired or revoked' < "$W/cli-revoked.txt" \
+  && ok "settings: ending a session locks the CLI out" || fail "settings: revoke $(cat "$W/cli-revoked.txt")"
+[ "$(code -b "$DB" --data-urlencode "csrf=$(csrf "$DB")" "$U/settings/cli-sessions/$SID/revoke")" = 404 ] && ok "settings: another user's session can't be ended" || fail "settings: revoke other"
+"$SRV" --data-dir "$D" user disable bob >/dev/null
+! XDG_CONFIG_HOME="$W/cli-bob" "$NOTARIO" whoami >/dev/null 2>&1 && ok "device: disabling a user ends their command-line sessions" || fail "device: disabled user"
+"$SRV" --data-dir "$D" user enable bob >/dev/null
+printf '\n[auth]\nrequire_mfa_for_admins = true\n' >> "$D/config.toml"
+restart_server
+AJ2="$W/ada2.cookies"
+pwlogin "$AJ2" ada ada-password-123 >/dev/null
+devlogin "$W/cli-ada"
+approve "$AJ2" "$UC" >/dev/null; wait $DLPID
+XDG_CONFIG_HOME="$W/cli-ada" "$NOTARIO" whoami > "$W/cli-ada.txt"
+contains 'need a second factor' < "$W/cli-ada.txt" && [ "$(code -H "Authorization: Bearer $(clitoken "$W/cli-ada")" "$U/api/v1/audit")" = 403 ] \
+  && ok "device: a session approved from a password-only admin login gets no admin rights" || fail "device: require_mfa_for_admins $(cat "$W/cli-ada.txt")"
+sed -i '/^\[auth\]$/,/^require_mfa_for_admins/d' "$D/config.toml"
+restart_server
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

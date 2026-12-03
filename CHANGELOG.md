@@ -26,8 +26,18 @@ All notable changes to this project are documented here. The format follows
     their fingerprints, `backup` includes the sealed key files, and the audit log records
     `ssh.ca.create`.
   - Issuing SSH certificates comes in a later release.
+- `notario login --web`: log the CLI in through the browser. The CLI shows a code, you approve
+  it on the new `/device` page (after the usual login: password, 2FA or single sign-on), and the
+  CLI gets a session that acts as you for 12 hours (`[auth] cli_session_hours`, up to 720).
+  `notario logout` ends it, Settings lists your command-line sessions with an **End** button,
+  and everything that ends your web sessions ends them too. `notario whoami` shows the user and
+  their teams. Audit events `device.approve`, `device.deny`, `auth.cli_revoke`; `auth.login`
+  with `method: device`; the session's actions are recorded as `cli:<user>`.
 
 ### Changed
+
+- `notario login --server` is optional when a server is already saved, and `--token` is needed
+  only without `--web`.
 
 - `backup` lists every key that is on a PKCS#11 token and therefore not in the backup.
 - Keys that share a PKCS#11 module share one session context, and the PIN is read once per

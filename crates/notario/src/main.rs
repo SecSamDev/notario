@@ -23,17 +23,26 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RootCmd,
     },
-    /// Save the server URL and API token, and pin the server's root CA.
+    /// Log in: approve in the browser (--web) or save an API token; pins the server's root CA.
     Login {
-        /// e.g. https://ca.lan
+        /// e.g. https://ca.lan (default: the saved server)
         #[arg(long)]
-        server: String,
-        #[arg(long, env = "NOTARIO_TOKEN")]
-        token: String,
+        server: Option<String>,
+        /// Open a command-line session approved in the browser (works with SSO and 2FA).
+        #[arg(long)]
+        web: bool,
+        /// Hours the session lasts (--web; the server caps it, 12 by default).
+        #[arg(long, requires = "web")]
+        hours: Option<u32>,
+        /// An API token made in the web UI.
+        #[arg(long, env = "NOTARIO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
         /// Expected root SHA-256 fingerprint (skips the interactive confirmation).
         #[arg(long)]
         fingerprint: Option<String>,
     },
+    /// End the command-line session (`login --web`) and forget the saved token.
+    Logout,
     /// Issue a certificate with a key generated on the server.
     Issue {
         /// Common name; for TLS profiles also the first DNS name / IP.
@@ -115,7 +124,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show what the configured API token may do.
+    /// Show who you are logged in as and what you may do.
     Whoami {
         #[arg(long)]
         json: bool,
@@ -231,7 +240,14 @@ fn main() -> Result<()> {
             RootCmd::Crl { dir, out, revoke, days, number } => root::crl(&dir, &out, revoke, days, number),
             RootCmd::Info { dir } => root::info(&dir),
         },
-        Cmd::Login { server, token, fingerprint } => client::login(&server, &token, fingerprint.as_deref()),
+        Cmd::Login { server, web: true, hours, fingerprint, .. } => {
+            client::login_web(server.as_deref(), fingerprint.as_deref(), hours)
+        }
+        Cmd::Login { server, token: Some(token), fingerprint, .. } => {
+            client::login(server.as_deref(), &token, fingerprint.as_deref())
+        }
+        Cmd::Login { .. } => anyhow::bail!("use --web to log in through the browser, or --token with an API token"),
+        Cmd::Logout => client::logout(),
         Cmd::Issue { name, sans, profile, days, key_type, org, client_auth, pfx_password, out } => {
             client::issue(client::IssueArgs {
                 name,

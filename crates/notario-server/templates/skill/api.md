@@ -146,14 +146,16 @@ curl -fsS -H "$H" "$NOTARIO_URL/api/v1/certificates?status=expiring" | jq -r '.[
 The `notario` CLI wraps the API (downloads at {{ v.https_base }}/downloads):
 
 ```sh
-notario login --server {{ v.https_base }} --token "$NOTARIO_TOKEN"
+notario login --server {{ v.https_base }} --web          # a person: approve in the browser
+notario login --server {{ v.https_base }} --token "$NOTARIO_TOKEN"   # a machine: an API token
 notario issue wiki.lan --san 10.0.0.5 --out ./certs
 notario issue "Homelab Code Signing" --profile code-signing --pfx-password changeit --out ./certs
 notario sign-csr app.csr --out ./certs
 notario list --status expiring
 notario renew <serial> --out ./certs
 notario revoke <serial> --reason superseded
-notario whoami                         # what this token may do
+notario whoami                         # who you are and what you may do
+notario logout                         # end a --web session
 notario endpoints --problems           # hosts serving outdated/foreign certificates
 notario audit --since 7d --action cert.
 sudo notario trust install

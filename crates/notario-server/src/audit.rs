@@ -31,6 +31,10 @@ impl Actor {
     pub fn system() -> Self {
         Actor::new("system", None)
     }
+    /// A user acting through a command-line session (`notario login --web`).
+    pub fn cli_user(user: &str, ip: Option<IpAddr>) -> Self {
+        Actor::new(format!("cli:{user}"), ip)
+    }
     pub fn cli() -> Self {
         Actor::new("cli", None)
     }

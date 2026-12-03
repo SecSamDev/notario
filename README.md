@@ -121,7 +121,8 @@ manual downloads and the uninstall commands.
 - **Web UI:** `https://ca.lan/certs/new`.
 - **CLI:**
   ```sh
-  notario login --server https://ca.lan --token notario_…        # token from the "API tokens" page
+  notario login --server https://ca.lan --web       # approve in the browser (see below)
+  notario login --server https://ca.lan --token notario_…        # or: a token from the "API tokens" page
   notario issue wiki.lan --san 10.0.0.5 --out ./certs
   notario issue "Homelab Code Signing" --profile code-signing --org Homelab --pfx-password … --out ./signing
   ```
@@ -362,6 +363,36 @@ provider.
   `mfa.recovery_used` (with how many codes are left). `auth.login` records `mfa: totp` or
   `mfa: recovery`, and a wrong code is a failed `auth.login` with `reason: mfa`.
 
+## Logging in from the command line
+
+`notario login --web` gives the CLI a short-lived session that acts as you, approved in the
+browser. It works with every way you log in to the web UI (password, two-factor login, single
+sign-on), so nobody has to make an API token for a person.
+
+```sh
+notario login --server https://ca.lan --web     # later: notario login --web
+# Open this page in a browser, log in and approve the request:
+#   https://ca.lan/device?code=BCDF-GHJK
+notario whoami                                  # user, teams, when the session ends
+notario logout                                  # ends the session on the server too
+```
+
+- **Approving:** the `/device` page shows the code, the address the request came from, the
+  client's host name (as the client reports it) and the session's lifetime. Approve only if the
+  terminal shows the same code and you started the login yourself. Codes are 8 letters, expire
+  after 10 minutes and work once. After 10 wrong codes a user must wait 15 minutes.
+- **What the session may do:** what you may do in the web UI, rebuilt on every call, so role
+  changes apply at once. With `auth.require_mfa_for_admins`, a session approved from a
+  password-only administrator login gets no administrator rights, as in the browser.
+- **Lifetime:** 12 hours by default; `notario login --web --hours N` asks for less, and
+  `auth.cli_session_hours` (1 to 720) sets the maximum.
+- **Ending it:** `notario logout`, **End** under Settings → Command-line sessions, or anything
+  that ends your web sessions: disabling the user, a password change or reset, a 2FA reset.
+- **Audit:** `device.approve` and `device.deny` (by the web user), then `auth.login` with
+  `method: device`. The session's actions are recorded as `cli:<user>`; `auth.logout` and
+  `auth.cli_revoke` when it ends early.
+- API tokens are still the right choice for machines and scripts.
+
 ## Notifications
 
 Once a day, after `notify.hour_utc`, every active certificate that crosses one of
@@ -423,6 +454,7 @@ from = "Notario <notario@example.com>"
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
 | `auth.require_mfa_for_admins` | `false` | Administrator rights need a second factor on password logins. See [Two-factor login](#two-factor-login-totp) |
+| `auth.cli_session_hours` | `12` | Longest command-line session (`notario login --web`), 1 to 720. See [Logging in from the command line](#logging-in-from-the-command-line) |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
 | `audit.forward.*` | off | Send audit events to a SIEM as syslog over TLS. See [Forwarding the audit log to a SIEM](#forwarding-the-audit-log-to-a-siem) |
 | `scanner.enabled` | `true` | Scheduled endpoint scans (the first one a minute after start). Manual scans from the web UI always work |
@@ -613,6 +645,11 @@ keys:
   name constraints are checked on the final certificate (CSR SANs and renewals included). Tokens
   created before scopes existed keep full access. Refusals are audited as `token.denied`. A team
   token is checked against its team on every call as well.
+- **Command-line sessions:** the device code the CLI polls with is 32 random bytes and only
+  its hash is kept; the token is handed out once and stored hashed, in the same table as web
+  sessions, so it ends with them. A CLI token is never accepted as a web cookie, nor a cookie
+  as an API token. At most 5 logins wait per client address (1,000 in total). The approval page
+  shows where the request came from, because a user code can be phished like a link.
 - **Endpoint scanner:** it accepts any certificate when probing (it only reports what it sees)
   and connects only to names from issued certificates and entries an admin added.
 - **ACME:** EAB is required by default, the server checks identifiers against
@@ -664,6 +701,9 @@ when it is on `PATH`.
   (skipped without `softhsm2-util`).
 - The SSH CAs: public keys checked with `ssh-keygen`, sealed key files, backup, and an
   install made with `init --no-ssh` that gets its CAs from `ssh init`.
+- `notario login --web` approved and denied through the web forms: what a team operator's and a
+  viewer's sessions may do, the polling errors, logout, ending a session in Settings,
+  disabling the user, and `require_mfa_for_admins`.
 - `scripts/acme_probe.py`:
   - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
     cross-account access.

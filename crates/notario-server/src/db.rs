@@ -549,36 +549,129 @@ pub async fn create_session(
     auth: &str,
 ) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(now()).execute(db).await?;
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, expires_at, auth) VALUES (?, ?, ?, ?, ?)")
-        .bind(token_hash)
-        .bind(user_id)
-        .bind(csrf)
-        .bind(now() + ttl_secs)
-        .bind(auth)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, csrf, expires_at, auth, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, 'web', ?)",
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .bind(csrf)
+    .bind(now() + ttl_secs)
+    .bind(auth)
+    .bind(now())
+    .execute(db)
+    .await?;
     Ok(())
 }
 
-/// A live session of an enabled user. Disabling a user ends their sessions at once.
-pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
-    #[derive(FromRow)]
-    struct Row {
-        #[sqlx(flatten)]
-        user: User,
-        csrf: String,
-        auth: String,
-    }
-    let r = sqlx::query_as::<_, Row>(
-        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, u.oidc_sub, s.csrf, s.auth
-         FROM sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
+/// A command-line session (`notario login --web`): a bearer token for the REST API that acts
+/// as the user. `client` is the host name the client reported; `ip` the address that asked.
+pub async fn create_cli_session(
+    db: &Db,
+    token_hash: &str,
+    user_id: i64,
+    ttl_secs: i64,
+    auth: &str,
+    client: &str,
+    ip: Option<&str>,
+) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(now()).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, csrf, expires_at, auth, kind, created_at, client, ip)
+         VALUES (?, ?, '', ?, ?, 'cli', ?, ?, ?)",
     )
     .bind(token_hash)
+    .bind(user_id)
+    .bind(now() + ttl_secs)
+    .bind(auth)
+    .bind(now())
+    .bind(client)
+    .bind(ip)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct SessionRow {
+    #[sqlx(flatten)]
+    user: User,
+    csrf: String,
+    auth: String,
+    session_id: i64,
+    expires_at: i64,
+}
+
+async fn session_of_kind(db: &Db, token_hash: &str, kind: &str) -> Result<Option<SessionRow>> {
+    Ok(sqlx::query_as::<_, SessionRow>(
+        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, u.oidc_sub, s.csrf, s.auth,
+                s.rowid AS session_id, s.expires_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.kind = ? AND s.expires_at > ? AND u.disabled = 0",
+    )
+    .bind(token_hash)
+    .bind(kind)
     .bind(now())
     .fetch_optional(db)
-    .await?;
-    Ok(r.map(|r| Session { user: r.user, csrf: r.csrf, auth: r.auth }))
+    .await?)
+}
+
+/// A live web session of an enabled user. Disabling a user ends their sessions at once.
+pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
+    Ok(session_of_kind(db, token_hash, "web").await?.map(|r| Session { user: r.user, csrf: r.csrf, auth: r.auth }))
+}
+
+/// A live command-line session.
+pub struct CliSessionAuth {
+    pub id: i64,
+    pub user: User,
+    pub auth: String,
+    pub expires_at: i64,
+}
+
+/// A live command-line session of an enabled user; records its use.
+pub async fn use_cli_session(db: &Db, token_hash: &str) -> Result<Option<CliSessionAuth>> {
+    let Some(r) = session_of_kind(db, token_hash, "cli").await? else { return Ok(None) };
+    sqlx::query("UPDATE sessions SET last_used_at = ? WHERE rowid = ?")
+        .bind(now())
+        .bind(r.session_id)
+        .execute(db)
+        .await?;
+    Ok(Some(CliSessionAuth { id: r.session_id, user: r.user, auth: r.auth, expires_at: r.expires_at }))
+}
+
+/// A command-line session as Settings lists it (never the token or its hash).
+#[derive(Debug, Clone, FromRow)]
+pub struct CliSession {
+    pub id: i64,
+    pub client: Option<String>,
+    pub ip: Option<String>,
+    pub auth: String,
+    pub created_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub expires_at: i64,
+}
+
+pub async fn list_cli_sessions(db: &Db, user_id: i64) -> Result<Vec<CliSession>> {
+    Ok(sqlx::query_as::<_, CliSession>(
+        "SELECT rowid AS id, client, ip, auth, created_at, last_used_at, expires_at FROM sessions
+         WHERE user_id = ? AND kind = 'cli' AND expires_at > ? ORDER BY created_at DESC",
+    )
+    .bind(user_id)
+    .bind(now())
+    .fetch_all(db)
+    .await?)
+}
+
+/// End one of the user's command-line sessions. True when it existed.
+pub async fn delete_cli_session(db: &Db, user_id: i64, id: i64) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM sessions WHERE rowid = ? AND user_id = ? AND kind = 'cli'")
+        .bind(id)
+        .bind(user_id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 /// Mark a session as two-factor (after enrolling during it).
@@ -1273,6 +1366,40 @@ mod tests {
         assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "password");
         set_session_auth(&db, "t", "totp").await.unwrap();
         assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "totp");
+    }
+
+    #[tokio::test]
+    async fn cli_sessions_are_separate_from_web_sessions() {
+        let db = mem_db().await;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let a = create_user(&db, "a", "h", false).await.unwrap();
+        let b = create_user(&db, "b", "h", false).await.unwrap();
+        create_session(&db, "web", a, "c", 60, "password").await.unwrap();
+        create_cli_session(&db, "cli", a, 60, "totp", "laptop", Some("10.0.0.5")).await.unwrap();
+        // Neither credential works in the other's place.
+        assert!(get_session(&db, "cli").await.unwrap().is_none());
+        assert!(use_cli_session(&db, "web").await.unwrap().is_none());
+        let c = use_cli_session(&db, "cli").await.unwrap().unwrap();
+        assert_eq!((c.user.username.as_str(), c.auth.as_str()), ("a", "totp"));
+        let list = list_cli_sessions(&db, a).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].client.as_deref(), list[0].ip.as_deref()), (Some("laptop"), Some("10.0.0.5")));
+        assert!(list[0].last_used_at.is_some());
+        assert!(list_cli_sessions(&db, b).await.unwrap().is_empty());
+        // Another user can't end it; the owner can.
+        assert!(!delete_cli_session(&db, b, c.id).await.unwrap());
+        assert!(delete_cli_session(&db, a, c.id).await.unwrap());
+        assert!(use_cli_session(&db, "cli").await.unwrap().is_none());
+        // Turning 2FA off downgrades them, and ending all sessions ends them too.
+        create_cli_session(&db, "cli2", a, 60, "totp", "laptop", None).await.unwrap();
+        downgrade_sessions(&db, a).await.unwrap();
+        assert_eq!(use_cli_session(&db, "cli2").await.unwrap().unwrap().auth, "password");
+        delete_user_sessions(&db, a).await.unwrap();
+        assert!(use_cli_session(&db, "cli2").await.unwrap().is_none());
+        assert!(get_session(&db, "web").await.unwrap().is_none());
+        // Expired ones are gone.
+        create_cli_session(&db, "old", a, -1, "password", "x", None).await.unwrap();
+        assert!(use_cli_session(&db, "old").await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Server-rendered web UI.
 
 mod admin;
+mod device;
 pub(crate) mod mfa;
 mod sso;
 mod teams;
@@ -156,6 +157,8 @@ pub struct WebUser {
     pub memberships: Vec<db::Membership>,
     /// Administrator acting as a plain user until they add a second factor.
     pub needs_mfa: bool,
+    /// How the session was opened: `password`, `totp` or `oidc`.
+    pub auth: String,
 }
 
 impl WebUser {
@@ -254,15 +257,27 @@ async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<W
     session_by_hash(state, sha256_hex(token.as_bytes())).await
 }
 
-async fn session_by_hash(state: &AppState, token_hash: String) -> Option<WebUser> {
-    let s = db::get_session(&state.db, &token_hash).await.ok()??;
+/// What a user may do in a session opened with `auth` (`password`, `totp`, `oidc`). Built
+/// fresh on every request, for web and command-line sessions alike. Returns the principal,
+/// the memberships, and whether an administrator's rights wait for a second factor.
+pub(crate) async fn user_principal(
+    state: &AppState,
+    user: &db::User,
+    auth: &str,
+) -> anyhow::Result<(Principal, Vec<db::Membership>, bool)> {
     // With `require_mfa_for_admins`, a password-only session of an administrator gets no
     // administrator rights: only its team roles, plus Settings to add a second factor.
-    let needs_mfa = state.cfg.auth.require_mfa_for_admins && s.user.is_admin && s.auth == "password";
-    let is_admin = s.user.is_admin && !needs_mfa;
-    let memberships = if is_admin { Vec::new() } else { db::memberships(&state.db, s.user.id).await.ok()? };
+    let needs_mfa = state.cfg.auth.require_mfa_for_admins && user.is_admin && auth == "password";
+    let is_admin = user.is_admin && !needs_mfa;
+    let memberships = if is_admin { Vec::new() } else { db::memberships(&state.db, user.id).await? };
+    Ok((Principal::from_memberships(&user.username, is_admin, &memberships), memberships, needs_mfa))
+}
+
+async fn session_by_hash(state: &AppState, token_hash: String) -> Option<WebUser> {
+    let s = db::get_session(&state.db, &token_hash).await.ok()??;
+    let (principal, memberships, needs_mfa) = user_principal(state, &s.user, &s.auth).await.ok()?;
     Some(WebUser {
-        principal: Principal::from_memberships(&s.user.username, is_admin, &memberships),
+        principal,
         memberships,
         id: s.user.id,
         name: s.user.username,
@@ -271,6 +286,7 @@ async fn session_by_hash(state: &AppState, token_hash: String) -> Option<WebUser
         token_hash,
         ip: None,
         needs_mfa,
+        auth: s.auth,
     })
 }
 
@@ -332,6 +348,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings", get(settings_page))
         .route("/settings/password", post(change_password))
         .merge(admin::router())
+        .merge(device::router())
         .merge(mfa::router())
         .merge(teams::router())
         .merge(sso::router())
@@ -1602,6 +1619,7 @@ struct SettingsPage {
     /// `(team id, team, role, limits)`.
     teams: Vec<(i64, String, String, String)>,
     mfa: mfa::MfaCard,
+    cli_sessions: Vec<device::CliSessionRow>,
 }
 
 async fn settings(s: &AppState, u: &WebUser, ctx: Ctx) -> WebResult {
@@ -1612,6 +1630,7 @@ async fn settings(s: &AppState, u: &WebUser, ctx: Ctx) -> WebResult {
 async fn settings_with(s: &AppState, u: &WebUser, ctx: Ctx, mfa: mfa::MfaCard) -> WebResult {
     Ok(render(SettingsPage {
         mfa,
+        cli_sessions: device::CliSessionRow::load(s, u).await?,
         teams: u
             .memberships
             .iter()

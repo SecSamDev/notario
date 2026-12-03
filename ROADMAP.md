@@ -41,7 +41,13 @@ Later candidates, not scheduled:
   - **The backend follows the intermediate:** Ed25519 files sealed with `master.key` (`seal_aad`, bound to the role), or ECDSA P-256 on the intermediate's token. `ssh init` (`--file`, `--pkcs11-*`, `--key-type`, `--only`) creates only the missing CAs and appends `[keys.ssh_*]` to config.toml instead of rewriting it. `init --no-ssh` skips them.
   - PKCS#11 contexts are shared per module, and the PIN is cached per token.
   - Served now: `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. The KRL route and `known_hosts` moved to slice 4 (they need `ssh_certs`).
-- [ ] 0.5.0 SSH CA (slices 3-5: device-flow login, issuance + KRL route, clients and installers)
+- [x] 0.5.0 slice 3: CLI login through the web UI (device flow hosted by Notario, §2 below). Done 2026-12-03 on `feat/0.5`; full e2e 248 checks green (section 12, plus SoftHSM and lego). Changes from §2:
+  - **CLI sessions are rows in `sessions` with `kind = 'cli'`**, not `api_tokens.kind`. Disabling a user, password changes and resets, "log out everywhere" and turning 2FA off (`downgrade_sessions`) end or downgrade them with no extra code, and the token pages are unchanged. Cookies only match `kind = 'web'` and bearer tokens only `kind = 'cli'`. Tokens are `notario_cli_<random>`; `ApiCaller.credential` is `Token { spec, team }` or `Session { .. }`.
+  - **Pending device codes are in memory** (`device.rs`, like the pending 2FA step): 10 minutes, 5 per address, 1,000 in total, 10 wrong codes per web user then 15 minutes' pause. Migrations: `0012_cli_sessions`, then `0013_ssh` (slice 4), `0014_signing` (0.6.0).
+  - The session's principal comes from `web::user_principal`, shared with web sessions, so `require_mfa_for_admins` applies to CLI sessions approved from a password-only admin login.
+  - `[auth] cli_session_hours` (default 12, max 720); `notario login --web [--hours]`, `notario logout`, `notario whoami` for sessions, Settings → Command-line sessions with **End**.
+  - Not done: a manual look at `/device` in a real browser (the e2e drives the forms with curl).
+- [ ] 0.5.0 SSH CA (slices 4-5: issuance + KRL route, clients and installers)
 - [ ] 0.6.0 code signing + TSA
 
 Notes for later slices:
@@ -50,6 +56,8 @@ Notes for later slices:
   finishes before `notify run`, the digest subject also says "1 endpoint needs attention",
   and the exact-subject grep at `e2e.sh:362` fails. Loosen that check, or wait for the scan
   before the run.
+- Slice 4: the `ssh-user` scope is "session tokens only by default": that is
+  `ApiCaller.credential` being `Credential::Session` (api/mod.rs). Its migration is `0013_ssh`.
 - Slice 4: `CertRequest` refuses empty principals, serial 0, commas and spaces in principals,
   and duplicate options. Issuance picks the extensions (`permit-pty` and so on) and random
   non-zero serials. Token signing must go through `spawn_blocking`, as the intermediate does.
@@ -186,10 +194,11 @@ Notes for later slices:
 - On `/device` the user logs in, sees the code, client IP and requested lifetime, and confirms.
 - The CLI polls `POST /api/v1/device/token` (RFC 8628 errors `authorization_pending` and
   `slow_down`) and receives a **user session token**:
-  - 12 h by default, a new `api_tokens.kind = 'session'`;
+  - 12 h by default, a row in `sessions` with `kind = 'cli'` (decided in slice 3; see Status);
   - it acts as `Principal::from_memberships` of that user, not as a token layer;
   - it is audited as `cli:<user>`.
-- Migration `0012_ssh.sql` adds `device_codes`, `api_tokens.kind`, `ssh_certs` and
+- Migration `0012_cli_sessions.sql` (slice 3) adds `sessions.kind` and the CLI session
+  columns; pending device codes are in memory. `0013_ssh.sql` (slice 4) adds `ssh_certs` and
   `krl_state`.
 - CLI: `notario login --web` (`client.rs:174`). The config stores the token and its expiry.
   `notario logout` revokes it.
@@ -262,7 +271,7 @@ Notes for later slices:
 
 ### 1. Managed signing keys
 
-- Migration `0013_signing.sql` adds `signing_keys`:
+- Migration `0014_signing.sql` adds `signing_keys`:
   - `id, name, team_id, cert_serial, key_ref, backend, require_approval, created_by`;
   - `key_ref` is a vault-sealed PKCS#8 or a PKCS#11 label.
 - Created with `notario-server signing-key create NAME --team T [--pkcs11] [--approval]` or in
@@ -331,7 +340,7 @@ Notes for later slices:
   - `api/mod.rs` and `web/mod.rs`;
   - new `metrics.rs`, `forward.rs`, `totp.rs`, `ssh.rs`, `device.rs`, `codesign.rs`,
     `tsa.rs`.
-- Migrations `0010_audit_forward`, `0011_mfa`, `0012_ssh`, `0013_signing`.
+- Migrations `0010_audit_forward`, `0011_mfa`, `0012_cli_sessions`, `0013_ssh`, `0014_signing`.
 - `crates/notario/src/{main.rs,client.rs}`, plus the new `ssh.rs` and `sign.rs`.
 - `templates/install/{linux.sh,windows.ps1}`, `templates/skill/*.md` and `templates/web/*`.
 - `scripts/e2e.sh`, `deny.toml` (only if a new license appears), `Dockerfile` (SoftHSM for

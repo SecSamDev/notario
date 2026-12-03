@@ -59,18 +59,36 @@ pub struct Config {
 }
 
 /// Login policy (`[auth]`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
     /// Administrators who log in with a password get their administrator rights only after a
     /// second factor (TOTP). Without one they act as plain users until they set it up in
     /// Settings. Single sign-on logins and API tokens are not affected.
     pub require_mfa_for_admins: bool,
+    /// Longest command-line session (`notario login --web`), in hours. Also the default.
+    pub cli_session_hours: u32,
+}
+
+/// Longest allowed `auth.cli_session_hours` (30 days).
+pub const MAX_CLI_SESSION_HOURS: u32 = 720;
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        AuthConfig { require_mfa_for_admins: false, cli_session_hours: 12 }
+    }
 }
 
 impl AuthConfig {
     fn is_default(&self) -> bool {
         *self == AuthConfig::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(1..=MAX_CLI_SESSION_HOURS).contains(&self.cli_session_hours) {
+            anyhow::bail!("auth.cli_session_hours must be 1 to {MAX_CLI_SESSION_HOURS}");
+        }
+        Ok(())
     }
 }
 
@@ -567,6 +585,7 @@ impl Config {
         cfg.keys.ssh_user.validate("ssh_user").with_context(|| format!("in {}", path.display()))?;
         cfg.keys.ssh_host.validate("ssh_host").with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.auth.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.audit.forward.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);

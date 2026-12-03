@@ -64,7 +64,7 @@ button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .inline { display: inline; }
 .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; border: 1px solid var(--border); background: var(--surface-2); }
-.flash.ok { border-color: var(--ok); } .flash.err { border-color: var(--bad); color: var(--bad); }
+.flash.ok { border-color: var(--ok); } .flash.err { border-color: var(--bad); color: var(--bad); } .flash.warn { border-color: var(--warn); }
 .secret { border: 2px solid var(--warn); }
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
 dl.kv dt { color: var(--muted); }
