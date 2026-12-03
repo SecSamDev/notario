@@ -24,6 +24,9 @@ contains() { local s; s=$(cat); grep -q "$@" <<<"$s"; }
 cargo build -q --workspace
 BIN=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug
 NOTARIO="$BIN/notario" SRV="$BIN/notario-server"
+# Client binaries the server offers at /downloads (the installers' --cli fetches them).
+mkdir -p "$W/downloads" && cp "$NOTARIO" "$W/downloads/notario-linux-x86_64"
+export NOTARIO_DOWNLOADS_DIR="$W/downloads"
 D="$W/data"
 
 # 1. offline root + server init + sign + import
@@ -322,19 +325,23 @@ srv.bind(("127.0.0.1", int(sys.argv[1]))); srv.listen(5)
 while True:
     c, _ = srv.accept(); f = c.makefile("rwb")
     def say(x): f.write(x.encode() + b"\r\n"); f.flush()
-    say("220 sink")
-    while True:
-        line = f.readline()
-        if not line: break
-        cmd = line.decode(errors="replace").strip().upper()
-        if cmd.startswith(("EHLO", "HELO")): say("250-sink\r\n250 8BITMIME")
-        elif cmd == "DATA":
-            say("354 go"); buf = []
-            while (l := f.readline()) not in (b".\r\n", b""): buf.append(l)
-            with open(sys.argv[2], "ab") as o: o.write(b"".join(buf) + b"=====END=====\n")
-            say("250 queued")
-        elif cmd == "QUIT": say("221 bye"); break
-        else: say("250 ok")
+    # The readiness probe connects and drops at once: a reset must not kill the sink.
+    try:
+        say("220 sink")
+        while True:
+            line = f.readline()
+            if not line: break
+            cmd = line.decode(errors="replace").strip().upper()
+            if cmd.startswith(("EHLO", "HELO")): say("250-sink\r\n250 8BITMIME")
+            elif cmd == "DATA":
+                say("354 go"); buf = []
+                while (l := f.readline()) not in (b".\r\n", b""): buf.append(l)
+                with open(sys.argv[2], "ab") as o: o.write(b"".join(buf) + b"=====END=====\n")
+                say("250 queued")
+            elif cmd == "QUIT": say("221 bye"); break
+            else: say("250 ok")
+    except OSError:
+        pass
     c.close()
 PY
 python3 -I "$W/hook.py" $HOOKP "$W/hooks.txt" & HPID=$!
@@ -591,20 +598,32 @@ restart_server
 curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh" && sh -n "$W/linux.sh" && ok "linux.sh is valid sh" || fail "linux.sh is valid sh"
 grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" "$W/linux.sh" && ok "linux.sh pins the root SHA-256" || fail "linux.sh pins the root SHA-256"
 curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | contains "$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" && ok "windows.ps1 pins the root thumbprint" || fail "windows.ps1 pins the root thumbprint"
+curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" -o "$W/windows.ps1"
+grep -qF "\$HttpsUrl = 'https://ca.lan:$HTTPS'" "$W/windows.ps1" && grep -qF '$HttpsUrl/downloads/notario-windows-x86_64.exe' "$W/windows.ps1" \
+  && ok "windows.ps1 -Cli downloads over HTTPS" || fail "windows.ps1 -Cli URL"
+"${C[@]}" "$U/install" | contains -- "--web --fingerprint $(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" \
+  && "${C[@]}" "$U/install" | contains 'notario-linux-x86_64' && ok "install page: CLI downloads and login line" || fail "install page: CLI"
 curl -fsS "http://127.0.0.1:$HTTP/skill/notario.zip" -o "$W/skill.zip" && unzip -l "$W/skill.zip" | contains 'notario/SKILL.md' && ok "skill zip" || fail "skill zip"
 unzip -p "$W/skill.zip" notario/SKILL.md | head -3 | contains '^name: notario' && ok "SKILL.md front matter" || fail "SKILL.md front matter"
 for t in overview trust services acme code-signing ssh api; do curl -fsS "http://127.0.0.1:$HTTP/docs/$t" | contains '<article' || fail "docs $t"; done
 ok "docs pages render"
 
 if command -v docker >/dev/null && docker image inspect debian:bookworm-slim >/dev/null 2>&1; then
-  docker run --rm --network host --add-host ca.lan:127.0.0.1 -v "$W/linux.sh:/linux.sh:ro" debian:bookworm-slim sh -c "
+  docker run --rm --network host --add-host ca.lan:127.0.0.1 -v "$W/linux.sh:/linux.sh:ro" -v "$NOTARIO:/expected-notario:ro" debian:bookworm-slim sh -c "
     set -e
     apt-get -qq update >/dev/null && apt-get -qq install -y curl ca-certificates >/dev/null 2>&1
     sh /linux.sh >/dev/null
     curl -fsS https://ca.lan:$HTTPS/health >/dev/null
+    test ! -e /usr/local/bin/notario
     sh /linux.sh --uninstall >/dev/null
-    if curl -fsS https://ca.lan:$HTTPS/health >/dev/null 2>&1; then exit 1; fi" \
-  && ok "linux.sh installs and removes the root on Debian (curl trusts the CA only while installed)" || fail "linux.sh in Debian"
+    if curl -fsS https://ca.lan:$HTTPS/health >/dev/null 2>&1; then exit 1; fi
+    sh /linux.sh --cli >/dev/null 2>&1
+    test -x /usr/local/bin/notario && cmp -s /usr/local/bin/notario /expected-notario
+    sh /linux.sh --uninstall >/dev/null
+    test -x /usr/local/bin/notario
+    sh /linux.sh --uninstall --cli >/dev/null
+    test ! -e /usr/local/bin/notario" \
+  && ok "linux.sh installs and removes the root on Debian (curl trusts the CA only while installed), --cli installs the CLI" || fail "linux.sh in Debian"
 else
   echo "SKIP linux.sh container test (needs docker and debian:bookworm-slim)"
 fi

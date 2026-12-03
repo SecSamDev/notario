@@ -1,23 +1,28 @@
 #!/bin/sh
-# Notario: install (or remove) the homelab root CA on Linux.
+# Notario: install (or remove) the homelab root CA on Linux, and optionally the notario CLI.
 #
-#   curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh
-#   curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --uninstall
+#   curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh                    # trust the root CA
+#   curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --cli        # ... and install notario
+#   curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --uninstall  # add --cli to remove it too
 #
 # Root CA:  {{ v.root_name }}
 # SHA-256:  {{ v.root_sha256 }}
 set -eu
 
 CA_URL="{{ v.http_base }}"
+HTTPS_URL="{{ v.https_base }}"
 ROOT_SHA256="{{ v.root_sha256_plain }}"
 NAME="notario-root"
 NICK="{{ v.root_name }}"
 ACTION=install
+CLI=no
+CLI_PATH=/usr/local/bin/notario
 
 for arg in "$@"; do
   case "$arg" in
     -u|--uninstall) ACTION=uninstall ;;
-    -h|--help) sed -n '2,8p' "$0" 2>/dev/null || true; exit 0 ;;
+    --cli) CLI=yes ;;
+    -h|--help) sed -n '2,9p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -31,9 +36,10 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
+# fetch URL FILE [CA_FILE]: with CA_FILE, HTTPS is verified against that root only.
 fetch() {
-  if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"
-  elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1"
+  if command -v curl >/dev/null 2>&1; then curl -fsSL ${3:+--cacert "$3"} "$1" -o "$2"
+  elif command -v wget >/dev/null 2>&1; then wget -q ${3:+--ca-certificate="$3"} -O "$2" "$1"
   else die "need curl or wget"; fi
 }
 
@@ -112,7 +118,33 @@ firefox_policy() {
   done
 }
 
+# --- the notario CLI -----------------------------------------------------------------------
+install_cli() {
+  case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) die "no notario build for $(uname -m); build it with 'cargo install' instead" ;;
+  esac
+  url="$HTTPS_URL/downloads/notario-linux-$arch"
+  log "downloading the notario CLI from $url"
+  # Over HTTPS, checked against the root verified above (not the system store).
+  fetch "$url" "$TMP/notario" "$TMP/root.crt" \
+    || die "could not download $url (does this server offer a linux-$arch build? see $CA_URL/install)"
+  [ "$(head -c 4 "$TMP/notario" | od -An -c | tr -d ' ')" = '177ELF' ] || die "$url is not a Linux executable. NOT installing."
+  install -D -m 0755 "$TMP/notario" "$CLI_PATH"
+  if "$CLI_PATH" --version >/dev/null 2>&1; then
+    log "installed $CLI_PATH ($("$CLI_PATH" --version))"
+  else
+    warn "installed $CLI_PATH, but it does not run here (it needs glibc; on Alpine or older systems build it with 'cargo install')"
+  fi
+  log "next, as your own user: notario login --server $HTTPS_URL --web --fingerprint $ROOT_SHA256"
+}
+
 if [ "$ACTION" = uninstall ]; then
+  if [ "$CLI" = yes ] && [ -e "$CLI_PATH" ]; then
+    rm -f "$CLI_PATH"
+    log "removed $CLI_PATH (each user's ~/.config/notario is kept)"
+  fi
   log "removing $ANCHOR"
   nss_update
   firefox_policy
@@ -140,3 +172,4 @@ $UPDATE >/dev/null 2>&1 || $UPDATE
 nss_update
 firefox_policy
 log "done: '$NICK' is trusted. Restart open browsers."
+[ "$CLI" = no ] || install_cli

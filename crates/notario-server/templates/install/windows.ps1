@@ -1,14 +1,19 @@
-# Notario: install (or remove) the homelab root CA on Windows. Run in an elevated PowerShell:
+# Notario: install (or remove) the homelab root CA on Windows, and optionally the notario CLI.
+# Run in an elevated PowerShell:
 #
-#   irm {{ v.http_base }}/install/windows.ps1 | iex
-#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall
+#   irm {{ v.http_base }}/install/windows.ps1 | iex                                       # trust the root CA
+#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Cli         # ... and install notario
+#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall   # add -Cli to remove it too
 #
 # Root CA:  {{ v.root_name }}
 # SHA-1 thumbprint: {{ v.root_sha1 }}
-param([switch]$Uninstall)
+param([switch]$Uninstall, [switch]$Cli)
 
 $ErrorActionPreference = 'Stop'
 $CaUrl = '{{ v.http_base }}'
+$HttpsUrl = '{{ v.https_base }}'
+$RootSha256 = '{{ v.root_sha256_plain }}'
+$CliDir = Join-Path $env:ProgramFiles 'notario'
 $RootThumbprint = '{{ v.root_sha1 }}'
 $IntermediateThumbprint = '{{ v.intermediate_sha1 }}'
 
@@ -24,7 +29,47 @@ function Remove-ByThumbprint([string]$Store, [string]$Thumbprint) {
     }
 }
 
+# Add or remove $CliDir in the machine PATH, keeping %VAR% entries unexpanded.
+function Set-CliPath([bool]$Add) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $old = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        $parts = @($old -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ne $CliDir) })
+        if ($Add) { $parts += $CliDir }
+        $new = $parts -join ';'
+        if ($new -ne $old) { $key.SetValue('Path', $new, 'ExpandString') }
+    }
+    finally { $key.Close() }
+    # Setting a machine variable broadcasts WM_SETTINGCHANGE, so new terminals see the PATH.
+    [Environment]::SetEnvironmentVariable('NOTARIO_INSTALLER', '1', 'Machine')
+    [Environment]::SetEnvironmentVariable('NOTARIO_INSTALLER', $null, 'Machine')
+}
+
+function Install-Cli([string]$Tmp) {
+    $url = "$HttpsUrl/downloads/notario-windows-x86_64.exe"
+    $exe = Join-Path $Tmp 'notario.exe'
+    Write-Host "Downloading the notario CLI from $url"
+    # HTTPS, checked against the machine store that now trusts the pinned root.
+    $ProgressPreference = 'SilentlyContinue'
+    try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe }
+    catch { throw "Could not download ${url}: $($_.Exception.Message). Does this server offer a Windows build? See $CaUrl/install" }
+    $fs = [IO.File]::OpenRead($exe)
+    try { $magic = New-Object byte[] 2; [void]$fs.Read($magic, 0, 2) } finally { $fs.Close() }
+    if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) { throw "$url is not a Windows executable. NOT installing." }
+    New-Item -ItemType Directory -Force -Path $CliDir | Out-Null
+    Copy-Item -Force $exe (Join-Path $CliDir 'notario.exe')
+    Set-CliPath $true
+    if (($env:Path -split ';') -notcontains $CliDir) { $env:Path = "$env:Path;$CliDir" }
+    Write-Host "Installed $(Join-Path $CliDir 'notario.exe') ($(& (Join-Path $CliDir 'notario.exe') --version))" -ForegroundColor Green
+    Write-Host "Next, in a new terminal as your own user:"
+    Write-Host "  notario login --server $HttpsUrl --web --fingerprint $RootSha256"
+}
+
 if ($Uninstall) {
+    if ($Cli) {
+        if (Test-Path $CliDir) { Remove-Item -Recurse -Force $CliDir; Write-Host "Removed $CliDir (each user's %APPDATA%\notario is kept)" }
+        Set-CliPath $false
+    }
     Remove-ByThumbprint 'Root' $RootThumbprint
     Remove-ByThumbprint 'CA' $IntermediateThumbprint
     Write-Host 'Done: the homelab root CA is no longer trusted.' -ForegroundColor Green
@@ -59,6 +104,7 @@ try {
     New-ItemProperty -Path $ff -Name 'ImportEnterpriseRoots' -Value 1 -PropertyType DWord -Force | Out-Null
     Write-Host 'Firefox policy ImportEnterpriseRoots enabled'
     Write-Host 'Done. Restart open browsers.' -ForegroundColor Green
+    if ($Cli) { Install-Cli $tmp }
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

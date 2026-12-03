@@ -111,6 +111,17 @@ curl -fsSL http://ca.lan/install/linux.sh | sudo sh            # Linux
 irm http://ca.lan/install/windows.ps1 | iex                     # Windows, elevated PowerShell
 ```
 
+To install the `notario` CLI as well, add `--cli` (Linux, into `/usr/local/bin`) or `-Cli`
+(Windows, into `C:\Program Files\notario` and the `PATH`):
+
+```sh
+curl -fsSL http://ca.lan/install/linux.sh | sudo sh -s -- --cli
+& ([scriptblock]::Create((irm http://ca.lan/install/windows.ps1))) -Cli
+```
+
+The CLI is downloaded over HTTPS, checked against the root the script just verified. The server
+must offer it at `/downloads` (the Docker image does).
+
 These scripts are fetched over plain HTTP because nothing is trusted yet. They refuse a root
 whose fingerprint differs from the one built into the script. For extra safety, compare the
 fingerprint against `notario-server status` on the server. The `/install` page also has
@@ -148,7 +159,7 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 The image also contains `notario` for Linux and Windows. They are offered at
-`https://ca.lan/install` → Tools.
+`https://ca.lan/install` → Tools, and the installers' `--cli` / `-Cli` install them.
 
 ### systemd
 
@@ -774,7 +785,7 @@ when it is on `PATH`.
   audit log, disabling users, the last-admin rule and login rate limiting.
 - Notifications to a local webhook catcher and SMTP sink: dedupe, retry after a failure, and
   the SSRF guard.
-- `linux.sh` inside a Debian container.
+- `linux.sh` inside a Debian container, with and without `--cli`.
 - lego issuing, renewing and revoking over ACME, and with a team EAB key (team names only,
   validity capped, account deactivated when the key is deleted).
 - A second server whose intermediate key is on a SoftHSM2 token: init, import, its own HTTPS

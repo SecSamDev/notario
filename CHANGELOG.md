@@ -55,6 +55,11 @@ All notable changes to this project are documented here. The format follows
   and everything that ends your web sessions ends them too. `notario whoami` shows the user and
   their teams. Audit events `device.approve`, `device.deny`, `auth.cli_revoke`; `auth.login`
   with `method: device`; the session's actions are recorded as `cli:<user>`.
+- The installers can also install the `notario` CLI: `linux.sh --cli` puts it in
+  `/usr/local/bin`, and `windows.ps1 -Cli` puts it in `C:\Program Files\notario` and the
+  machine `PATH`. Both download it over HTTPS checked against the pinned root, and remove it
+  with `--uninstall --cli` / `-Uninstall -Cli`. The install page shows these commands and the
+  `notario login --web --fingerprint …` line.
 
 ### Changed
 

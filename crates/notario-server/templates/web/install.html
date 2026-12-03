@@ -16,12 +16,16 @@
 <h2>Linux</h2>
 <p class="small muted">Debian/Ubuntu, Fedora/RHEL, openSUSE, Arch, Alpine. Also updates Chrome/Firefox profile stores when <code>certutil</code> is installed.</p>
 <pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh</code></pre>
-<p class="small">Remove: <code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --uninstall</code></p>
+<p class="small">Also install the <code>notario</code> CLI into <code>/usr/local/bin</code>:</p>
+<pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --cli</code></pre>
+<p class="small">Remove: <code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --uninstall</code> (add <code>--cli</code> to remove the CLI too)</p>
 
 <h2>Windows</h2>
 <p class="small muted">PowerShell as Administrator. Installs into the machine store, so Edge, Chrome and Firefox all trust it.</p>
 <pre><code>irm {{ v.http_base }}/install/windows.ps1 | iex</code></pre>
-<p class="small">Remove: <code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall</code></p>
+<p class="small">Also install the <code>notario</code> CLI into <code>C:\Program Files\notario</code> and the PATH:</p>
+<pre><code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Cli</code></pre>
+<p class="small">Remove: <code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall</code> (add <code>-Cli</code> to remove the CLI too)</p>
 
 <h2>Manual downloads</h2>
 <div class="card actions">
@@ -38,6 +42,8 @@
   {% if downloads.is_empty() %}
   <p class="small muted">No prebuilt binaries are configured on this server (<code>downloads_dir</code>). Build it with <code>cargo install --path crates/notario</code>.</p>
   {% else %}
+  <p class="small">The installers above set it up with <code>--cli</code> / <code>-Cli</code>. Then log in as your own user:</p>
+  <pre><code>notario login --server {{ v.https_base }} --web --fingerprint {{ v.root_sha256_plain }}</code></pre>
   <div class="actions">{% for d in downloads %}<a class="btn secondary" href="/downloads/{{ d }}">{{ d }}</a>{% endfor %}</div>
   {% endif %}
   <h3>Claude skill</h3>

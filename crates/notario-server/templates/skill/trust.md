@@ -19,6 +19,9 @@ fingerprint, adds it to the system store (`update-ca-certificates` / `update-ca-
 every user's Chrome/Chromium NSS database and Firefox profile when `certutil` is installed
 (`libnss3-tools` / `nss-tools`), and adds a Firefox enterprise policy.
 
+`--cli` also installs the `notario` CLI as `/usr/local/bin/notario` (x86_64; downloaded over
+HTTPS checked against the root it just verified). `--uninstall --cli` removes it again.
+
 ## Windows (PowerShell as Administrator)
 
 ```powershell
@@ -29,6 +32,24 @@ irm {{ v.http_base }}/install/windows.ps1 | iex
 
 Imports the root into `LocalMachine\Root`, the intermediate into `LocalMachine\CA` (both after
 checking thumbprints) and turns on Firefox's `ImportEnterpriseRoots` policy.
+
+To also install the `notario` CLI as `C:\Program Files\notario\notario.exe` and add it to the
+machine `PATH`:
+
+```powershell
+& ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Cli
+# remove the root and the CLI:
+& ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall -Cli
+```
+
+## Using the CLI
+
+After installing it, log in as your own user (not as root or Administrator). The fingerprint
+skips the confirmation prompt:
+
+```sh
+notario login --server {{ v.https_base }} --web --fingerprint {{ v.root_sha256_plain }}
+```
 
 ## Other places that keep their own trust store
 
