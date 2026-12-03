@@ -17,6 +17,8 @@ It has not been independently audited: read [Security notes](#security-notes) an
 - **Single sign-on (OIDC)** for the web UI, e.g. through Authelia or Keycloak: accounts are
   created at first login, the administrator flag follows a group, and local passwords stay for
   break-glass. See [Single sign-on](#single-sign-on-oidc).
+- **Two-factor login (TOTP)** for local accounts: a code from an authenticator app after the
+  password, with one-time recovery codes. See [Two-factor login](#two-factor-login-totp).
 - **Users, teams and roles.** Teams own the certificates for their names (`*.payments.lan`,
   `10.20.0.0/16`); members are viewers, operators or team admins. Team tokens and team ACME keys
   can never do more than their team. See [Users and teams](#users-and-teams).
@@ -291,6 +293,40 @@ How accounts work:
 - Logins are audited as `auth.login` with `method` `oidc` or `password`; accounts created by
   SSO as `user.create` with `source: oidc`.
 
+## Two-factor login (TOTP)
+
+Local accounts (those that log in with a password) can add a second factor: a 6-digit code
+from an authenticator app such as Aegis, FreeOTP, Google Authenticator or 1Password (RFC 6238,
+SHA-1, 30 seconds). Single sign-on logins don't ask for it; MFA there is up to the identity
+provider.
+
+- **Turn it on:** Settings → Two-factor login. Enter your password, scan the QR code (or type
+  the key), and enter the code the app shows. Notario then shows **10 recovery codes once**.
+  Each one works once instead of a code, for when the phone is lost. New ones can be made in
+  Settings with a current code; that voids the old ones.
+- **Logging in:** after the password, Notario asks for the code. You have 5 minutes and 5 tries;
+  then the password has to be entered again. Wrong codes count toward the same rate limit as
+  wrong passwords. A code is accepted only once, with one step (30 s) of clock drift either way.
+- **Turn it off:** Settings, with the password and a code or recovery code.
+- **Locked out:** an administrator uses **Reset 2FA** on the Users page, or on the server
+  `notario-server user reset-mfa NAME`. Either ends the user's sessions; they log in with the
+  password alone until they set it up again.
+- **Administrators:** with
+
+  ```toml
+  [auth]
+  require_mfa_for_admins = true
+  ```
+
+  an administrator who logs in with a password alone gets no administrator rights (only their
+  team roles), and every page says so until they set up two-factor login in Settings. Single
+  sign-on logins and API tokens are not affected.
+- **Storage:** the TOTP key is encrypted with `master.key` and bound to its user; recovery
+  codes are stored as SHA-256 hashes.
+- **Audit:** `mfa.enroll`, `mfa.disable`, `mfa.reset`, `mfa.recovery_regenerate` and
+  `mfa.recovery_used` (with how many codes are left). `auth.login` records `mfa: totp` or
+  `mfa: recovery`, and a wrong code is a failed `auth.login` with `reason: mfa`.
+
 ## Notifications
 
 Once a day, after `notify.hour_utc`, every active certificate that crosses one of
@@ -350,6 +386,7 @@ from = "Notario <notario@example.com>"
 | `metrics.enabled` / `listen` / `bearer_token_file` | `false` / `127.0.0.1:9469` / none | Prometheus metrics on a separate listener. See [Monitoring](#monitoring) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
+| `auth.require_mfa_for_admins` | `false` | Administrator rights need a second factor on password logins. See [Two-factor login](#two-factor-login-totp) |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
 | `audit.forward.*` | off | Send audit events to a SIEM as syslog over TLS. See [Forwarding the audit log to a SIEM](#forwarding-the-audit-log-to-a-siem) |
 | `scanner.enabled` | `true` | Scheduled endpoint scans (the first one a minute after start). Manual scans from the web UI always work |
@@ -486,7 +523,8 @@ keys:
   intermediate key, `master.key` and a consistent database snapshot. Treat the file like
   the key. Keep the offline `root/` directory backed up separately.
 - **Reset the admin password:** `notario-server user set-password admin` (it ends that user's
-  sessions). Users and teams: see [Users and teams](#users-and-teams).
+  sessions). If the admin also lost their second factor: `notario-server user reset-mfa admin`.
+  Users and teams: see [Users and teams](#users-and-teams).
 - **Automation:** `notario-server token NAME` and `notario-server eab LABEL` print a new API token or
   EAB key. Restrict tokens with `--scope read,issue --names '*.k8s.lan' --profile tls-server
   --max-days 90 --expires 90d`, and bind them to a team with `--team payments`; `notario whoami`
@@ -554,7 +592,7 @@ keys:
   - OCSP (revocation is via CRL).
   - The tls-alpn-01 challenge.
   - A built-in RFC 3161 timestamp server (use a public TSA when code signing).
-  - Built-in MFA for local accounts (use single sign-on with a provider that does MFA).
+  - Passkeys / WebAuthn (two-factor login is TOTP).
 
 ## Development
 

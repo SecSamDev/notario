@@ -1,6 +1,6 @@
 //! Small crypto helpers: random tokens, hashing, password hashing, key-at-rest encryption.
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Result, anyhow};
 use argon2::Argon2;
@@ -66,6 +66,29 @@ impl KeyVault {
         let (nonce, ct) = sealed.split_at(12);
         self.cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| anyhow!("decryption failed (wrong master key?)"))
     }
+
+    /// Like `seal`, bound to `aad` (e.g. the row it belongs to): it only opens with the same
+    /// `aad`, so a sealed value copied to another row is useless.
+    pub fn seal_aad(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        let nonce = random_bytes::<12>();
+        let mut out = nonce.to_vec();
+        out.extend(
+            self.cipher
+                .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad })
+                .map_err(|_| anyhow!("encryption failed"))?,
+        );
+        Ok(out)
+    }
+
+    pub fn open_aad(&self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+        if sealed.len() < 12 {
+            return Err(anyhow!("sealed data too short"));
+        }
+        let (nonce, ct) = sealed.split_at(12);
+        self.cipher
+            .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+            .map_err(|_| anyhow!("decryption failed (wrong master key or row?)"))
+    }
 }
 
 /// Constant-time string comparison.
@@ -82,6 +105,14 @@ mod tests {
         let s = v.seal(b"secret").unwrap();
         assert_eq!(v.open(&s).unwrap(), b"secret");
         assert!(KeyVault::new(&random_bytes::<32>()).open(&s).is_err());
+    }
+    #[test]
+    fn vault_aad_binds() {
+        let v = KeyVault::new(&random_bytes::<32>());
+        let s = v.seal_aad(b"secret", b"totp:1").unwrap();
+        assert_eq!(v.open_aad(&s, b"totp:1").unwrap(), b"secret");
+        assert!(v.open_aad(&s, b"totp:2").is_err());
+        assert!(v.open(&s).is_err());
     }
     #[test]
     fn password() {

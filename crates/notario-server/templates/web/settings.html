@@ -9,6 +9,52 @@
   <label>New password <input type="password" name="new" required minlength="10" autocomplete="new-password"></label>
   <div><button type="submit">Change password</button></div>
 </form>
+<h2 id="mfa">Two-factor login</h2>
+{% if !mfa.available %}
+<p class="muted">You log in through single sign-on, so two-factor login is up to your identity provider.</p>
+{% else %}
+<div class="card stack" style="max-width: 640px">
+  {% if !mfa.new_codes.is_empty() %}
+  <div class="secret">
+    <h3 style="margin-top:0">Recovery codes (shown once)</h3>
+    <pre><code id="recovery-codes">{% for c in mfa.new_codes %}{{ c }}
+{% endfor %}</code></pre>
+    <p class="small">Each one works once, instead of a code from your phone. Keep them somewhere safe, away from your phone.</p>
+  </div>
+  {% endif %}
+  {% if let Some(since) = mfa.enabled_since %}
+  <p>Two-factor login is <span class="badge valid">on</span> since {{ since }}. Recovery codes left: <strong>{{ mfa.recovery_left }}</strong>.</p>
+  <form method="post" action="/settings/mfa/recovery" class="actions">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="text" name="code" placeholder="Current code" required inputmode="numeric" autocomplete="one-time-code" maxlength="64" style="max-width: 180px">
+    <button type="submit" class="secondary">New recovery codes</button>
+  </form>
+  <form method="post" action="/settings/mfa/disable" class="actions" data-confirm="Turn two-factor login off?">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="password" name="password" placeholder="Password" required autocomplete="current-password" style="max-width: 200px">
+    <input type="text" name="code" placeholder="Code or recovery code" required autocomplete="one-time-code" maxlength="64" style="max-width: 200px">
+    <button type="submit" class="danger">Turn off</button>
+  </form>
+  {% else if let Some((svg, secret)) = mfa.enrol %}
+  <p>1. Scan this with an authenticator app (Aegis, FreeOTP, Google Authenticator, 1Password, …):</p>
+  <div class="qr" style="max-width: 240px">{{ svg|safe }}</div>
+  <p class="small">Or type the key in by hand: <code id="totp-secret">{{ secret }}</code> (time-based, 6 digits, 30 seconds)</p>
+  <p>2. Enter the code the app shows:</p>
+  <form method="post" action="/settings/mfa/confirm" class="actions">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="text" name="code" placeholder="123456" required inputmode="numeric" autocomplete="one-time-code" maxlength="64" style="max-width: 160px" autofocus>
+    <button type="submit">Turn on</button>
+  </form>
+  {% else %}
+  <p class="muted">Off. With it on, logging in with your password also asks for a code from an app on your phone.</p>
+  <form method="post" action="/settings/mfa/start" class="actions">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="password" name="password" placeholder="Password" required autocomplete="current-password" style="max-width: 220px">
+    <button type="submit">Set up two-factor login</button>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
 <h2>Your teams</h2>
 {% if ctx.is_admin %}
 <p class="muted">You are an administrator: you can see and do everything.</p>

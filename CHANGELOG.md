@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Two-factor login (TOTP, RFC 6238) for local accounts. Set it up in Settings with any
+  authenticator app (QR code or key); 10 one-time recovery codes are shown once. Logins with a
+  password then ask for a code (5 minutes, 5 tries, codes accepted once). Turn it off in
+  Settings, or reset it for a user on the Users page or with `notario-server user reset-mfa`.
+  Single sign-on logins are not affected.
+- `[auth] require_mfa_for_admins`: administrators who log in with a password alone get no
+  administrator rights until they set up two-factor login.
+- Audit events `mfa.enroll`, `mfa.disable`, `mfa.reset`, `mfa.recovery_regenerate`,
+  `mfa.recovery_used`; `auth.login` records the second factor used.
+
 ## [0.4.0] - 2026-12-02
 
 ### Added

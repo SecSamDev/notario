@@ -23,6 +23,7 @@ mod scope;
 mod signer;
 mod state;
 mod tls;
+mod totp;
 mod web;
 
 use anyhow::{Context, Result, bail};
@@ -210,6 +211,9 @@ enum UserCmd {
     LinkOidc { name: String, sub: String },
     /// Remove a user's single sign-on link.
     UnlinkOidc { name: String },
+    /// Turn two-factor login off for a user who lost their phone and recovery codes, and end
+    /// their sessions. They log in with the password alone until they set it up again.
+    ResetMfa { name: String },
 }
 
 #[derive(Subcommand)]
@@ -579,6 +583,7 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         scan_lock: tokio::sync::Mutex::new(()),
         acme,
         login_limiter: ratelimit::LoginLimiter::default(),
+        pending_2fa: Default::default(),
         oidc,
         tls: std::sync::OnceLock::new(),
     })))
@@ -705,6 +710,7 @@ async fn user_cmd(data: &DataDir, cmd: UserCmd) -> Result<()> {
             println!("{} is {} an administrator.", u.username, if off { "no longer" } else { "now" });
         }
         UserCmd::List => {
+            let mfa = db::totp_user_ids(&db).await?;
             for u in db::list_users(&db).await? {
                 let teams = db::memberships(&db, u.id)
                     .await?
@@ -712,14 +718,28 @@ async fn user_cmd(data: &DataDir, cmd: UserCmd) -> Result<()> {
                     .map(|m| format!("{}:{}", m.team.name, m.role))
                     .collect::<Vec<_>>()
                     .join(",");
-                let flags = [(u.is_admin, "admin"), (u.disabled, "disabled"), (u.oidc_sub.is_some(), "sso")]
-                    .iter()
-                    .filter(|f| f.0)
-                    .map(|f| f.1)
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let flags = [
+                    (u.is_admin, "admin"),
+                    (u.disabled, "disabled"),
+                    (u.oidc_sub.is_some(), "sso"),
+                    (mfa.contains(&u.id), "mfa"),
+                ]
+                .iter()
+                .filter(|f| f.0)
+                .map(|f| f.1)
+                .collect::<Vec<_>>()
+                .join(",");
                 println!("{:<24} {:<16} {}", u.username, if flags.is_empty() { "-" } else { &flags }, teams);
             }
+        }
+        UserCmd::ResetMfa { name } => {
+            let u = user(name).await?;
+            if !db::totp_delete(&db, u.id).await? {
+                bail!("{} has no two-factor login", u.username);
+            }
+            db::delete_user_sessions(&db, u.id).await?;
+            cli_audit(&db, "mfa.reset", &u.username, serde_json::json!({})).await;
+            println!("Two-factor login is off for {}; their sessions were ended.", u.username);
         }
         UserCmd::LinkOidc { name, sub } => {
             anyhow::ensure!(!sub.is_empty() && sub.len() <= 256, "the subject must have 1-256 characters");

@@ -1,6 +1,7 @@
 //! Server-rendered web UI.
 
 mod admin;
+pub(crate) mod mfa;
 mod sso;
 mod teams;
 
@@ -47,6 +48,8 @@ pub struct Ctx {
     pub can_acme: bool,
     pub can_audit: bool,
     pub can_teams: bool,
+    /// An administrator whose rights wait for a second factor (`auth.require_mfa_for_admins`).
+    pub needs_mfa: bool,
 }
 
 impl Ctx {
@@ -63,6 +66,7 @@ impl Ctx {
             can_acme: p.admin || !p.team_admin_of.is_empty(),
             can_audit: p.has(Scope::Audit),
             can_teams: p.admin || !user.memberships.is_empty(),
+            needs_mfa: user.needs_mfa,
             flash: None,
         }
     }
@@ -150,9 +154,20 @@ pub struct WebUser {
     /// Built fresh on every request, so role changes apply at once.
     pub principal: Principal,
     pub memberships: Vec<db::Membership>,
+    /// Administrator acting as a plain user until they add a second factor.
+    pub needs_mfa: bool,
 }
 
 impl WebUser {
+    pub fn has_password(&self) -> bool {
+        self.password_hash != db::NO_PASSWORD
+    }
+    /// The same session read again (after a change to it).
+    async fn refresh(&self, s: &AppState) -> Option<WebUser> {
+        let mut u = session_by_hash(s, self.token_hash.clone()).await?;
+        u.ip = self.ip;
+        Some(u)
+    }
     fn check_csrf(&self, token: &str) -> Result<(), WebError> {
         if ct_eq(token, &self.csrf) {
             Ok(())
@@ -236,11 +251,18 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 
 async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<WebUser> {
     let token = cookie_value(headers, SESSION_COOKIE)?;
-    let token_hash = sha256_hex(token.as_bytes());
+    session_by_hash(state, sha256_hex(token.as_bytes())).await
+}
+
+async fn session_by_hash(state: &AppState, token_hash: String) -> Option<WebUser> {
     let s = db::get_session(&state.db, &token_hash).await.ok()??;
-    let memberships = if s.user.is_admin { Vec::new() } else { db::memberships(&state.db, s.user.id).await.ok()? };
+    // With `require_mfa_for_admins`, a password-only session of an administrator gets no
+    // administrator rights: only its team roles, plus Settings to add a second factor.
+    let needs_mfa = state.cfg.auth.require_mfa_for_admins && s.user.is_admin && s.auth == "password";
+    let is_admin = s.user.is_admin && !needs_mfa;
+    let memberships = if is_admin { Vec::new() } else { db::memberships(&state.db, s.user.id).await.ok()? };
     Some(WebUser {
-        principal: Principal::from_memberships(&s.user.username, s.user.is_admin, &memberships),
+        principal: Principal::from_memberships(&s.user.username, is_admin, &memberships),
         memberships,
         id: s.user.id,
         name: s.user.username,
@@ -248,6 +270,7 @@ async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<W
         password_hash: s.user.password_hash,
         token_hash,
         ip: None,
+        needs_mfa,
     })
 }
 
@@ -309,6 +332,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings", get(settings_page))
         .route("/settings/password", post(change_password))
         .merge(admin::router())
+        .merge(mfa::router())
         .merge(teams::router())
         .merge(sso::router())
 }
@@ -417,20 +441,25 @@ async fn login(
         return Ok(r);
     }
     let user = user.unwrap();
+    if db::totp_enabled(&s.db, user.id).await? {
+        return Ok(mfa::begin(&s, &user, next));
+    }
     s.login_limiter.succeeded(name);
-    open_session(&s, &user, ip, &next, json!({ "method": "password" })).await
+    open_session(&s, &user, ip, &next, json!({ "method": "password" }), "password").await
 }
 
-/// Log `user` in: a new session, the audit record, and the redirect to `next`.
+/// Log `user` in: a new session, the audit record, and the redirect to `next`. `auth` says
+/// how: `password`, `totp` (password + second factor) or `oidc`.
 async fn open_session(
     s: &AppState,
     user: &db::User,
     ip: Option<IpAddr>,
     next: &str,
     detail: serde_json::Value,
+    auth: &str,
 ) -> WebResult {
     let token = random_token(32);
-    db::create_session(&s.db, &sha256_hex(token.as_bytes()), user.id, &random_token(24), SESSION_TTL).await?;
+    db::create_session(&s.db, &sha256_hex(token.as_bytes()), user.id, &random_token(24), SESSION_TTL, auth).await?;
     audit::record(&s.db, &Actor::web(&user.username, ip), "auth.login", Some(&user.username), Outcome::Ok, detail)
         .await;
     let mut r = Redirect::to(next).into_response();
@@ -1572,10 +1601,17 @@ struct SettingsPage {
     store_keys: bool,
     /// `(team id, team, role, limits)`.
     teams: Vec<(i64, String, String, String)>,
+    mfa: mfa::MfaCard,
 }
 
-fn settings(s: &AppState, u: &WebUser, ctx: Ctx) -> Response {
-    render(SettingsPage {
+async fn settings(s: &AppState, u: &WebUser, ctx: Ctx) -> WebResult {
+    let card = mfa::MfaCard::load(s, u).await?;
+    settings_with(s, u, ctx, card).await
+}
+
+async fn settings_with(s: &AppState, u: &WebUser, ctx: Ctx, mfa: mfa::MfaCard) -> WebResult {
+    Ok(render(SettingsPage {
+        mfa,
         teams: u
             .memberships
             .iter()
@@ -1586,11 +1622,11 @@ fn settings(s: &AppState, u: &WebUser, ctx: Ctx) -> Response {
         https_base: s.cfg.https_base(),
         http_base: s.cfg.http_base(),
         store_keys: s.cfg.store_private_keys,
-    })
+    }))
 }
 
-async fn settings_page(State(s): State<AppState>, u: WebUser) -> Response {
-    settings(&s, &u, Ctx::new(&u, ""))
+async fn settings_page(State(s): State<AppState>, u: WebUser) -> WebResult {
+    settings(&s, &u, Ctx::new(&u, "")).await
 }
 
 #[derive(Deserialize)]
@@ -1603,10 +1639,10 @@ struct PasswordForm {
 async fn change_password(State(s): State<AppState>, u: WebUser, Form(f): Form<PasswordForm>) -> WebResult {
     u.check_csrf(&f.csrf)?;
     if !verify_password(&f.current, &u.password_hash) {
-        return Ok(settings(&s, &u, Ctx::new(&u, "").flash("err", "Current password is wrong.")));
+        return settings(&s, &u, Ctx::new(&u, "").flash("err", "Current password is wrong.")).await;
     }
     if f.new.chars().count() < 10 {
-        return Ok(settings(&s, &u, Ctx::new(&u, "").flash("err", "Use at least 10 characters.")));
+        return settings(&s, &u, Ctx::new(&u, "").flash("err", "Use at least 10 characters.")).await;
     }
     db::upsert_user(&s.db, &u.name, &hash_password(&f.new)?).await?;
     db::delete_user_sessions(&s.db, u.id).await?;

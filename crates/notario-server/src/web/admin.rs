@@ -21,12 +21,15 @@ pub fn router() -> Router<AppState> {
         .route("/admin/users/{id}/enable", post(enable_user))
         .route("/admin/users/{id}/admin", post(set_admin))
         .route("/admin/users/{id}/password", post(reset_password))
+        .route("/admin/users/{id}/mfa-reset", post(reset_mfa))
 }
 
 /// A user and the teams they belong to.
 pub struct UserRow {
     pub user: db::User,
     pub teams: String,
+    /// Two-factor login is on.
+    pub mfa: bool,
 }
 
 #[derive(Template)]
@@ -40,6 +43,7 @@ struct UsersPage {
 
 async fn users_render(s: &AppState, ctx: Ctx, new_password: Option<(String, String)>) -> WebResult {
     let mut users = Vec::new();
+    let mfa = db::totp_user_ids(&s.db).await?;
     for user in db::list_users(&s.db).await? {
         let teams = db::memberships(&s.db, user.id)
             .await?
@@ -47,7 +51,7 @@ async fn users_render(s: &AppState, ctx: Ctx, new_password: Option<(String, Stri
             .map(|m| format!("{} ({})", m.team.name, m.role))
             .collect::<Vec<_>>()
             .join(", ");
-        users.push(UserRow { user, teams });
+        users.push(UserRow { mfa: mfa.contains(&user.id), user, teams });
     }
     Ok(render(UsersPage { ctx, users, new_password }))
 }
@@ -146,4 +150,19 @@ async fn reset_password(
     audit::record(&s.db, &u.actor(), "user.password_reset", Some(&t.username), Outcome::Ok, json!({})).await;
     let msg = format!("New password for {}. Their sessions were ended.", t.username);
     users_render(&s, Ctx::new(&u, "users").flash("ok", msg), Some((t.username, password))).await
+}
+
+/// Break-glass for a user who lost their phone and recovery codes.
+async fn reset_mfa(State(s): State<AppState>, u: WebUser, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> WebResult {
+    u.check_csrf(&f.csrf)?;
+    u.require_admin(&s, "manage users").await?;
+    let t = target(&s, &u, id).await?;
+    if !db::totp_delete(&s.db, id).await? {
+        let msg = format!("{} has no two-factor login.", t.username);
+        return users_render(&s, Ctx::new(&u, "users").flash("err", msg), None).await;
+    }
+    db::delete_user_sessions(&s.db, id).await?;
+    audit::record(&s.db, &u.actor(), "mfa.reset", Some(&t.username), Outcome::Ok, json!({})).await;
+    let msg = format!("Two-factor login is off for {}. Their sessions were ended.", t.username);
+    users_render(&s, Ctx::new(&u, "users").flash("ok", msg), None).await
 }

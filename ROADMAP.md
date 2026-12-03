@@ -35,8 +35,8 @@ Later candidates, not scheduled:
 - [x] 0.4.0 slice 2: `/metrics` (Prometheus text on a separate plain-HTTP listener, off by default, optional bearer token). Done 2026-12-02; e2e 177 checks green, including SoftHSM and lego. Committed on `feat/0.4-hardening`.
 - [x] 0.4.0 slice 3: audit forwarding to the SIEM (RFC 5425 syslog over TLS, flat ECS JSON). Done 2026-12-02; full e2e 187 checks green (section 6i, plus SoftHSM and lego). Committed on `feat/0.4-hardening`. Changed from the plan below: the audit table is the outbox (a cursor in `audit_forward`), not an in-memory queue, so CLI events and events written during an outage are sent too. Follow-up in the usiem repo: rules on `event.dataset:notario.audit`.
 - [x] **0.4.0 released 2026-12-02** with slices 1-3 (tag `v0.4.0` on `main`). TOTP was not ready and moved out of 0.4.0.
-- [ ] 0.4.1 / next: TOTP for local accounts (plan in section 5 below, unchanged)
-- [ ] 0.5.0 SSH CA
+- [x] 0.5.0 slice 1: TOTP for local accounts (section 5 below; moved here from 0.4.0). Done 2026-12-03 on `feat/0.5`; full e2e 206 checks green (section 6j, plus SoftHSM and lego). Committed on `feat/0.5`. Differences from section 5: the pending second step is in memory (like the OIDC logins), sessions record how they were opened (`sessions.auth`: password, totp, oidc), and `require_mfa_for_admins` withholds administrator rights from password-only sessions instead of redirecting. Also an admin **Reset 2FA** button and `mfa.recovery_regenerate`.
+- [ ] 0.5.0 SSH CA (slices 2-5: keys and KRL, device-flow login, issuance, clients and installers)
 - [ ] 0.6.0 code signing + TSA
 
 Notes for later slices:
@@ -112,7 +112,7 @@ Notes for later slices:
   (actor), `source.ip`, `notario.target` and `notario.detail`.
 - Follow-up in the usiem repo (not in this plan): a `notario` parser.
 
-### 5. TOTP for local accounts
+### 5. TOTP for local accounts (done in 0.5.0 slice 1)
 
 - Migration `0011_mfa.sql` (`0010` is the audit forward cursor):
   - `user_totp(user_id PK, secret_enc, enabled_at, last_step)`. The secret is sealed with
@@ -173,7 +173,7 @@ Notes for later slices:
   - 12 h by default, a new `api_tokens.kind = 'session'`;
   - it acts as `Principal::from_memberships` of that user, not as a token layer;
   - it is audited as `cli:<user>`.
-- Migration `0011_ssh.sql` adds `device_codes`, `api_tokens.kind`, `ssh_certs` and
+- Migration `0012_ssh.sql` adds `device_codes`, `api_tokens.kind`, `ssh_certs` and
   `krl_state`.
 - CLI: `notario login --web` (`client.rs:174`). The config stores the token and its expiry.
   `notario logout` revokes it.
@@ -246,7 +246,7 @@ Notes for later slices:
 
 ### 1. Managed signing keys
 
-- Migration `0012_signing.sql` adds `signing_keys`:
+- Migration `0013_signing.sql` adds `signing_keys`:
   - `id, name, team_id, cert_serial, key_ref, backend, require_approval, created_by`;
   - `key_ref` is a vault-sealed PKCS#8 or a PKCS#11 label.
 - Created with `notario-server signing-key create NAME --team T [--pkcs11] [--approval]` or in
@@ -315,7 +315,7 @@ Notes for later slices:
   - `api/mod.rs` and `web/mod.rs`;
   - new `metrics.rs`, `forward.rs`, `totp.rs`, `ssh.rs`, `device.rs`, `codesign.rs`,
     `tsa.rs`.
-- Migrations `0010_mfa`, `0011_ssh`, `0012_signing`.
+- Migrations `0010_audit_forward`, `0011_mfa`, `0012_ssh`, `0013_signing`.
 - `crates/notario/src/{main.rs,client.rs}`, plus the new `ssh.rs` and `sign.rs`.
 - `templates/install/{linux.sh,windows.ps1}`, `templates/skill/*.md` and `templates/web/*`.
 - `scripts/e2e.sh`, `deny.toml` (only if a new license appears), `Dockerfile` (SoftHSM for

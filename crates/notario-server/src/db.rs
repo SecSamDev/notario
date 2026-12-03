@@ -536,15 +536,25 @@ pub async fn delete_user_sessions(db: &Db, user_id: i64) -> Result<()> {
 pub struct Session {
     pub user: User,
     pub csrf: String,
+    /// How the session was opened: `password`, `totp` (password + second factor) or `oidc`.
+    pub auth: String,
 }
 
-pub async fn create_session(db: &Db, token_hash: &str, user_id: i64, csrf: &str, ttl_secs: i64) -> Result<()> {
+pub async fn create_session(
+    db: &Db,
+    token_hash: &str,
+    user_id: i64,
+    csrf: &str,
+    ttl_secs: i64,
+    auth: &str,
+) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE expires_at < ?").bind(now()).execute(db).await?;
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, expires_at) VALUES (?, ?, ?, ?)")
+    sqlx::query("INSERT INTO sessions (token_hash, user_id, csrf, expires_at, auth) VALUES (?, ?, ?, ?, ?)")
         .bind(token_hash)
         .bind(user_id)
         .bind(csrf)
         .bind(now() + ttl_secs)
+        .bind(auth)
         .execute(db)
         .await?;
     Ok(())
@@ -557,9 +567,10 @@ pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
         #[sqlx(flatten)]
         user: User,
         csrf: String,
+        auth: String,
     }
     let r = sqlx::query_as::<_, Row>(
-        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, u.oidc_sub, s.csrf
+        "SELECT u.id, u.username, u.password_hash, u.is_admin, u.disabled, u.created_at, u.oidc_sub, s.csrf, s.auth
          FROM sessions s JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0",
     )
@@ -567,12 +578,157 @@ pub async fn get_session(db: &Db, token_hash: &str) -> Result<Option<Session>> {
     .bind(now())
     .fetch_optional(db)
     .await?;
-    Ok(r.map(|r| Session { user: r.user, csrf: r.csrf }))
+    Ok(r.map(|r| Session { user: r.user, csrf: r.csrf, auth: r.auth }))
+}
+
+/// Mark a session as two-factor (after enrolling during it).
+pub async fn set_session_auth(db: &Db, token_hash: &str, auth: &str) -> Result<()> {
+    sqlx::query("UPDATE sessions SET auth = ? WHERE token_hash = ?").bind(auth).bind(token_hash).execute(db).await?;
+    Ok(())
 }
 
 pub async fn delete_session(db: &Db, token_hash: &str) -> Result<()> {
     sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(token_hash).execute(db).await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- two-factor (TOTP)
+
+#[derive(Debug, Clone, FromRow)]
+pub struct Totp {
+    pub secret_enc: Vec<u8>,
+    pub enabled_at: Option<i64>,
+    pub last_step: i64,
+}
+
+pub async fn totp_get(db: &Db, user_id: i64) -> Result<Option<Totp>> {
+    Ok(sqlx::query_as::<_, Totp>("SELECT secret_enc, enabled_at, last_step FROM user_totp WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?)
+}
+
+/// Is two-factor login on for this user (enrolment confirmed)?
+pub async fn totp_enabled(db: &Db, user_id: i64) -> Result<bool> {
+    Ok(totp_get(db, user_id).await?.is_some_and(|t| t.enabled_at.is_some()))
+}
+
+/// Start (or restart) enrolment with a new secret. Refuses (returns false) when two-factor is
+/// already on: it has to be turned off first.
+pub async fn totp_start(db: &Db, user_id: i64, secret_enc: &[u8]) -> Result<bool> {
+    let r = sqlx::query(
+        "INSERT INTO user_totp (user_id, secret_enc, created_at, enabled_at, last_step) VALUES (?, ?, ?, NULL, 0)
+         ON CONFLICT (user_id) DO UPDATE SET secret_enc = excluded.secret_enc, created_at = excluded.created_at,
+             last_step = 0
+         WHERE user_totp.enabled_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(secret_enc)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Finish enrolment: two-factor is on from now, `step` is used, and the recovery codes are
+/// replaced by `recovery_hashes`.
+pub async fn totp_enable(db: &Db, user_id: i64, step: i64, recovery_hashes: &[String]) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let r = sqlx::query(
+        "UPDATE user_totp SET enabled_at = ?, last_step = ? WHERE user_id = ? AND enabled_at IS NULL AND last_step < ?",
+    )
+    .bind(now())
+    .bind(step)
+    .bind(user_id)
+    .bind(step)
+    .execute(&mut *tx)
+    .await?;
+    if r.rows_affected() != 1 {
+        return Ok(false);
+    }
+    replace_recovery(&mut tx, user_id, recovery_hashes).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+async fn replace_recovery(tx: &mut sqlx::SqliteConnection, user_id: i64, hashes: &[String]) -> Result<()> {
+    sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    for h in hashes {
+        sqlx::query("INSERT INTO user_recovery_codes (user_id, code_hash) VALUES (?, ?)")
+            .bind(user_id)
+            .bind(h)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn recovery_replace(db: &Db, user_id: i64, hashes: &[String]) -> Result<()> {
+    let mut tx = db.begin().await?;
+    replace_recovery(&mut tx, user_id, hashes).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Accept the code of time step `step` once: false when it (or a later one) was used already,
+/// also by a concurrent request.
+pub async fn totp_use_step(db: &Db, user_id: i64, step: i64) -> Result<bool> {
+    let r = sqlx::query(
+        "UPDATE user_totp SET last_step = ? WHERE user_id = ? AND enabled_at IS NOT NULL AND last_step < ?",
+    )
+    .bind(step)
+    .bind(user_id)
+    .bind(step)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Spend a recovery code: false when it doesn't exist or was used.
+pub async fn recovery_use(db: &Db, user_id: i64, code_hash: &str) -> Result<bool> {
+    let r = sqlx::query(
+        "UPDATE user_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+    )
+    .bind(now())
+    .bind(user_id)
+    .bind(code_hash)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+pub async fn recovery_left(db: &Db, user_id: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM user_recovery_codes WHERE user_id = ? AND used_at IS NULL")
+        .bind(user_id)
+        .fetch_one(db)
+        .await?)
+}
+
+/// Turn two-factor off (or abandon an enrolment). True when there was something to delete.
+pub async fn totp_delete(db: &Db, user_id: i64) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    let r = sqlx::query("DELETE FROM user_totp WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// After two-factor was turned off: the user's sessions count as password-only again.
+pub async fn downgrade_sessions(db: &Db, user_id: i64) -> Result<()> {
+    sqlx::query("UPDATE sessions SET auth = 'password' WHERE user_id = ? AND auth = 'totp'")
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Ids of users with two-factor on (for user lists).
+pub async fn totp_user_ids(db: &Db) -> Result<std::collections::HashSet<i64>> {
+    Ok(sqlx::query_scalar::<_, i64>("SELECT user_id FROM user_totp WHERE enabled_at IS NOT NULL")
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 // ---------------------------------------------------------------- API tokens
@@ -1070,12 +1226,53 @@ mod tests {
         assert!(set_user_admin(&db, a, false).await.unwrap());
         assert!(set_user_disabled(&db, a, true).await.unwrap());
         // Disabling ends sessions, and get_session ignores disabled users anyway.
-        create_session(&db, "t", b, "c", 60).await.unwrap();
+        create_session(&db, "t", b, "c", 60, "password").await.unwrap();
         assert!(get_session(&db, "t").await.unwrap().is_some());
         assert!(set_user_admin(&db, a, true).await.unwrap());
         sqlx::query("UPDATE users SET disabled = 0 WHERE id = ?").bind(a).execute(&db).await.unwrap();
         assert!(set_user_disabled(&db, b, true).await.unwrap());
         assert!(get_session(&db, "t").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn totp_steps_and_recovery_codes_are_single_use() {
+        let db = mem_db().await;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let a = create_user(&db, "a", "h", true).await.unwrap();
+        assert!(!totp_enabled(&db, a).await.unwrap());
+        assert!(totp_start(&db, a, b"s1").await.unwrap());
+        assert!(totp_start(&db, a, b"s2").await.unwrap(), "restart before confirming");
+        // Not on yet: a step can't be used for login.
+        assert!(!totp_use_step(&db, a, 5).await.unwrap());
+        let hashes: Vec<String> = (0..3).map(|i| format!("h{i}")).collect();
+        assert!(totp_enable(&db, a, 10, &hashes).await.unwrap());
+        assert!(!totp_enable(&db, a, 11, &hashes).await.unwrap(), "already on");
+        assert!(!totp_start(&db, a, b"s3").await.unwrap(), "on: must turn off first");
+        let t = totp_get(&db, a).await.unwrap().unwrap();
+        assert_eq!((t.secret_enc.as_slice(), t.last_step), (&b"s2"[..], 10));
+        assert!(totp_enabled(&db, a).await.unwrap());
+        assert!(!totp_use_step(&db, a, 10).await.unwrap(), "the enrolment code is used");
+        assert!(totp_use_step(&db, a, 11).await.unwrap());
+        assert!(!totp_use_step(&db, a, 11).await.unwrap());
+        assert!(!totp_use_step(&db, a, 9).await.unwrap());
+        assert_eq!(recovery_left(&db, a).await.unwrap(), 3);
+        assert!(recovery_use(&db, a, "h1").await.unwrap());
+        assert!(!recovery_use(&db, a, "h1").await.unwrap());
+        assert!(!recovery_use(&db, a, "nope").await.unwrap());
+        assert_eq!(recovery_left(&db, a).await.unwrap(), 2);
+        recovery_replace(&db, a, &["n1".to_string()]).await.unwrap();
+        assert_eq!(recovery_left(&db, a).await.unwrap(), 1);
+        assert!(!recovery_use(&db, a, "h0").await.unwrap(), "old codes are gone");
+        assert_eq!(totp_user_ids(&db).await.unwrap().into_iter().collect::<Vec<_>>(), vec![a]);
+        assert!(totp_delete(&db, a).await.unwrap());
+        assert!(!totp_delete(&db, a).await.unwrap());
+        assert_eq!(recovery_left(&db, a).await.unwrap(), 0);
+        assert!(!totp_enabled(&db, a).await.unwrap());
+        // Sessions remember how they were opened.
+        create_session(&db, "t", a, "c", 60, "password").await.unwrap();
+        assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "password");
+        set_session_auth(&db, "t", "totp").await.unwrap();
+        assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "totp");
     }
 
     #[tokio::test]

@@ -53,6 +53,25 @@ pub struct Config {
     /// Prometheus metrics on a separate listener.
     #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
     pub metrics: MetricsConfig,
+    /// Login policy.
+    #[serde(default, skip_serializing_if = "AuthConfig::is_default")]
+    pub auth: AuthConfig,
+}
+
+/// Login policy (`[auth]`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthConfig {
+    /// Administrators who log in with a password get their administrator rights only after a
+    /// second factor (TOTP). Without one they act as plain users until they set it up in
+    /// Settings. Single sign-on logins and API tokens are not affected.
+    pub require_mfa_for_admins: bool,
+}
+
+impl AuthConfig {
+    fn is_default(&self) -> bool {
+        *self == AuthConfig::default()
+    }
 }
 
 /// Prometheus `/metrics` on its own plain-HTTP listener (metrics.rs). Off by default.
@@ -522,6 +541,7 @@ impl Config {
             oidc: OidcConfig::default(),
             keys: KeysConfig::default(),
             metrics: MetricsConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 

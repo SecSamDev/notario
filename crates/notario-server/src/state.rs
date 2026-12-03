@@ -25,6 +25,8 @@ pub struct Inner {
     pub acme: AcmeState,
     /// Failed-login throttling.
     pub login_limiter: crate::ratelimit::LoginLimiter,
+    /// Logins waiting for their second factor.
+    pub pending_2fa: crate::web::mfa::PendingLogins,
     /// Single sign-on (None when `[oidc]` is disabled).
     pub oidc: Option<crate::oidc::Provider>,
     /// Handle to hot-reload the HTTPS certificate.

@@ -144,7 +144,8 @@ async fn callback(
     };
     match provision(&s.db, &s.cfg.oidc, &id, ip).await? {
         Ok(user) => {
-            let mut r = open_session(&s, &user, ip, &id.next, json!({ "method": "oidc", "sub": id.sub })).await?;
+            let mut r =
+                open_session(&s, &user, ip, &id.next, json!({ "method": "oidc", "sub": id.sub }), "oidc").await?;
             r.headers_mut().append(header::SET_COOKIE, binding_cookie("", 0));
             Ok(r)
         }

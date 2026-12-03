@@ -507,6 +507,86 @@ awk '/^notario_audit_forward_sent_total / {ok=$2>=3} END {exit !ok}' "$W/metrics
   && ok "metrics: audit forwarding sent, lag and connection" || fail "metrics: forwarding $(grep forward "$W/metrics-fwd.txt")"
 kill $YPID 2>/dev/null || true
 
+# 6j. two-factor login (TOTP) for local accounts
+# RFC 6238 with the python3 standard library; the optional second argument shifts the step.
+totp() { python3 -I -c 'import base64,hashlib,hmac,struct,sys,time
+k=sys.argv[1]; s=base64.b32decode(k+"="*(-len(k)%8)); t=int(time.time())//30+int(sys.argv[2])
+h=hmac.new(s,struct.pack(">Q",t),hashlib.sha1).digest(); o=h[-1]&15
+print("%06d"%((struct.unpack(">I",h[o:o+4])[0]&0x7fffffff)%1000000))' "$1" "${2:-0}"; }
+restart_server() {
+  kill $SPID; wait $SPID 2>/dev/null || true
+  "$SRV" --data-dir "$D" serve >> "$W/server.log" 2>&1 &
+  SPID=$!
+  for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+}
+# Log in with the password; prints where the server sends the browser.
+pwlogin() { "${C[@]}" -c "$1" -o /dev/null -w '%{redirect_url}' -d "username=$2&password=$3&next=${4:-/}" "$U/login"; }
+second() { "${C[@]}" -b "$1" -c "$1" -o /dev/null -w '%{redirect_url}' --data-urlencode "code=$2" "$U/login/2fa"; }
+# Turn TOTP on for the session in jar $1 (password $2); sets SEC and RC (recovery codes).
+enrol() {
+  local x; x=$(csrf "$1")
+  "${C[@]}" -b "$1" --data-urlencode "csrf=$x" --data-urlencode "password=$2" "$U/settings/mfa/start" > "$W/mfa-start.html"
+  SEC=$(sed -n 's/.*id="totp-secret">\([A-Z2-7]*\)<.*/\1/p' "$W/mfa-start.html")
+  "${C[@]}" -b "$1" --data-urlencode "csrf=$x" --data-urlencode "code=$(totp "$SEC")" "$U/settings/mfa/confirm" > "$W/mfa-on.html"
+  mapfile -t RC < <(sed -n '/id="recovery-codes"/,/<\/code>/p' "$W/mfa-on.html" | grep -ow '[a-z2-7]\{5\}-[a-z2-7]\{5\}')
+}
+MPW=mia-password-123 M1="$W/mia1.cookies" M2="$W/mia2.cookies" M3="$W/mia3.cookies" M4="$W/mia4.cookies"
+echo "$MPW" | "$SRV" --data-dir "$D" user add mia --password-stdin >/dev/null
+pwlogin "$M1" mia "$MPW" >/dev/null
+XM=$(csrf "$M1")
+"${C[@]}" -b "$M1" --data-urlencode "csrf=$XM" -d "password=wrong" "$U/settings/mfa/start" | contains 'Password is wrong' \
+  && ok "mfa: setting it up needs the password" || fail "mfa: setup without the password"
+enrol "$M1" "$MPW"
+[ ${#SEC} = 32 ] && grep -q '<svg' "$W/mfa-start.html" && ok "mfa: setup shows a QR code (inline SVG) and the key" || fail "mfa: setup page (secret '$SEC')"
+[ ${#RC[@]} = 10 ] && contains 'Two-factor login is on' < "$W/mfa-on.html" && ok "mfa: a code turns it on; 10 recovery codes shown" || fail "mfa: confirm (${#RC[@]} codes)"
+"${C[@]}" -b "$M1" "$U/settings" > "$W/mfa-settings.html"
+! grep -q 'id="recovery-codes"' "$W/mfa-settings.html" && contains 'Recovery codes left: <strong>10<' < "$W/mfa-settings.html" \
+  && ok "mfa: recovery codes are shown only once" || fail "mfa: settings after setup"
+LOC=$(pwlogin "$M2" mia "$MPW" /certs)
+[[ "$LOC" == */login/2fa ]] && grep -q notario_2fa "$M2" && ! grep -q notario_session "$M2" && [ "$(code -b "$M2" "$U/")" = 303 ] \
+  && ok "mfa: the password alone opens no session (second step)" || fail "mfa: password step went to '$LOC'"
+[ "$(code -b "$M2" -c "$M2" -d "code=abcdef" "$U/login/2fa")" = 401 ] && ok "mfa: a wrong code is refused" || fail "mfa: wrong code"
+C1=$(totp "$SEC" 1)
+[[ "$(second "$M2" "$C1")" == */certs ]] && [ "$(code -b "$M2" "$U/certs")" = 200 ] && ok "mfa: the right code logs in and goes to next" || fail "mfa: code login"
+pwlogin "$M3" mia "$MPW" >/dev/null
+[ "$(code -b "$M3" -c "$M3" --data-urlencode "code=$C1" "$U/login/2fa")" = 401 ] && ok "mfa: a code works only once" || fail "mfa: code replay accepted"
+[[ "$(second "$M3" "${RC[0]^^}")" == */ ]] && [ "$(code -b "$M3" "$U/")" = 200 ] && ok "mfa: a recovery code logs in" || fail "mfa: recovery code"
+pwlogin "$M4" mia "$MPW" >/dev/null
+[ "$(code -b "$M4" -c "$M4" --data-urlencode "code=${RC[0]}" "$U/login/2fa")" = 401 ] && ok "mfa: a recovery code works only once" || fail "mfa: recovery code reused"
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=1000" > "$W/audit-mfa.json"
+jq -e 'any(.[]; .action=="mfa.enroll" and .target=="mia")
+  and any(.[]; .action=="auth.login" and .target=="mia" and .outcome=="ok" and .detail.mfa=="totp")
+  and any(.[]; .action=="auth.login" and .target=="mia" and .outcome=="failed" and .detail.reason=="mfa")
+  and any(.[]; .action=="mfa.recovery_used" and .target=="mia" and .detail.left==9)' "$W/audit-mfa.json" >/dev/null \
+  && ok "audit: mfa.enroll, logins with mfa, wrong codes, recovery use" || fail "audit: mfa events"
+"$SRV" --data-dir "$D" user list | grep '^mia ' | contains 'mfa' && "${C[@]}" -b "$CJ" "$U/admin/users" | contains '>2FA<' \
+  && ok "mfa: user list and the Users page show it" || fail "mfa: user lists"
+XM=$(csrf "$M2")
+"${C[@]}" -b "$M2" --data-urlencode "csrf=$XM" -d "password=$MPW" --data-urlencode "code=${RC[1]}" "$U/settings/mfa/disable" | contains 'Two-factor login is off' \
+  && [[ "$(pwlogin "$M4" mia "$MPW")" == */ ]] && grep -q notario_session "$M4" && ok "mfa: turned off in Settings (password + recovery code)" || fail "mfa: disable"
+enrol "$M4" "$MPW"
+"$SRV" --data-dir "$D" user reset-mfa mia | contains 'off for mia' && [ "$(code -b "$M4" "$U/")" = 303 ] \
+  && [[ "$(pwlogin "$M4" mia "$MPW")" == */ ]] && ok "user reset-mfa: off, sessions ended, the password alone works" || fail "user reset-mfa"
+if "$SRV" --data-dir "$D" user reset-mfa mia >/dev/null 2>&1; then fail "reset-mfa without 2FA succeeded"; else ok "user reset-mfa refuses a user without 2FA"; fi
+# require_mfa_for_admins: a password-only administrator session acts as a plain user.
+echo "ada-password-123" | "$SRV" --data-dir "$D" user add ada --admin --password-stdin >/dev/null
+printf '\n[auth]\nrequire_mfa_for_admins = true\n' >> "$D/config.toml"
+restart_server
+AJ="$W/ada.cookies"
+pwlogin "$AJ" ada ada-password-123 >/dev/null
+[ "$(code -b "$AJ" "$U/admin/users")" = 403 ] && "${C[@]}" -b "$AJ" "$U/settings" | contains 'Administrator rights need two-factor login' \
+  && ok "require_mfa_for_admins: no admin rights without a second factor" || fail "require_mfa_for_admins: admin page"
+enrol "$AJ" ada-password-123
+[ "$(code -b "$AJ" "$U/admin/users")" = 200 ] && ok "require_mfa_for_admins: setting it up restores admin rights at once" || fail "require_mfa_for_admins: after setup"
+ADA=$("${C[@]}" -b "$AJ" "$U/admin/users" | grep -o 'admin/users/[0-9]*/mfa-reset" class="inline" data-confirm="Turn two-factor login off for ada?' | cut -d/ -f3)
+"${C[@]}" -b "$AJ" --data-urlencode "csrf=$(csrf "$AJ")" "$U/admin/users/$ADA/mfa-reset" | contains 'Two-factor login is off for ada' \
+  && [ "$(code -b "$AJ" "$U/")" = 303 ] && ok "web: an administrator resets 2FA (sessions end)" || fail "web: mfa reset (id '$ADA')"
+sed -i '/^\[auth\]$/,/^require_mfa_for_admins/d' "$D/config.toml"
+restart_server
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=mfa.reset" | jq -e 'any(.[]; .target=="mia" and .actor=="cli")' >/dev/null \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=mfa.reset" | jq -e 'any(.[]; .target=="ada" and .actor=="web:ada")' >/dev/null \
+  && ok "audit: mfa.reset by the CLI and the web" || fail "audit: mfa.reset"
+
 # 7. docs, installers, skill
 curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh" && sh -n "$W/linux.sh" && ok "linux.sh is valid sh" || fail "linux.sh is valid sh"
 grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" "$W/linux.sh" && ok "linux.sh pins the root SHA-256" || fail "linux.sh pins the root SHA-256"

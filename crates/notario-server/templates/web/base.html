@@ -41,6 +41,7 @@
   </div>
 </header>
 <main class="wrap">
+{% if ctx.needs_mfa %}<div class="flash err">Administrator rights need two-factor login. <a href="/settings#mfa">Set it up in Settings</a>; until then you act as a plain user.</div>{% endif %}
 {% if let Some(f) = ctx.flash %}<div class="flash {{ f.0 }}">{{ f.1 }}</div>{% endif %}
 {% block content %}{% endblock %}
 </main>
