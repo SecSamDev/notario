@@ -3,6 +3,7 @@
 mod admin;
 mod device;
 pub(crate) mod mfa;
+mod ssh;
 mod sso;
 mod teams;
 
@@ -49,6 +50,8 @@ pub struct Ctx {
     pub can_acme: bool,
     pub can_audit: bool,
     pub can_teams: bool,
+    /// SSH certificates: some grant has `ssh-user` or `ssh-host`.
+    pub can_ssh: bool,
     /// An administrator whose rights wait for a second factor (`auth.require_mfa_for_admins`).
     pub needs_mfa: bool,
 }
@@ -67,6 +70,7 @@ impl Ctx {
             can_acme: p.admin || !p.team_admin_of.is_empty(),
             can_audit: p.has(Scope::Audit),
             can_teams: p.admin || !user.memberships.is_empty(),
+            can_ssh: p.has(Scope::SshUser) || p.has(Scope::SshHost),
             needs_mfa: user.needs_mfa,
             flash: None,
         }
@@ -349,6 +353,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings/password", post(change_password))
         .merge(admin::router())
         .merge(device::router())
+        .merge(ssh::router())
         .merge(mfa::router())
         .merge(teams::router())
         .merge(sso::router())

@@ -322,7 +322,7 @@ pub fn visible(p: &Principal, user_id: Option<i64>, row: &SshCertRow) -> bool {
     }
 }
 
-fn may_revoke(p: &Principal, user_id: Option<i64>, row: &SshCertRow) -> bool {
+pub fn may_revoke(p: &Principal, user_id: Option<i64>, row: &SshCertRow) -> bool {
     if p.admin {
         return true;
     }

@@ -2,6 +2,7 @@
 
 mod client;
 mod root;
+mod ssh;
 mod trust;
 
 use anyhow::Result;
@@ -148,6 +149,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// SSH certificates: log in with a short-lived user certificate, list, revoke.
+    Ssh {
+        #[command(subcommand)]
+        cmd: SshCmd,
+    },
     /// Install the root CA into this machine's trust store (needs root / Administrator).
     Trust {
         #[command(subcommand)]
@@ -212,6 +218,39 @@ enum RootCmd {
 }
 
 #[derive(Subcommand)]
+enum SshCmd {
+    /// Get an SSH user certificate for your key (creates ~/.ssh/notario_ed25519 if needed) and
+    /// write it next to the key. Logs in through the browser first when needed.
+    Login {
+        /// Private key to certify (default ~/.ssh/notario_ed25519; created when missing).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Only these login names (default: all you may use). Repeat for several.
+        #[arg(long = "principal")]
+        principals: Vec<String>,
+        /// Hours the certificate lasts (default and maximum set by the server).
+        #[arg(long)]
+        hours: Option<u32>,
+        /// Also load the key and certificate into ssh-agent until the certificate expires.
+        #[arg(long)]
+        agent: bool,
+    },
+    /// List SSH certificates (your own user certificates and the host certificates you may see).
+    List {
+        /// user or host
+        #[arg(long)]
+        kind: Option<String>,
+        /// Not only your own: everything you may see.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an SSH certificate.
+    Revoke { serial: String },
+}
+
+#[derive(Subcommand)]
 enum TrustCmd {
     /// Download the root from the server, check its fingerprint and install it.
     Install {
@@ -272,6 +311,13 @@ fn main() -> Result<()> {
         Cmd::Audit { since, action, actor, target, limit, json } => {
             client::audit(client::AuditArgs { since: Some(since), action, actor, target, limit, json })
         }
+        Cmd::Ssh { cmd } => match cmd {
+            SshCmd::Login { key, principals, hours, agent } => {
+                ssh::login(ssh::LoginArgs { key, principals, hours, agent })
+            }
+            SshCmd::List { kind, all, json } => ssh::list(kind, all, json),
+            SshCmd::Revoke { serial } => ssh::revoke(&serial),
+        },
         Cmd::Trust { cmd } => match cmd {
             TrustCmd::Install { server, fingerprint } => trust::install(server, fingerprint),
             TrustCmd::Uninstall => trust::uninstall(),

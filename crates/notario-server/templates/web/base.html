@@ -19,6 +19,7 @@
       {% if ctx.user.is_some() %}
       <a href="/" class="{% if ctx.active == "dash" %}active{% endif %}">Dashboard</a>
       <a href="/certs" class="{% if ctx.active == "certs" %}active{% endif %}">Certificates</a>
+      {% if ctx.can_ssh %}<a href="/ssh" class="{% if ctx.active == "ssh" %}active{% endif %}">SSH</a>{% endif %}
       {% if ctx.can_issue %}<a href="/certs/new" class="{% if ctx.active == "new" %}active{% endif %}">Issue</a>{% endif %}
       {% if ctx.can_acme %}<a href="/acme-admin" class="{% if ctx.active == "acme" %}active{% endif %}">ACME</a>{% endif %}
       {% if ctx.can_tokens %}<a href="/tokens" class="{% if ctx.active == "tokens" %}active{% endif %}">API tokens</a>{% endif %}

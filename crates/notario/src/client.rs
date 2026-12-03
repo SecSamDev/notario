@@ -15,13 +15,13 @@ pub struct ClientConfig {
 }
 
 /// Prefix of command-line session tokens (`notario login --web`).
-const CLI_TOKEN_PREFIX: &str = "notario_cli_";
+pub const CLI_TOKEN_PREFIX: &str = "notario_cli_";
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
-fn fmt_time(t: i64) -> String {
+pub fn fmt_time(t: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(t)
         .ok()
         .and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok())
@@ -39,6 +39,11 @@ pub fn config_dir() -> PathBuf {
     }
     let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config").join("notario")
+}
+
+/// The user's home directory (`HOME`, else `USERPROFILE` on Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).find(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn config_file() -> PathBuf {
@@ -246,7 +251,7 @@ pub fn login(server: Option<&str>, token: &str, fp: Option<&str>) -> Result<()> 
 }
 
 /// This machine's name, shown on the approval page.
-fn hostname() -> String {
+pub fn hostname() -> String {
     for var in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(h) = std::env::var(var)
             && !h.trim().is_empty()

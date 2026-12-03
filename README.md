@@ -201,9 +201,9 @@ pin_file = "/etc/notario/pkcs11-pin"     # or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11
 
 Notario 0.5 adds two SSH CAs: a **user CA** that servers trust for logins (`TrustedUserCAKeys`)
 and a **host CA** that clients trust for server keys (`@cert-authority` in `known_hosts`).
-Notario issues user and host certificates over the API, revokes them and publishes a key
-revocation list (KRL). The `notario ssh` commands and the installer flags come in the next
-release; until then use the API as shown below.
+Notario issues user and host certificates, revokes them and publishes a key revocation list
+(KRL). People use `notario ssh login` or the **SSH** page in the web UI; hosts use the API
+(the installer flags come in the next release).
 
 - **Where the keys live:** they follow the intermediate.
   - With a file intermediate, they are Ed25519 keys in `ssh_user_ca.key` and
@@ -235,15 +235,23 @@ release; until then use the API as shown below.
 
 ### User certificates
 
-People get them, not API tokens: log in with `notario login --web` (or use a web session) and
-send your public key.
+People get them, not API tokens:
 
 ```sh
-TOKEN=$(sed -n 's/^token = "\(.*\)"$/\1/p' ~/.config/notario/config.toml)
-jq -n --rawfile k ~/.ssh/id_ed25519.pub '{public_key: $k}' |
-  curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- \
-    https://ca.lan/api/v1/ssh/user | jq -r .certificate > ~/.ssh/id_ed25519-cert.pub
+notario login --server https://ca.lan --web   # once; approve in the browser
+notario ssh login                             # ~/.ssh/notario_ed25519 (created if missing) + -cert.pub
+ssh -i ~/.ssh/notario_ed25519 deploy@web1.lan
+notario ssh login --principal deploy --hours 2 --agent   # fewer names, shorter, into ssh-agent
+notario ssh list                              # your certificates
+notario ssh revoke <serial>
 ```
+
+- `notario ssh login` logs in through the browser first when there is no valid session. It
+  refuses to use a saved API token. `--key` certifies another key.
+- The web UI's **SSH** page does the same for a pasted public key, lists the certificates you
+  may see (with filters), revokes them, and shows the CA keys, the `known_hosts` line and the
+  sshd snippet.
+- Over the API: `POST /api/v1/ssh/user {"public_key": "…"}` with a session token.
 
 - **Principals (login names):** your user name, plus the **SSH principals** of every team
   where you are an operator or admin. Administrators set them on the team
@@ -774,6 +782,8 @@ when it is on `PATH`.
   (skipped without `softhsm2-util`).
 - The SSH CAs: public keys checked with `ssh-keygen`, sealed key files, backup, and an
   install made with `init --no-ssh` that gets its CAs from `ssh init`.
+- The SSH web page (issue from a pasted key, list, detail, download, revoke, a viewer's limits)
+  and `notario ssh login/list/revoke`, including `--agent` with a throwaway ssh-agent.
 - SSH certificates: user and host certificates read back by `ssh-keygen -L`, principals by
   role, refusals for `*` tokens and names outside the team, the KRL, `/ssh/known_hosts`, and
   a real `sshd` started as the test user that accepts the certificate and refuses it after

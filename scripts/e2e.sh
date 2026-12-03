@@ -593,7 +593,7 @@ grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d
 curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | contains "$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" && ok "windows.ps1 pins the root thumbprint" || fail "windows.ps1 pins the root thumbprint"
 curl -fsS "http://127.0.0.1:$HTTP/skill/notario.zip" -o "$W/skill.zip" && unzip -l "$W/skill.zip" | contains 'notario/SKILL.md' && ok "skill zip" || fail "skill zip"
 unzip -p "$W/skill.zip" notario/SKILL.md | head -3 | contains '^name: notario' && ok "SKILL.md front matter" || fail "SKILL.md front matter"
-for t in overview trust services acme code-signing api; do curl -fsS "http://127.0.0.1:$HTTP/docs/$t" | contains '<article' || fail "docs $t"; done
+for t in overview trust services acme code-signing ssh api; do curl -fsS "http://127.0.0.1:$HTTP/docs/$t" | contains '<article' || fail "docs $t"; done
 ok "docs pages render"
 
 if command -v docker >/dev/null && docker image inspect debian:bookworm-slim >/dev/null 2>&1; then
@@ -1013,6 +1013,65 @@ EOF
     && ok "metrics: SSH issuance and the KRL" || fail "metrics: ssh $(grep ssh "$W/metrics-ssh.txt")"
 else
   echo "SKIP SSH issuance checks (no ssh-keygen)"
+fi
+
+# 14. SSH in the web UI and the `notario ssh` commands
+if command -v ssh-keygen >/dev/null; then
+  "${C[@]}" -b "$DA" "$U/ssh" > "$W/ssh-page-alice.html"
+  contains 'href="/ssh" class="active"' < "$W/ssh-page-alice.html" && contains "<code>alice</code>, <code>deploy</code>, <code>$ME</code>" < "$W/ssh-page-alice.html" \
+    && contains 'action="/ssh/host"' < "$W/ssh-page-alice.html" && contains 'notario-ssh-user-ca@ca.lan' < "$W/ssh-page-alice.html" \
+    && ok "web ssh: the page shows the login names, the host form and the CA keys" || fail "web ssh page"
+  ssh-keygen -q -t ed25519 -N '' -C web -f "$K/web"
+  "${C[@]}" -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" --data-urlencode "public_key=$(cat "$K/web.pub")" \
+    --data-urlencode "principal=deploy" -d hours=2 "$U/ssh/user" > "$W/ssh-web-issued.html"
+  WSER=$(grep -o 'href="/ssh/certs/[0-9]*"' "$W/ssh-web-issued.html" | head -1 | grep -o '[0-9][0-9]*')
+  "${C[@]}" -b "$DA" "$U/ssh/certs/$WSER/cert.pub" > "$K/web-cert.pub"
+  ssh-keygen -L -f "$K/web-cert.pub" > "$K/web-L.txt"
+  [ -n "$WSER" ] && contains 'SSH certificate issued' < "$W/ssh-web-issued.html" && contains "Serial: $WSER$" < "$K/web-L.txt" \
+    && contains '^ *deploy$' < "$K/web-L.txt" && ! contains '^ *alice$' < "$K/web-L.txt" \
+    && ok "web ssh: a pasted key gets a certificate for the ticked login names (ssh-keygen -L)" || fail "web ssh issue $(cat "$K/web-L.txt")"
+  "${C[@]}" -b "$DA" "$U/ssh/certs/$WSER" | contains 'badge valid' && "${C[@]}" -b "$DA" "$U/ssh" | contains "href=\"/ssh/certs/$WSER\"" \
+    && ok "web ssh: the certificate is listed and has a page" || fail "web ssh list/detail"
+  "${C[@]}" -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" -d 'public_key=ssh-dss AAAA' -d principal=alice "$U/ssh/user" | contains 'flash err' \
+    && ok "web ssh: a bad key is refused with a message" || fail "web ssh bad key"
+  "${C[@]}" -b "$DB" "$U/ssh" > "$W/ssh-page-bob.html"
+  ! contains 'action="/ssh/host"' < "$W/ssh-page-bob.html" && ! contains "href=\"/ssh/certs/$WSER\"" < "$W/ssh-page-bob.html" \
+    && [ "$(code -b "$DB" "$U/ssh/certs/$WSER")" = 404 ] && [ "$(code -b "$DB" "$U/ssh/certs/$WSER/cert.pub")" = 404 ] \
+    && ok "web ssh: a viewer has no host form and can't see others' certificates (404)" || fail "web ssh viewer"
+  "${C[@]}" -b "$DB" --data-urlencode "csrf=$(csrf "$DB")" --data-urlencode "host_key=$(cat "$K/h1.pub")" -d names=h9.payments.lan "$U/ssh/host" \
+    | contains "permission" && ok "web ssh: a viewer's host certificate request is refused" || fail "web ssh viewer host"
+  [ "$(code -b "$DA" --data-urlencode "csrf=$(csrf "$DA")" "$U/ssh/certs/$WSER/revoke")" = 303 ] && "${C[@]}" -b "$DA" "$U/ssh/certs/$WSER?revoked=1" | contains 'badge revoked' \
+    && curl -fsS "http://127.0.0.1:$HTTP/ssh/krl" -o "$K/krl2" && { ssh-keygen -Q -f "$K/krl2" "$K/web-cert.pub" 2>&1 || true; } | contains REVOKED \
+    && ok "web ssh: revoked from the page, and the KRL lists it" || fail "web ssh revoke"
+
+  # The CLI, with alice's session from section 13 and a fresh home directory.
+  SH="$W/home-ssh"
+  mkdir -p "$SH"
+  nssh() { HOME="$SH" XDG_CONFIG_HOME="$W/cli-alice3" "$NOTARIO" ssh "$@"; }
+  nssh login > "$W/ssh-login.txt"
+  ssh-keygen -L -f "$SH/.ssh/notario_ed25519-cert.pub" > "$K/cli-L.txt"
+  [ "$(stat -c %a "$SH/.ssh/notario_ed25519")" = 600 ] && contains '^ *alice$' < "$K/cli-L.txt" && contains "^ *$ME$" < "$K/cli-L.txt" \
+    && contains 'log in as: alice, deploy' < "$W/ssh-login.txt" \
+    && ok "notario ssh login: creates the key and writes the certificate next to it" || fail "notario ssh login $(cat "$W/ssh-login.txt")"
+  nssh login --principal deploy --hours 2 >/dev/null
+  ssh-keygen -L -f "$SH/.ssh/notario_ed25519-cert.pub" > "$K/cli-L2.txt"
+  contains '^ *deploy$' < "$K/cli-L2.txt" && ! contains '^ *alice$' < "$K/cli-L2.txt" && ok "notario ssh login --principal narrows the certificate" || fail "ssh login --principal"
+  eval "$(ssh-agent -s)" >/dev/null
+  nssh login --agent > "$W/ssh-agent.txt"
+  ssh-add -L | contains 'ssh-ed25519-cert-v01@openssh.com' && contains 'loaded into ssh-agent' < "$W/ssh-agent.txt" \
+    && ok "notario ssh login --agent loads the key and certificate into ssh-agent" || fail "ssh login --agent"
+  ssh-agent -k >/dev/null 2>&1 || true
+  unset SSH_AUTH_SOCK SSH_AGENT_PID
+  nssh list --json > "$W/ssh-list.json"
+  LSER=$(jq -r '[.[] | select(.status=="valid")][0].serial' "$W/ssh-list.json")
+  jq -e 'length >= 3 and all(.[]; .kind=="user")' "$W/ssh-list.json" >/dev/null && nssh list | contains "^$LSER " \
+    && ok "notario ssh list shows your certificates" || fail "notario ssh list"
+  nssh revoke "$LSER" | contains "Revoked SSH certificate $LSER" && nssh list --json | jq -e --arg s "$LSER" 'any(.[]; .serial==$s and .status=="revoked")' >/dev/null \
+    && ok "notario ssh revoke" || fail "notario ssh revoke"
+  cp "$W/home/.config/notario/config.toml" "$W/api-config.before"
+  if HOME="$W/home-ssh2" XDG_CONFIG_HOME="$W/home/.config" "$NOTARIO" ssh login > "$W/ssh-api.txt" 2>&1; then fail "notario ssh login worked with an API token"; fi
+  contains 'personal session' < "$W/ssh-api.txt" && cmp -s "$W/api-config.before" "$W/home/.config/notario/config.toml" \
+    && ok "notario ssh login refuses an API token and leaves the config alone" || fail "ssh login with API token $(cat "$W/ssh-api.txt")"
 fi
 
 echo

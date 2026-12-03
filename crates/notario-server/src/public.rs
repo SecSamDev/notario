@@ -25,6 +25,12 @@ pub struct DocVars {
     pub allowed_suffixes: String,
     pub acme_days: u32,
     pub dns_resolvers: String,
+    /// `SHA256:…` of the SSH CAs, or "not set up".
+    pub ssh_user_fp: String,
+    pub ssh_host_fp: String,
+    pub ssh_user_hours: u32,
+    pub ssh_user_max_hours: u32,
+    pub ssh_host_days: u32,
 }
 
 impl DocVars {
@@ -53,6 +59,11 @@ impl DocVars {
             } else {
                 a.dns_resolvers.join(", ")
             },
+            ssh_user_fp: state.ssh.user.as_ref().map_or_else(|| "not set up".into(), |c| c.fingerprint()),
+            ssh_host_fp: state.ssh.host.as_ref().map_or_else(|| "not set up".into(), |c| c.fingerprint()),
+            ssh_user_hours: state.cfg.ssh.user_hours,
+            ssh_user_max_hours: state.cfg.ssh.user_max_hours,
+            ssh_host_days: state.cfg.ssh.host_days,
         }
     }
 }
@@ -72,6 +83,7 @@ text_template!(WindowsPs1, "install/windows.ps1");
 text_template!(SkillMd, "skill/SKILL.md");
 text_template!(TrustMd, "skill/trust.md");
 text_template!(ApiMd, "skill/api.md");
+text_template!(SshMd, "skill/ssh.md");
 text_template!(AcmeMd, "skill/acme.md");
 text_template!(ServicesMd, "skill/services.md");
 text_template!(CodeSigningMd, "skill/code-signing.md");
@@ -85,6 +97,7 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("services", "Configure services"),
     ("acme", "ACME"),
     ("code-signing", "Code signing"),
+    ("ssh", "SSH certificates"),
     ("api", "REST API"),
 ];
 
@@ -96,6 +109,7 @@ pub fn doc_markdown(slug: &str, v: &DocVars) -> Option<String> {
         "acme" => AcmeMd { v }.render(),
         "code-signing" => CodeSigningMd { v }.render(),
         "api" => ApiMd { v }.render(),
+        "ssh" => SshMd { v }.render(),
         _ => return None,
     };
     r.ok()
@@ -310,6 +324,7 @@ pub fn build_skill_zip(v: &DocVars) -> anyhow::Result<Vec<u8>> {
             ("notario/references/acme.md", AcmeMd { v }.render()?, 0o644),
             ("notario/references/services.md", ServicesMd { v }.render()?, 0o644),
             ("notario/references/code-signing.md", CodeSigningMd { v }.render()?, 0o644),
+            ("notario/references/ssh.md", SshMd { v }.render()?, 0o644),
             ("notario/scripts/issue-cert.sh", IssueSh { v }.render()?, 0o755),
             ("notario/scripts/issue-cert.ps1", IssuePs1 { v }.render()?, 0o644),
         ];

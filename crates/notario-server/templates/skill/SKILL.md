@@ -51,8 +51,10 @@ admin or an administrator when a name is outside the team.
 3. **A service that should renew by itself** → ACME, see `references/acme.md`. Prefer this for
    anything that supports ACME (Caddy, Traefik, certbot, acme.sh, OPNsense, cert-manager).
 4. **Sign an EXE/MSI/script** → `references/code-signing.md`.
-5. **Anything about the API** → `references/api.md`.
-6. **Is the new certificate actually deployed?** → `GET /api/v1/endpoints` (or
+5. **SSH logins or host keys** (certificates instead of `authorized_keys`, `known_hosts` without
+   first-use prompts, revoking access) → `references/ssh.md`.
+6. **Anything about the API** → `references/api.md`.
+7. **Is the new certificate actually deployed?** → `GET /api/v1/endpoints` (or
    `notario endpoints --problems`): the server scans every name of its TLS certificates and reports
    `outdated` when a host still serves an older certificate, `foreign` for certificates from
    another CA, and incomplete chains (serve `fullchain.pem`, not `cert.pem`).

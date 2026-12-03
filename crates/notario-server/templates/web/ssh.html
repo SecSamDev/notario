@@ -1,0 +1,114 @@
+{% extends "web/base.html" %}
+{% block title %}SSH{% endblock %}
+{% block content %}
+<h1>SSH certificates</h1>
+
+{% if let Some(c) = issued %}
+<div class="card secret" id="issued">
+  <h3 style="margin-top:0">New {{ c.kind }} certificate · {{ c.principals }}</h3>
+  <p class="small">Save it next to the private key as <code>&lt;key&gt;-cert.pub</code> (e.g. <code>~/.ssh/id_ed25519-cert.pub</code>). Valid until {{ c.valid_before }}.</p>
+  <pre><code id="issued-cert">{{ c.cert }}</code></pre>
+  <div class="actions"><a class="btn secondary" href="/ssh/certs/{{ c.serial }}/cert.pub">Download</a> <a href="/ssh/certs/{{ c.serial }}">Details</a></div>
+</div>
+{% endif %}
+
+<h2>Your user certificate</h2>
+{% if can_user %}
+<div class="card stack">
+  <p>You may log in as: {% for p in principals %}<code>{{ p }}</code>{% if !loop.last %}, {% endif %}{% endfor %}. <span class="small muted">Your user name, plus the SSH principals of teams where you are an operator or admin.</span></p>
+  <p class="small">Easiest: <code>notario login --web</code> once, then <code>notario ssh login</code> makes a key (if needed), gets the certificate and writes it next to the key ({{ user_hours }} hours). Or paste a public key here:</p>
+  <form method="post" action="/ssh/user" class="stack">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <label>Public key <textarea name="public_key" rows="3" required placeholder="ssh-ed25519 AAAA… you@laptop" spellcheck="false">{{ forms.user_key }}</textarea></label>
+    <div class="row">
+      <div class="stack">
+        <span>Log in as</span>
+        {% for p in principals %}
+        <label class="check"><input type="checkbox" name="principal" value="{{ p }}" {% if forms.picked(p) %}checked{% endif %}> <code>{{ p }}</code></label>
+        {% endfor %}
+      </div>
+      <label>Hours <input type="number" name="hours" min="1" max="{{ user_max_hours }}" value="{{ forms.hours }}" placeholder="{{ user_hours }}" style="max-width: 140px"> <span class="hint">1 to {{ user_max_hours }}</span></label>
+    </div>
+    <div><button type="submit">Sign user certificate</button></div>
+  </form>
+</div>
+{% else %}
+<p class="muted">You are not in any team, so you can't get SSH user certificates. Ask an administrator to add you to one.</p>
+{% endif %}
+
+{% if can_host %}
+<h2>Host certificate</h2>
+<form method="post" action="/ssh/host" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <label>Host public key <textarea name="host_key" rows="3" required placeholder="contents of /etc/ssh/ssh_host_ed25519_key.pub" spellcheck="false">{{ forms.host_key }}</textarea></label>
+  <div class="row">
+    <label>Host names <textarea name="names" rows="3" required placeholder="web1.payments.lan&#10;10.20.0.7">{{ forms.host_names }}</textarea> <span class="hint">One per line; all must be names one of your teams may use.</span></label>
+    <label>Days <input type="number" name="days" min="1" max="{{ host_max_days }}" value="{{ forms.host_days }}" placeholder="{{ host_days }}" style="max-width: 140px"> <span class="hint">1 to {{ host_max_days }} (and the team's maximum)</span></label>
+  </div>
+  <div><button type="submit">Sign host certificate</button></div>
+  <p class="small muted">Save it as <code>/etc/ssh/ssh_host_ed25519_key-cert.pub</code> and add <code>HostCertificate</code> to sshd_config.</p>
+</form>
+{% endif %}
+
+<h2>Certificates</h2>
+<form method="get" action="/ssh" class="filters">
+  <input type="text" name="q" value="{{ filter.q }}" placeholder="Search serial, key id, login name">
+  <select name="kind">
+    {% for (val, label) in [("", "Users and hosts"), ("user", "User certificates"), ("host", "Host certificates")] %}
+    <option value="{{ val }}" {% if filter.kind == *val %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <select name="status">
+    {% for (val, label) in [("", "Any status"), ("valid", "Valid"), ("expired", "Expired"), ("revoked", "Revoked")] %}
+    <option value="{{ val }}" {% if filter.status == *val %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit" class="secondary">Filter</button>
+</form>
+{% if certs.is_empty() %}
+<p class="muted">No SSH certificates{% if !filter.q.is_empty() || !filter.kind.is_empty() || !filter.status.is_empty() %} match{% else %} you can see yet{% endif %}.</p>
+{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>Kind</th><th>Login / host names</th><th>Key</th><th>Valid until</th><th>Status</th><th>Requested by</th></tr></thead>
+  <tbody>
+  {% for c in certs %}
+  <tr>
+    <td>{{ c.kind }}</td>
+    <td><a href="/ssh/certs/{{ c.serial }}">{{ c.principals }}</a></td>
+    <td class="small">{{ c.key_type }}</td>
+    <td class="small">{{ c.valid_before }}</td>
+    <td><span class="badge {{ c.status }}">{{ c.status }}</span></td>
+    <td class="small">{{ c.requested_by }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+
+<h2>Setup</h2>
+<div class="card stack">
+  {% for ca in cas %}
+  <div>
+    <strong>{{ ca.kind }} CA</strong> <span class="small mono">{{ ca.fingerprint }}</span>
+    <pre><code>{{ ca.line }}</code></pre>
+  </div>
+  {% endfor %}
+  {% for k in missing_cas %}<p class="muted">The SSH {{ k }} CA is not set up (<code>notario-server ssh init</code>).</p>{% endfor %}
+  {% if let Some(kh) = known_hosts %}
+  <div>
+    <strong>Clients</strong>: trust host certificates by adding this line to <code>/etc/ssh/ssh_known_hosts</code> or <code>~/.ssh/known_hosts</code> (also at <a href="{{ http_base }}/ssh/known_hosts">/ssh/known_hosts</a>):
+    <pre><code>{{ kh }}</code></pre>
+  </div>
+  {% endif %}
+  <div>
+    <strong>Servers</strong>: trust user certificates and honour revocations (fetch <a href="{{ http_base }}/ssh/user_ca.pub">/ssh/user_ca.pub</a> and <a href="{{ http_base }}/ssh/krl">/ssh/krl</a> first: a missing KRL file refuses every key):
+    <pre><code># /etc/ssh/sshd_config.d/notario.conf
+TrustedUserCAKeys /etc/ssh/notario_user_ca.pub
+RevokedKeys /etc/ssh/notario.krl
+HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub</code></pre>
+    {% if let Some((v, at)) = krl %}<p class="small muted">Current KRL: version {{ v }}, made {{ at }}. Re-fetch it regularly (hourly is plenty).</p>{% endif %}
+  </div>
+</div>
+{% endblock %}

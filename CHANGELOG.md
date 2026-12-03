@@ -40,6 +40,14 @@ All notable changes to this project are documented here. The format follows
     team page); only administrators set them.
   - Audit events `ssh.user.issue`, `ssh.host.issue`, `ssh.revoke`; metrics
     `notario_ssh_certificates_issued_total`, `notario_ssh_krl_revoked`, `notario_ssh_krl_version`.
+- SSH certificates in the web UI and the CLI.
+  - An **SSH** page: sign a pasted public key (user certificate, or host certificate with
+    `ssh-host`), list and filter the certificates you may see, open, download and revoke them,
+    and the CA keys, `known_hosts` line and sshd snippet.
+  - `notario ssh login` creates `~/.ssh/notario_ed25519` when needed, gets a user certificate
+    and writes it next to the key (`--principal`, `--hours`, `--key`, `--agent`); it logs in
+    through the browser first when needed. `notario ssh list` and `notario ssh revoke`.
+  - A new docs topic and skill reference: SSH certificates (`/docs/ssh`).
 - `notario login --web`: log the CLI in through the browser. The CLI shows a code, you approve
   it on the new `/device` page (after the usual login: password, 2FA or single sign-on), and the
   CLI gets a session that acts as you for 12 hours (`[auth] cli_session_hours`, up to 720).

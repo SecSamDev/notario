@@ -1,0 +1,34 @@
+{% extends "web/base.html" %}
+{% block title %}SSH certificate {{ c.serial }}{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>SSH {{ c.kind }} certificate <span class="badge {{ c.status }}">{{ c.status }}</span></h1>
+  <a href="/ssh" class="muted">← All SSH certificates</a>
+</div>
+<div class="card">
+  <dl class="kv">
+    <dt>{% if c.kind == "user" %}Log in as{% else %}Host names{% endif %}</dt><dd>{{ c.principals }}</dd>
+    <dt>Valid</dt><dd>{{ c.valid_after }} → {{ c.valid_before }}</dd>
+    <dt>Serial</dt><dd class="mono">{{ c.serial }}</dd>
+    <dt>Key ID</dt><dd class="mono">{{ c.key_id }}</dd>
+    <dt>Key</dt><dd>{{ c.key_type }} <span class="mono small">{{ c.key_fp }}</span></dd>
+    <dt>Signing CA</dt><dd class="mono small">{{ c.ca_fp }}</dd>
+    <dt>Issued</dt><dd>{{ c.created }} by {{ c.requested_by }}</dd>
+    {% if let Some(t) = c.revoked %}<dt>Revoked</dt><dd>{{ t }}</dd>{% endif %}
+  </dl>
+</div>
+<h2>Certificate</h2>
+<div class="card stack">
+  <pre><code id="cert-line">{{ c.cert }}</code></pre>
+  <div class="actions"><a class="btn secondary" href="/ssh/certs/{{ c.serial }}/cert.pub">Download</a></div>
+  <p class="small muted">Check it with <code>ssh-keygen -L -f &lt;file&gt;</code>.</p>
+</div>
+{% if can_revoke %}
+<h2>Revoke</h2>
+<form method="post" action="/ssh/certs/{{ c.serial }}/revoke" class="card" data-confirm="Revoke this SSH certificate? Servers refuse it once they fetch the new KRL.">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <p class="small">Adds the serial to the KRL at once. Servers refuse the certificate after their next KRL download.</p>
+  <button type="submit" class="danger">Revoke</button>
+</form>
+{% endif %}
+{% endblock %}
