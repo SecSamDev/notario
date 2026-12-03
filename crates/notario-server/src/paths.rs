@@ -30,6 +30,14 @@ impl DataDir {
     pub fn root_cert(&self) -> PathBuf {
         self.0.join("root.crt")
     }
+    /// SSH user CA key, sealed with `master.key` (when it is not on a token).
+    pub fn ssh_user_ca_key(&self) -> PathBuf {
+        self.0.join("ssh_user_ca.key")
+    }
+    /// SSH host CA key, sealed with `master.key` (when it is not on a token).
+    pub fn ssh_host_ca_key(&self) -> PathBuf {
+        self.0.join("ssh_host_ca.key")
+    }
     pub fn tls_dir(&self) -> PathBuf {
         self.0.join("tls")
     }

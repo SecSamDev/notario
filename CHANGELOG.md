@@ -17,6 +17,21 @@ All notable changes to this project are documented here. The format follows
   administrator rights until they set up two-factor login.
 - Audit events `mfa.enroll`, `mfa.disable`, `mfa.reset`, `mfa.recovery_regenerate`,
   `mfa.recovery_used`; `auth.login` records the second factor used.
+- SSH certificate authorities, part 1: a user CA and a host CA.
+  - `init` creates them. They follow the intermediate: Ed25519 keys sealed with
+    `master.key`, or ECDSA P-256 keys on the same PKCS#11 token. `--no-ssh` skips them.
+  - `notario-server ssh init` adds them to existing installs, creating only the missing ones.
+    It never replaces a CA.
+  - Their public keys are served at `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. `status` shows
+    their fingerprints, `backup` includes the sealed key files, and the audit log records
+    `ssh.ca.create`.
+  - Issuing SSH certificates comes in a later release.
+
+### Changed
+
+- `backup` lists every key that is on a PKCS#11 token and therefore not in the backup.
+- Keys that share a PKCS#11 module share one session context, and the PIN is read once per
+  token.
 
 ## [0.4.0] - 2026-12-02
 

@@ -29,6 +29,7 @@ mod web;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::Config;
+use keystore::SshCaKind;
 use notario_core::{CertificateAuthority, KeyAlgorithm, Subject, inspect, keys};
 use paths::{DataDir, write_private};
 use state::{AppState, Inner};
@@ -91,6 +92,55 @@ struct InitArgs {
     /// Intermediate key type: ecdsa-p384 (default), ecdsa-p256, rsa3072, rsa4096.
     #[arg(long, default_value = "ecdsa-p384")]
     key_type: KeyAlgorithm,
+    /// Don't create the SSH user and host CAs now (`ssh init` creates them later). By default
+    /// they follow the intermediate: Ed25519 keys sealed with master.key, or ECDSA P-256 keys
+    /// on the same PKCS#11 token.
+    #[arg(long)]
+    no_ssh: bool,
+}
+
+#[derive(clap::Args)]
+struct SshInitArgs {
+    /// Create only this CA.
+    #[arg(long)]
+    only: Option<SshCaKind>,
+    /// Key type. Default: ed25519 in a file, ecdsa-p256 on a token.
+    #[arg(long)]
+    key_type: Option<SshKeyType>,
+    /// Keep the keys in files sealed with master.key, even when the intermediate is on a token.
+    #[arg(long, conflicts_with = "pkcs11_module")]
+    file: bool,
+    /// Generate the keys on this PKCS#11 module's token. Default: the intermediate's token when
+    /// it is on one, otherwise files.
+    #[arg(long, requires = "pkcs11_token")]
+    pkcs11_module: Option<PathBuf>,
+    /// Label of the PKCS#11 token.
+    #[arg(long)]
+    pkcs11_token: Option<String>,
+    /// File with the token PIN, written to config.toml.
+    #[arg(long)]
+    pkcs11_pin_file: Option<PathBuf>,
+    /// Label of the user CA key pair on the token.
+    #[arg(long, default_value = "notario-ssh-user-ca")]
+    user_key_label: String,
+    /// Label of the host CA key pair on the token.
+    #[arg(long, default_value = "notario-ssh-host-ca")]
+    host_key_label: String,
+}
+
+/// Key types an SSH CA can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum SshKeyType {
+    Ed25519,
+    EcdsaP256,
+    EcdsaP384,
+}
+
+#[derive(Subcommand)]
+enum SshCmd {
+    /// Create the SSH user and host CAs. New installs get them from `init`; this is for
+    /// installs from before 0.5, or ones made with `init --no-ssh`. Restart the server after.
+    Init(SshInitArgs),
 }
 
 #[derive(Subcommand)]
@@ -163,6 +213,11 @@ enum Cmd {
     Audit {
         #[command(subcommand)]
         cmd: AuditCmd,
+    },
+    /// The SSH certificate authorities.
+    Ssh {
+        #[command(subcommand)]
+        cmd: SshCmd,
     },
 }
 
@@ -435,6 +490,7 @@ fn main() -> Result<()> {
         }),
         Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
         Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
+        Cmd::Ssh { cmd: SshCmd::Init(a) } => rt.block_on(ssh_init(&data, a)),
     }
 }
 
@@ -460,6 +516,7 @@ async fn init(data: &DataDir, a: InitArgs) -> Result<()> {
     cfg.https_listen = a.https_listen;
 
     let subject = Subject { common_name: a.ca_name.clone(), organization: Some(a.org), ..Default::default() };
+    let master = crypto::random_bytes::<32>();
     let csr = if let Some(module) = a.pkcs11_module {
         cfg.keys.intermediate = config::KeyConfig {
             backend: config::KeyBackend::Pkcs11,
@@ -486,15 +543,36 @@ async fn init(data: &DataDir, a: InitArgs) -> Result<()> {
         write_private(&data.intermediate_key(), key_pem.as_bytes())?;
         csr
     };
-    // Only now that the key exists: a failed token setup leaves nothing behind.
+    // The SSH CAs follow the intermediate: on its token, or in files sealed with master.key.
+    let ssh = if a.no_ssh {
+        Vec::new()
+    } else {
+        let backend = if cfg.keys.intermediate.backend == config::KeyBackend::Pkcs11 {
+            SshBackend::Token(config::KeyConfig { key_label: None, ..cfg.keys.intermediate.clone() })
+        } else {
+            SshBackend::File
+        };
+        create_ssh_cas(&mut cfg, &SshCaKind::ALL, &backend, None, |k| k.token_label().to_string())?
+    };
+    // Only now that the keys exist: a failed token setup leaves nothing behind.
     cfg.save(&data.config())?;
-    write_private(&data.master_key(), hex::encode(crypto::random_bytes::<32>()).as_bytes())?;
+    write_private(&data.master_key(), hex::encode(master).as_bytes())?;
+    let vault = crypto::KeyVault::new(&master);
+    for (kind, ca) in &ssh {
+        if let Some(kp) = ca.key().software() {
+            keystore::write_sealed_ssh_key(data, &vault, *kind, kp)?;
+        }
+    }
     std::fs::write(data.intermediate_csr(), &csr)?;
     let admin_user = a.admin_user;
 
     let db = db::open(&data.db()).await?;
     let password = crypto::random_token(15);
     db::create_user(&db, &admin_user, &crypto::hash_password(&password)?, true).await?;
+    for (kind, ca) in &ssh {
+        cli_audit(&db, "ssh.ca.create", kind.as_str(), ssh_ca_detail(ca)).await;
+        println!("SSH {} CA:    {}", kind.as_str(), keystore::describe_ssh(*kind, Some(ca)));
+    }
 
     println!(
         "Initialised {dir}\n\n\
@@ -523,6 +601,126 @@ fn new_token_key(cfg: &Config, alg: KeyAlgorithm, subject: &Subject) -> Result<S
 #[cfg(not(feature = "pkcs11"))]
 fn new_token_key(_: &Config, _: KeyAlgorithm, _: &Subject) -> Result<String> {
     bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)")
+}
+
+/// Where new SSH CA keys go.
+enum SshBackend {
+    /// Files sealed with master.key.
+    File,
+    /// A PKCS#11 token (`key_label` is filled in per CA).
+    Token(config::KeyConfig),
+}
+
+/// Create SSH CA keys. Token keys are generated now and recorded in `cfg`; software keys are
+/// returned for the caller to seal and write once master.key is in place.
+fn create_ssh_cas(
+    cfg: &mut Config,
+    kinds: &[SshCaKind],
+    backend: &SshBackend,
+    key_type: Option<SshKeyType>,
+    label: impl Fn(SshCaKind) -> String,
+) -> Result<Vec<(SshCaKind, notario_core::ssh::SshCaKey)>> {
+    let mut out = Vec::new();
+    for &kind in kinds {
+        let ca = match backend {
+            SshBackend::File => {
+                let kp = match key_type.unwrap_or(SshKeyType::Ed25519) {
+                    SshKeyType::Ed25519 => notario_core::ssh::generate_ed25519()?,
+                    SshKeyType::EcdsaP256 => KeyAlgorithm::EcdsaP256.generate()?,
+                    SshKeyType::EcdsaP384 => KeyAlgorithm::EcdsaP384.generate()?,
+                };
+                *kind.key_config_mut(cfg) = config::KeyConfig::default();
+                notario_core::ssh::SshCaKey::new(kp.into())?
+            }
+            SshBackend::Token(base) => {
+                let alg = match key_type.unwrap_or(SshKeyType::EcdsaP256) {
+                    SshKeyType::Ed25519 => {
+                        bail!("Ed25519 keys can't be generated on a token; use ecdsa-p256 or ecdsa-p384")
+                    }
+                    SshKeyType::EcdsaP256 => KeyAlgorithm::EcdsaP256,
+                    SshKeyType::EcdsaP384 => KeyAlgorithm::EcdsaP384,
+                };
+                let k = config::KeyConfig {
+                    backend: config::KeyBackend::Pkcs11,
+                    key_label: Some(label(kind)),
+                    ..base.clone()
+                };
+                let ca = keystore::generate_ssh_on_token(&k, kind, alg)?;
+                *kind.key_config_mut(cfg) = k;
+                ca
+            }
+        };
+        out.push((kind, ca));
+    }
+    Ok(out)
+}
+
+fn ssh_ca_detail(ca: &notario_core::ssh::SshCaKey) -> serde_json::Value {
+    serde_json::json!({ "type": ca.type_name(), "fingerprint": ca.fingerprint(), "backend": ca.key().backend() })
+}
+
+fn read_master(data: &DataDir) -> Result<[u8; 32]> {
+    let master_hex = std::fs::read_to_string(data.master_key()).context("reading master.key")?;
+    hex::decode(master_hex.trim())?.try_into().map_err(|_| anyhow::anyhow!("master.key must be 32 bytes hex"))
+}
+
+async fn ssh_init(data: &DataDir, a: SshInitArgs) -> Result<()> {
+    let mut cfg = Config::load(&data.config())?;
+    let vault = crypto::KeyVault::new(&read_master(data)?);
+    // With --only, that CA must be new; without it, create whichever is missing.
+    let wanted: Vec<SshCaKind> = a.only.map_or(SshCaKind::ALL.to_vec(), |k| vec![k]);
+    let kinds: Vec<SshCaKind> = wanted.iter().copied().filter(|k| !k.exists(data, &cfg)).collect();
+    if kinds.is_empty() {
+        let shown: Vec<String> = wanted
+            .iter()
+            .map(|k| {
+                let ca = keystore::load_ssh(data, &cfg, &vault, *k).ok().flatten();
+                format!("SSH {} CA: {}", k.as_str(), keystore::describe_ssh(*k, ca.as_ref()))
+            })
+            .collect();
+        bail!("already set up; replacing an SSH CA is not supported\n{}", shown.join("\n"));
+    }
+    let backend = if a.file {
+        SshBackend::File
+    } else if let Some(module) = a.pkcs11_module {
+        SshBackend::Token(config::KeyConfig {
+            backend: config::KeyBackend::Pkcs11,
+            module: Some(module),
+            token_label: a.pkcs11_token,
+            key_label: None,
+            pin_file: a.pkcs11_pin_file,
+        })
+    } else if cfg.keys.intermediate.backend == config::KeyBackend::Pkcs11 {
+        SshBackend::Token(config::KeyConfig { key_label: None, ..cfg.keys.intermediate.clone() })
+    } else {
+        SshBackend::File
+    };
+    let (user_label, host_label) = (a.user_key_label, a.host_key_label);
+    let created = create_ssh_cas(&mut cfg, &kinds, &backend, a.key_type, |k| match k {
+        SshCaKind::User => user_label.clone(),
+        SshCaKind::Host => host_label.clone(),
+    })?;
+    let on_token: Vec<(&str, &config::KeyConfig)> = created
+        .iter()
+        .filter(|(_, ca)| ca.key().software().is_none())
+        .map(|(k, _)| (k.config_name(), k.key_config(&cfg)))
+        .collect();
+    if !on_token.is_empty() {
+        Config::append_key_configs(&data.config(), &on_token)?;
+    }
+    for (kind, ca) in &created {
+        if let Some(kp) = ca.key().software() {
+            keystore::write_sealed_ssh_key(data, &vault, *kind, kp)?;
+        }
+    }
+    let db = db::open(&data.db()).await?;
+    for (kind, ca) in &created {
+        cli_audit(&db, "ssh.ca.create", kind.as_str(), ssh_ca_detail(ca)).await;
+        println!("SSH {} CA:    {}", kind.as_str(), keystore::describe_ssh(*kind, Some(ca)));
+    }
+    db.close().await;
+    println!("Restart the server to use the new CA keys.");
+    Ok(())
 }
 
 fn import_intermediate(data: &DataDir, cert: &std::path::Path, root: &std::path::Path) -> Result<()> {
@@ -564,9 +762,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
     let root_pem = std::fs::read_to_string(data.root_cert())?;
     let root_der = inspect::pem_bundle_to_ders(&root_pem)?.remove(0);
     inspect::verify_signed_by(ca.cert_der(), &root_der).context("intermediate is not signed by root.crt")?;
-    let master_hex = std::fs::read_to_string(data.master_key()).context("reading master.key")?;
-    let master: [u8; 32] =
-        hex::decode(master_hex.trim())?.try_into().map_err(|_| anyhow::anyhow!("master.key must be 32 bytes hex"))?;
+    let vault = crypto::KeyVault::new(&read_master(data)?);
+    let ssh = keystore::load_ssh_cas(data, &cfg, &vault)?;
     let db = db::open(&data.db()).await?;
     let acme = acme::AcmeState::new(&cfg.acme)?;
     let oidc =
@@ -578,7 +775,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         ca,
         root_pem: notario_core::export::cert_pem(&root_der),
         root_der,
-        vault: crypto::KeyVault::new(&master),
+        vault,
+        ssh,
         crl_lock: tokio::sync::Mutex::new(()),
         scan_lock: tokio::sync::Mutex::new(()),
         acme,
@@ -608,6 +806,9 @@ async fn status(data: &DataDir) -> Result<()> {
         int.sha256,
         keystore::describe(s.ca.key())
     );
+    for kind in SshCaKind::ALL {
+        println!("SSH {} CA:    {}", kind.as_str(), keystore::describe_ssh(kind, s.ssh.get(kind)));
+    }
     println!(
         "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
         st.active, st.expiring, st.expired, st.revoked
@@ -918,6 +1119,8 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
         data.intermediate_csr(),
         data.intermediate_cert(),
         data.root_cert(),
+        data.ssh_user_ca_key(),
+        data.ssh_host_ca_key(),
     ] {
         if p.exists() {
             tar.append_path_with_name(&p, p.file_name().unwrap())?;
@@ -931,17 +1134,33 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
     }
-    let on_token =
-        Config::load(&data.config()).is_ok_and(|c| c.keys.intermediate.backend == config::KeyBackend::Pkcs11);
-    if on_token {
-        println!(
-            "Backup written to {} (contains master.key: keep it safe).\n\
-             The intermediate key is on a PKCS#11 token and is NOT in the backup. Losing the token\n\
-             means rotating the intermediate (sign a new one with the offline root).",
-            out.display()
-        );
+    let cfg = Config::load(&data.config()).ok();
+    let on_token = |k: &config::KeyConfig| k.backend == config::KeyBackend::Pkcs11;
+    let token_keys: Vec<&str> = cfg
+        .as_ref()
+        .map(|c| {
+            [
+                ("the intermediate key", &c.keys.intermediate),
+                ("the SSH user CA key", &c.keys.ssh_user),
+                ("the SSH host CA key", &c.keys.ssh_host),
+            ]
+            .into_iter()
+            .filter(|(_, k)| on_token(k))
+            .map(|(n, _)| n)
+            .collect()
+        })
+        .unwrap_or_default();
+    if cfg.as_ref().is_some_and(|c| on_token(&c.keys.intermediate)) {
+        println!("Backup written to {} (contains master.key: keep it safe).", out.display());
     } else {
         println!("Backup written to {} (contains the intermediate key and master key: keep it safe).", out.display());
+    }
+    if !token_keys.is_empty() {
+        println!(
+            "On a PKCS#11 token and NOT in the backup: {}.\n\
+             Losing the token means a new intermediate (signed by the offline root) and new SSH CAs.",
+            token_keys.join(", ")
+        );
     }
     Ok(())
 }

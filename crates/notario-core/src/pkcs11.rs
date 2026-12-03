@@ -19,8 +19,9 @@ use cryptoki::types::AuthPin;
 use rand::RngCore;
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256, SignatureAlgorithm};
 use sha2::{Digest, Sha256, Sha384};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// DER of the named-curve OIDs, as found in `CKA_EC_PARAMS`.
 const P256_PARAMS: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
@@ -86,10 +87,20 @@ fn ck(what: &str, e: CkError) -> Error {
     Error::Hsm(format!("{what}: {e}"))
 }
 
+/// One context per module for the whole process: the intermediate and the SSH CA keys often
+/// share a token, and a module should be loaded and initialised once.
 fn context(module: &std::path::Path) -> Result<Pkcs11> {
+    static CONTEXTS: OnceLock<Mutex<HashMap<PathBuf, Pkcs11>>> = OnceLock::new();
+    let mut map = CONTEXTS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(ctx) = map.get(module) {
+        return Ok(ctx.clone());
+    }
     let ctx = Pkcs11::new(module).map_err(|e| ck(&format!("loading PKCS#11 module {}", module.display()), e))?;
     match ctx.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
-        Ok(()) | Err(CkError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => Ok(ctx),
+        Ok(()) | Err(CkError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {
+            map.insert(module.to_path_buf(), ctx.clone());
+            Ok(ctx)
+        }
         Err(e) => Err(ck("initialising the PKCS#11 module", e)),
     }
 }
@@ -443,6 +454,30 @@ mod tests {
             *reopened.session.lock().unwrap() = None;
             let sig = reopened.sign_message(b"again").unwrap();
             ring::signature::UnparsedPublicKey::new(verify, key.der_bytes()).verify(b"again", &sig).unwrap();
+            // Keys share the module's context: dropping one leaves the other working.
+            drop(key);
+            let sig = reopened.sign_message(b"after drop").unwrap();
+            ring::signature::UnparsedPublicKey::new(verify, reopened.der_bytes()).verify(b"after drop", &sig).unwrap();
+            if alg == KeyAlgorithm::EcdsaP256 {
+                ssh_certificate_from_token(reopened);
+            }
         }
+    }
+
+    /// An SSH CA on the token signs a certificate that ssh-keygen accepts.
+    fn ssh_certificate_from_token(key: Pkcs11Key) {
+        use crate::ssh::cert::tests::{request, scratch, ssh_keygen};
+        use crate::ssh::pubkey::tests::ED25519;
+        let ca = crate::ssh::SshCaKey::new(crate::CaKey::Pkcs11(key)).unwrap();
+        assert_eq!(ca.type_name(), "ecdsa-sha2-nistp256");
+        let cert = crate::ssh::cert::sign(&request(ED25519, 77), &ca).unwrap();
+        let Some(keygen) = ssh_keygen() else { return };
+        let dir = scratch("token");
+        let path = dir.join("t-cert.pub");
+        std::fs::write(&path, cert.to_line("t")).unwrap();
+        let out = std::process::Command::new(keygen).arg("-L").arg("-f").arg(&path).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains(&ca.fingerprint()), "{text}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

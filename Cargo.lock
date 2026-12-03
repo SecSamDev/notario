@@ -2024,6 +2024,7 @@ dependencies = [
 name = "notario-core"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "cryptoki",
  "getrandom 0.4.3",
  "hex",

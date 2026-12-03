@@ -18,6 +18,8 @@ pub struct Inner {
     pub root_pem: String,
     pub root_der: Vec<u8>,
     pub vault: KeyVault,
+    /// The SSH user and host CAs (each `None` until `ssh init` has created it).
+    pub ssh: crate::keystore::SshCas,
     /// Serialises CRL generation.
     pub crl_lock: tokio::sync::Mutex<()>,
     /// Serialises full endpoint scans.

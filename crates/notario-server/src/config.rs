@@ -105,12 +105,21 @@ impl MetricsConfig {
     }
 }
 
-/// Signing keys (`[keys.intermediate]`). By default the intermediate key is the file
-/// `intermediate.key` in the data directory; it can live on a PKCS#11 token instead.
+/// Signing keys (`[keys.intermediate]`, `[keys.ssh_user]`, `[keys.ssh_host]`). By default the
+/// intermediate key is the file `intermediate.key` and the SSH CA keys are the sealed files
+/// `ssh_user_ca.key` and `ssh_host_ca.key` in the data directory; any of them can live on a
+/// PKCS#11 token instead.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KeysConfig {
+    #[serde(skip_serializing_if = "KeyConfig::is_default")]
     pub intermediate: KeyConfig,
+    /// The CA that signs SSH user certificates.
+    #[serde(skip_serializing_if = "KeyConfig::is_default")]
+    pub ssh_user: KeyConfig,
+    /// The CA that signs SSH host certificates.
+    #[serde(skip_serializing_if = "KeyConfig::is_default")]
+    pub ssh_host: KeyConfig,
 }
 
 impl KeysConfig {
@@ -149,6 +158,10 @@ pub struct KeyConfig {
 }
 
 impl KeyConfig {
+    fn is_default(&self) -> bool {
+        *self == KeyConfig::default()
+    }
+
     pub fn validate(&self, name: &str) -> Result<()> {
         if self.backend == KeyBackend::Pkcs11 {
             for (field, set) in [
@@ -551,6 +564,8 @@ impl Config {
         cfg.notify.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.oidc.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.keys.intermediate.validate("intermediate").with_context(|| format!("in {}", path.display()))?;
+        cfg.keys.ssh_user.validate("ssh_user").with_context(|| format!("in {}", path.display()))?;
+        cfg.keys.ssh_host.validate("ssh_host").with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.audit.forward.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
@@ -562,6 +577,30 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<()> {
         let header = "# Notario server configuration. Restart the server after editing.\n\n";
         std::fs::write(path, format!("{header}{}", toml::to_string_pretty(self)?))?;
+        Ok(())
+    }
+
+    /// Add `[keys.<name>]` tables to an existing config.toml without rewriting the rest, so
+    /// the operator's comments and layout stay. The result must load, or nothing is written.
+    pub fn append_key_configs(path: &Path, sections: &[(&str, &KeyConfig)]) -> Result<()> {
+        let mut text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        for (name, k) in sections {
+            let header = format!("[keys.{name}]");
+            if text.lines().any(|l| l.trim() == header) {
+                anyhow::bail!("{} already has {header}; edit it by hand", path.display());
+            }
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("\n{header}\n{}", toml::to_string(k)?));
+        }
+        let tmp = path.with_extension("toml.new");
+        std::fs::write(&tmp, &text).with_context(|| format!("writing {}", tmp.display()))?;
+        if let Err(e) = Config::load(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.context("the updated configuration does not load; edit it by hand"));
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 

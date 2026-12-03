@@ -36,10 +36,25 @@ Later candidates, not scheduled:
 - [x] 0.4.0 slice 3: audit forwarding to the SIEM (RFC 5425 syslog over TLS, flat ECS JSON). Done 2026-12-02; full e2e 187 checks green (section 6i, plus SoftHSM and lego). Committed on `feat/0.4-hardening`. Changed from the plan below: the audit table is the outbox (a cursor in `audit_forward`), not an in-memory queue, so CLI events and events written during an outage are sent too. Follow-up in the usiem repo: rules on `event.dataset:notario.audit`.
 - [x] **0.4.0 released 2026-12-02** with slices 1-3 (tag `v0.4.0` on `main`). TOTP was not ready and moved out of 0.4.0.
 - [x] 0.5.0 slice 1: TOTP for local accounts (section 5 below; moved here from 0.4.0). Done 2026-12-03 on `feat/0.5`; full e2e 206 checks green (section 6j, plus SoftHSM and lego). Committed on `feat/0.5`. Differences from section 5: the pending second step is in memory (like the OIDC logins), sessions record how they were opened (`sessions.auth`: password, totp, oidc), and `require_mfa_for_admins` withholds administrator rights from password-only sessions instead of redirecting. Also an admin **Reset 2FA** button and `mfa.recovery_regenerate`.
-- [ ] 0.5.0 SSH CA (slices 2-5: keys and KRL, device-flow login, issuance, clients and installers)
+- [x] 0.5.0 slice 2: SSH CA keys, certificate encoder and KRL writer. Done 2026-12-03 on `feat/0.5`; full e2e 221 checks green (section 11, plus SoftHSM and lego). Changes from section 0.5.0 §1 below:
+  - **No `ssh-key` crate.** `notario-core/src/ssh/` hand-writes the wire format, the public-key parser (bounded; ed25519, ecdsa P-256/P-384, rsa 2048-16384, sk-ed25519, sk-ecdsa), the certificate encoder and the KRL writer. Tests compare against real `ssh-keygen` (`-L`, `-Q`), and there are cargo-fuzz targets `ssh_pubkey` and `ssh_cert` in `fuzz/`. This avoids ed25519-dalek, p256/p384 and a second `rsa`.
+  - **The backend follows the intermediate:** Ed25519 files sealed with `master.key` (`seal_aad`, bound to the role), or ECDSA P-256 on the intermediate's token. `ssh init` (`--file`, `--pkcs11-*`, `--key-type`, `--only`) creates only the missing CAs and appends `[keys.ssh_*]` to config.toml instead of rewriting it. `init --no-ssh` skips them.
+  - PKCS#11 contexts are shared per module, and the PIN is cached per token.
+  - Served now: `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. The KRL route and `known_hosts` moved to slice 4 (they need `ssh_certs`).
+- [ ] 0.5.0 SSH CA (slices 3-5: device-flow login, issuance + KRL route, clients and installers)
 - [ ] 0.6.0 code signing + TSA
 
 Notes for later slices:
+
+- Known e2e flake (seen once, 2026-12-03, section 6g): when the background endpoint scan
+  finishes before `notify run`, the digest subject also says "1 endpoint needs attention",
+  and the exact-subject grep at `e2e.sh:362` fails. Loosen that check, or wait for the scan
+  before the run.
+- Slice 4: `CertRequest` refuses empty principals, serial 0, commas and spaces in principals,
+  and duplicate options. Issuance picks the extensions (`permit-pty` and so on) and random
+  non-zero serials. Token signing must go through `spawn_blocking`, as the intermediate does.
+- `Inner.ssh` (`keystore::SshCas`) holds `Option<SshCaKey>` per CA. Issuance must return a
+  clear error when a CA is `None` (an install that hasn't run `ssh init`).
 
 - `CaKey::sign_message` (`notario-core/src/signing.rs`) is the hook for the SSH CA, the TSA and
   signing keys. They can use `Pkcs11Key::open` and `generate` with their own labels.
@@ -152,14 +167,15 @@ Notes for later slices:
 
 ### 1. Keys and core
 
-- Dependency: `ssh-key` with the `ed25519`, `ecdsa` and `rsa` features (Apache-2.0/MIT). Its
-  certificate `Builder` signs through a `signature::Signer` adapter over `CaKey::sign`.
+- No SSH library (decided in slice 2): `notario_core::ssh` encodes certificates
+  (`cert::sign(&CertRequest, &SshCaKey)`) and KRLs (`Krl::encode`) itself.
 - There are two CAs, `ssh-user-ca` and `ssh-host-ca`. Each uses Ed25519 in a file (sealed by
   the vault) or ECDSA on PKCS#11.
 - `notario-server ssh init` creates them on existing installs; `init` creates them on new ones.
   Backup includes them.
-- KRL: a small hand-written writer in `notario-core/src/ssh_krl.rs` (OpenSSH PROTOCOL.krl,
-  certificate section with a serial list per CA). It is tested with `ssh-keygen -Q -f krl`.
+- KRL: a small hand-written writer in `notario-core/src/ssh/krl.rs` (OpenSSH PROTOCOL.krl,
+  one certificate section per CA, ranges for runs of 3 or more). It is tested with
+  `ssh-keygen -Q -f krl`. Serial 0 can't be revoked, so issuance must never use it.
 
 ### 2. CLI login through the web UI (device flow hosted by Notario)
 

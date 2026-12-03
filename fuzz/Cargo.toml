@@ -1,0 +1,30 @@
+[package]
+name = "notario-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+notario-core = { path = "../crates/notario-core" }
+
+# Not part of the main workspace: it needs nightly (cargo +nightly fuzz run …).
+[workspace]
+
+[[bin]]
+name = "ssh_pubkey"
+path = "fuzz_targets/ssh_pubkey.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_cert"
+path = "fuzz_targets/ssh_cert.rs"
+test = false
+doc = false
+bench = false

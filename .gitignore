@@ -5,3 +5,8 @@
 /data/
 # Local build settings (e.g. target-dir)
 .cargo/config.toml
+# cargo-fuzz output
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/Cargo.lock

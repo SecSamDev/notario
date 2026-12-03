@@ -18,6 +18,8 @@ pub enum Error {
     Policy(String),
     #[error("hardware key: {0}")]
     Hsm(String),
+    #[error("SSH: {0}")]
+    Ssh(String),
     #[error("chain verification failed: {0}")]
     Chain(String),
 }

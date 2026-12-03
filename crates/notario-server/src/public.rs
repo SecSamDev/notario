@@ -1,5 +1,6 @@
 //! Unauthenticated endpoints: CA certificates, CRL, installers, docs, skill, downloads.
 
+use crate::keystore::SshCaKind;
 use crate::state::AppState;
 use crate::web::{Ctx, render};
 use askama::Template;
@@ -112,6 +113,8 @@ pub fn router() -> Router<AppState> {
         .route("/ca/chain.pem", get(chain_pem))
         .route("/crl/intermediate.crl", get(crl_der))
         .route("/crl/intermediate.pem", get(crl_pem))
+        .route("/ssh/user_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::User)))
+        .route("/ssh/host_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::Host)))
         .route("/install", get(install_page))
         .route("/install/linux.sh", get(linux_sh))
         .route("/install/windows.ps1", get(windows_ps1))
@@ -171,6 +174,23 @@ async fn crl_der(State(s): State<AppState>) -> Result<Response, crate::error::Se
 }
 async fn crl_pem(State(s): State<AppState>) -> Result<Response, crate::error::ServiceError> {
     Ok(file("application/x-pem-file", "intermediate.crl.pem", notario_core::export::crl_pem(&s.current_crl().await?)))
+}
+
+/// An SSH CA public key, one line: for `TrustedUserCAKeys` (user CA) or an `@cert-authority`
+/// line in known_hosts (host CA).
+async fn ssh_ca_pub(State(s): State<AppState>, kind: SshCaKind) -> Response {
+    match s.ssh.get(kind) {
+        Some(ca) => {
+            let comment = format!("notario-ssh-{}-ca@{}", kind.as_str(), s.cfg.hostname);
+            let name = format!("notario-ssh-{}-ca.pub", kind.as_str());
+            file("text/plain; charset=utf-8", &name, format!("{}\n", ca.public_line(&comment)))
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            format!("The SSH {} CA is not set up on this server (notario-server ssh init).\n", kind.as_str()),
+        )
+            .into_response(),
+    }
 }
 
 async fn linux_sh(State(s): State<AppState>) -> Response {

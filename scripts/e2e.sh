@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 W=${1:?usage: scripts/e2e.sh WORKDIR}
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
-for sub in root data home out lego data-hsm softhsm; do
+for sub in root data home out lego data-hsm softhsm data-nossh; do
   [ -e "${W:?}/$sub" ] && { echo "$W/$sub already exists; use a fresh WORKDIR" >&2; exit 1; }
 done
 HTTP=18080 HTTPS=18443 H01=5002
@@ -734,11 +734,74 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   openssl crl -inform DER -in "$W/hsm.crl" -noout -text | tr 'a-f' 'A-F' | contains "$(echo "$HSERIAL" | tr 'a-f' 'A-F')" \
     && ok "pkcs11: revoked serial is in the CRL" || fail "pkcs11: revoked serial is in the CRL"
   curl -fsS "http://127.0.0.1:19479/metrics" | contains 'key_backend="pkcs11"' && ok "pkcs11: metrics show the token key backend" || fail "pkcs11: metrics key backend"
+  # The SSH CAs followed the intermediate onto the token: three keys, one token, one PIN.
+  curl -fsS "http://127.0.0.1:$HHTTP/ssh/user_ca.pub" | contains '^ecdsa-sha2-nistp256 .* notario-ssh-user-ca@ca.lan$' \
+    && ok "pkcs11: the SSH user CA is an ECDSA P-256 key on the token" || fail "pkcs11: SSH user CA on the token"
+  [ ! -e "$HD/ssh_user_ca.key" ] && [ ! -e "$HD/ssh_host_ca.key" ] && grep -q "key_label = \"notario-ssh-host-ca\"" "$HD/config.toml" \
+    && ok "pkcs11: no SSH key files, [keys.ssh_*] in config.toml" || fail "pkcs11: SSH key config"
+  "$SRV" --data-dir "$HD" status | contains "SSH host CA: *ecdsa-sha2-nistp256 SHA256:.*token 'e2e-ca', key 'notario-ssh-host-ca'" \
+    && ok "pkcs11: status loads the intermediate and both SSH CAs from one token" || fail "pkcs11: status with SSH keys on the token"
   kill $HPID; wait $HPID 2>/dev/null || true
-  "$SRV" --data-dir "$HD" backup --out "$W/hsm-backup.tar.gz" | contains 'NOT in the backup' && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -q intermediate.key \
-    && ok "pkcs11: backup warns that the token key is not included" || fail "pkcs11: backup warning"
+  "$SRV" --data-dir "$HD" backup --out "$W/hsm-backup.tar.gz" > "$W/hsm-backup.txt"
+  contains 'NOT in the backup: the intermediate key, the SSH user CA key, the SSH host CA key' < "$W/hsm-backup.txt" && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -qE '^(intermediate|ssh_user_ca|ssh_host_ca)\.key$' \
+    && ok "pkcs11: backup warns that the token keys are not included" || fail "pkcs11: backup warning"
 else
   echo "SKIP PKCS#11 checks (no softhsm2-util / libsofthsm2.so)"
+fi
+
+# 11. SSH certificate authorities: keys, public keys, backup, and `ssh init` on an older install
+if command -v ssh-keygen >/dev/null; then
+  curl -fsS "http://127.0.0.1:$HTTP/ssh/user_ca.pub" > "$W/ssh_user_ca.pub"
+  curl -fsS "http://127.0.0.1:$HTTP/ssh/host_ca.pub" > "$W/ssh_host_ca.pub"
+  UFP=$(ssh-keygen -l -f "$W/ssh_user_ca.pub" | awk '{print $2}')
+  HFP=$(ssh-keygen -l -f "$W/ssh_host_ca.pub" | awk '{print $2}')
+  ssh-keygen -l -f "$W/ssh_user_ca.pub" | contains 'notario-ssh-user-ca@ca.lan (ED25519)$' && ssh-keygen -l -f "$W/ssh_host_ca.pub" | contains '(ED25519)$' \
+    && [ "$UFP" != "$HFP" ] && ok "init made two Ed25519 SSH CAs, served over HTTP (ssh-keygen)" || fail "SSH CA public keys"
+  "$SRV" --data-dir "$D" status > "$W/status-ssh.txt"
+  contains "SSH user CA: *ssh-ed25519 $UFP (file ssh_user_ca.key, sealed)" < "$W/status-ssh.txt" && contains "SSH host CA: *ssh-ed25519 $HFP" < "$W/status-ssh.txt" \
+    && ok "status shows the SSH CA fingerprints" || fail "status shows the SSH CA fingerprints"
+  head -1 "$D/ssh_user_ca.key" | contains '^-----BEGIN NOTARIO SEALED KEY-----$' && [ "$(stat -c %a "$D/ssh_user_ca.key")" = 600 ] \
+    && ok "SSH CA keys are sealed and private (0600)" || fail "SSH CA key file"
+  "$SRV" --data-dir "$D" backup --out "$W/backup-ssh.tar.gz" >/dev/null
+  tar -tzf "$W/backup-ssh.tar.gz" | contains -x ssh_user_ca.key && tar -tzf "$W/backup-ssh.tar.gz" | contains -x ssh_host_ca.key \
+    && ok "backup includes the sealed SSH CA keys" || fail "backup includes the sealed SSH CA keys"
+  if "$SRV" --data-dir "$D" ssh init >/dev/null 2>&1; then fail "ssh init replaced existing CAs"; else ok "ssh init refuses to replace existing CAs"; fi
+
+  # An install from before 0.5: no SSH CAs until `ssh init`.
+  D3="$W/data-nossh" N3HTTP=18100 N3HTTPS=18463
+  "$SRV" --data-dir "$D3" init --no-ssh --hostname ca.lan --http-listen 127.0.0.1:$N3HTTP --https-listen 127.0.0.1:$N3HTTPS >/dev/null
+  "$NOTARIO" root sign-intermediate --dir "$W/root" --csr "$D3/intermediate.csr" --out "$W/intermediate-nossh.crt" >/dev/null
+  "$SRV" --data-dir "$D3" import-intermediate --cert "$W/intermediate-nossh.crt" --root "$W/root/root.crt" >/dev/null
+  [ ! -e "$D3/ssh_user_ca.key" ] && "$SRV" --data-dir "$D3" status | contains 'SSH user CA: *not set up' \
+    && ok "init --no-ssh: no SSH CAs, status says so" || fail "init --no-ssh"
+  "$SRV" --data-dir "$D3" serve > "$W/server-nossh.log" 2>&1 &
+  NPID=$!
+  trap 'kill $SPID $NPID 2>/dev/null || true' EXIT
+  for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$N3HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+  [ "$(curl -s -o "$W/nossh-404.txt" -w '%{http_code}' "http://127.0.0.1:$N3HTTP/ssh/user_ca.pub")" = 404 ] && contains 'ssh init' < "$W/nossh-404.txt" \
+    && ok "without SSH CAs the server starts and /ssh/user_ca.pub is 404 with a hint" || fail "server without SSH CAs"
+  kill $NPID; wait $NPID 2>/dev/null || true
+  printf '# operator comment that must survive\n' >> "$D3/config.toml"
+  "$SRV" --data-dir "$D3" ssh init --only user | contains 'SSH user CA: *ssh-ed25519 SHA256:' && [ ! -e "$D3/ssh_host_ca.key" ] \
+    && ok "ssh init --only user creates just the user CA" || fail "ssh init --only user"
+  if "$SRV" --data-dir "$D3" ssh init --only user >/dev/null 2>&1; then fail "ssh init --only user ran twice"; else ok "ssh init --only user refuses a second run"; fi
+  "$SRV" --data-dir "$D3" ssh init --key-type ecdsa-p384 > "$W/ssh-init.txt"
+  contains 'SSH host CA: *ecdsa-sha2-nistp384' < "$W/ssh-init.txt" && ! contains 'SSH user CA' < "$W/ssh-init.txt" && contains 'operator comment that must survive' < "$D3/config.toml" \
+    && ok "ssh init creates only the missing host CA (ECDSA P-384), config.toml untouched" || fail "ssh init for the missing CA"
+  "$SRV" --data-dir "$D3" serve > "$W/server-nossh.log" 2>&1 &
+  NPID=$!
+  for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$N3HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
+  curl -fsS "http://127.0.0.1:$N3HTTP/ssh/host_ca.pub" > "$W/nossh-host.pub"
+  N3FP=$(ssh-keygen -l -f "$W/nossh-host.pub" | awk '{print $2}')
+  "$SRV" --data-dir "$D3" status | contains "SSH host CA: *ecdsa-sha2-nistp384 $N3FP" \
+    && ok "after a restart the new CA is served and matches status" || fail "new SSH CA after restart"
+  kill $NPID; wait $NPID 2>/dev/null || true
+  # The two sealed files are bound to their role: swapping them must not load.
+  mv "$D3/ssh_user_ca.key" "$W/u.key"; cp "$D3/ssh_host_ca.key" "$D3/ssh_user_ca.key"
+  if "$SRV" --data-dir "$D3" status >/dev/null 2>&1; then fail "the host CA file was accepted as the user CA"; else ok "a sealed SSH key only opens in its own role"; fi
+  mv "$W/u.key" "$D3/ssh_user_ca.key"
+else
+  echo "SKIP SSH checks (no ssh-keygen)"
 fi
 
 echo

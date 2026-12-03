@@ -196,6 +196,41 @@ pin_file = "/etc/notario/pkcs11-pin"     # or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11
   the token up again by its label. If the module doesn't notice the token coming back, restart
   the server.
 
+## SSH certificate authority
+
+Notario 0.5 adds two SSH CAs: a **user CA** that servers trust for logins (`TrustedUserCAKeys`)
+and a **host CA** that clients trust for server keys (`@cert-authority` in `known_hosts`).
+This release creates the keys and publishes them. Issuing certificates (`notario ssh login`,
+host certificates, revocation and the KRL) comes in the next releases.
+
+- **Where the keys live:** they follow the intermediate.
+  - With a file intermediate, they are Ed25519 keys in `ssh_user_ca.key` and
+    `ssh_host_ca.key`, sealed with `master.key` (AES-256-GCM). Each file opens only in its
+    own role.
+  - With an intermediate on a PKCS#11 token, they are ECDSA P-256 keys on the same token,
+    labelled `notario-ssh-user-ca` and `notario-ssh-host-ca`, and recorded as
+    `[keys.ssh_user]` and `[keys.ssh_host]` in `config.toml`. The PIN is asked for once.
+- **New installs:** `init` creates both CAs (`--no-ssh` skips them).
+- **Existing installs:** run `notario-server ssh init` once, then restart the server. It
+  creates only the missing CAs, and it never replaces an existing one.
+
+  ```sh
+  notario-server ssh init                       # follow the intermediate (file or token)
+  notario-server ssh init --file                # sealed files even if the intermediate is on a token
+  notario-server ssh init --key-type ecdsa-p384 # ed25519 (file default), ecdsa-p256 (token default), ecdsa-p384
+  notario-server ssh init --only host --pkcs11-module … --pkcs11-token … --pkcs11-pin-file …
+  ```
+
+  Keys on a token are added to `config.toml` as new tables. The rest of the file, comments
+  included, is left alone.
+- **Public keys:** `http://<ca>/ssh/user_ca.pub` and `/ssh/host_ca.pub` (also over HTTPS).
+  `notario-server status` prints their fingerprints.
+
+  ```sh
+  curl -fsS http://ca.lan/ssh/user_ca.pub > /etc/ssh/notario_user_ca.pub   # on a server
+  echo "@cert-authority *.lan $(curl -fsS http://ca.lan/ssh/host_ca.pub)" >> ~/.ssh/known_hosts
+  ```
+
 ## Users and teams
 
 `notario-server init` creates the first user as an **administrator**. Administrators can do
@@ -383,6 +418,7 @@ from = "Notario <notario@example.com>"
 | `acme.cert_days` | 90 | ACME certificate lifetime |
 | `acme.dns_resolvers` | system | DNS servers for dns-01, e.g. `["10.0.0.1"]` or `["10.0.0.1:5353"]` |
 | `keys.intermediate.backend` | `file` | `file` (`intermediate.key`) or `pkcs11`, with `module`, `token_label`, `key_label`, `pin_file`. See [Keys on a hardware token](#keys-on-a-hardware-token-pkcs11) |
+| `keys.ssh_user.backend`, `keys.ssh_host.backend` | `file` | `file` (sealed `ssh_user_ca.key` / `ssh_host_ca.key`) or `pkcs11`, same fields. Written by `init` and `ssh init`. See [SSH certificate authority](#ssh-certificate-authority) |
 | `metrics.enabled` / `listen` / `bearer_token_file` | `false` / `127.0.0.1:9469` / none | Prometheus metrics on a separate listener. See [Monitoring](#monitoring) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
@@ -520,8 +556,9 @@ keys:
 ## Operations
 
 - **Backup:** `notario-server backup --out ca-backup.tar.gz` writes the config, the
-  intermediate key, `master.key` and a consistent database snapshot. Treat the file like
-  the key. Keep the offline `root/` directory backed up separately.
+  intermediate key, `master.key`, the sealed SSH CA keys and a consistent database snapshot.
+  Treat the file like the key. Keep the offline `root/` directory backed up separately. Keys
+  on a PKCS#11 token are not in the backup, and `backup` lists them.
 - **Reset the admin password:** `notario-server user set-password admin` (it ends that user's
   sessions). If the admin also lost their second factor: `notario-server user reset-mfa admin`.
   Users and teams: see [Users and teams](#users-and-teams).
@@ -602,7 +639,11 @@ cargo test --workspace                 # unit + chain tests (webpki, CRL, PFX, J
 #   NOTARIO_TEST_PKCS11_MODULE=…/libsofthsm2.so NOTARIO_TEST_PKCS11_TOKEN=… NOTARIO_TEST_PKCS11_PIN=… cargo test -p notario-core --features pkcs11
 scripts/e2e.sh /tmp/notario-e2e           # full bootstrap + API + CLI + web + installers + ACME (lego in docker)
 cargo deny check                       # licenses, RustSEC advisories, sources (deny.toml)
+(cd fuzz && cargo +nightly fuzz run ssh_pubkey -- -max_total_time=120)   # also: ssh_cert
 ```
+
+The SSH tests compare against the real `ssh-keygen` (`-L` for certificates, `-Q` for KRLs)
+when it is on `PATH`.
 
 `scripts/e2e.sh` runs:
 
@@ -619,7 +660,10 @@ cargo deny check                       # licenses, RustSEC advisories, sources (
 - lego issuing, renewing and revoking over ACME, and with a team EAB key (team names only,
   validity capped, account deactivated when the key is deleted).
 - A second server whose intermediate key is on a SoftHSM2 token: init, import, its own HTTPS
-  certificate, issuance, the CRL and the backup warning (skipped without `softhsm2-util`).
+  certificate, issuance, the CRL, both SSH CAs on the same token, and the backup warning
+  (skipped without `softhsm2-util`).
+- The SSH CAs: public keys checked with `ssh-keygen`, sealed key files, backup, and an
+  install made with `init --no-ssh` that gets its CAs from `ssh init`.
 - `scripts/acme_probe.py`:
   - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
     cross-account access.

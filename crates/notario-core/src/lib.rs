@@ -6,6 +6,7 @@
 //! - [`inspect`]: certificate inspection and chain checks.
 //! - [`export`]: PEM and PKCS#12 output.
 //! - [`signing`]: the CA signing key, in memory or on a PKCS#11 token (feature `pkcs11`).
+//! - [`ssh`]: SSH certificates and KRLs, signed with the same kind of keys.
 
 pub mod ca;
 pub mod csr;
@@ -19,6 +20,7 @@ pub mod names;
 pub mod pkcs11;
 pub mod profiles;
 pub mod signing;
+pub mod ssh;
 
 pub use ca::{CaUrls, CertificateAuthority, IntermediateOptions, Issued, LeafRequest, RevokedEntry, Subject};
 pub use error::{Error, Result};
