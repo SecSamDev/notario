@@ -3,6 +3,10 @@
 //! A token carries a set of scopes (`read`, `issue`, `revoke`, `keys`, `audit`, or `*`) and
 //! optional constraints: allowed profiles, allowed names, and a maximum validity. Name
 //! constraints also restrict which existing certificates the token can see and act on.
+//!
+//! The SSH scopes (`ssh-user`, `ssh-host`) are *explicit*: `*` never includes them, so tokens
+//! made before they existed don't gain SSH powers. `ssh-user` is for people only (web and
+//! command-line sessions get it from their roles); tokens can have `ssh-host`.
 
 use crate::clientip::Cidr;
 use crate::db::CertRow;
@@ -19,10 +23,21 @@ pub enum Scope {
     Revoke,
     Keys,
     Audit,
+    /// Get an SSH user certificate for yourself (people only).
+    SshUser,
+    /// Get SSH host certificates for allowed names.
+    SshHost,
 }
 
 impl Scope {
+    /// The scopes `*` stands for.
     pub const ALL: [Scope; 5] = [Scope::Read, Scope::Issue, Scope::Revoke, Scope::Keys, Scope::Audit];
+    /// Scopes that must be named; `*` doesn't include them.
+    pub const EXPLICIT: [Scope; 2] = [Scope::SshUser, Scope::SshHost];
+    /// Explicit scopes an API token may be given.
+    pub const TOKEN_EXPLICIT: [Scope; 1] = [Scope::SshHost];
+    /// Everything a token may be given.
+    pub const TOKEN: [Scope; 6] = [Scope::Read, Scope::Issue, Scope::Revoke, Scope::Keys, Scope::Audit, Scope::SshHost];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -31,7 +46,14 @@ impl Scope {
             Scope::Revoke => "revoke",
             Scope::Keys => "keys",
             Scope::Audit => "audit",
+            Scope::SshUser => "ssh-user",
+            Scope::SshHost => "ssh-host",
         }
+    }
+
+    /// Not part of `*`.
+    pub fn is_explicit(self) -> bool {
+        Scope::EXPLICIT.contains(&self)
     }
 
     pub fn describe(self) -> &'static str {
@@ -41,6 +63,8 @@ impl Scope {
             Scope::Revoke => "revoke certificates",
             Scope::Keys => "download stored private keys and PFX files",
             Scope::Audit => "read the audit log",
+            Scope::SshUser => "get an SSH user certificate for yourself",
+            Scope::SshHost => "get SSH host certificates for the allowed names (not part of everything)",
         }
     }
 }
@@ -50,8 +74,9 @@ impl FromStr for Scope {
     fn from_str(s: &str) -> Result<Self, String> {
         Scope::ALL
             .into_iter()
+            .chain(Scope::EXPLICIT)
             .find(|x| x.as_str() == s.trim())
-            .ok_or_else(|| format!("unknown scope '{s}' (read, issue, revoke, keys, audit, *)"))
+            .ok_or_else(|| format!("unknown scope '{s}' (read, issue, revoke, keys, audit, ssh-host, *)"))
     }
 }
 
@@ -133,12 +158,15 @@ impl TokenSpec {
         if scopes.is_empty() {
             return Err("choose at least one scope".into());
         }
-        if scopes.iter().any(|s| s == "*") {
-            scopes = vec!["*".into()];
-        } else {
-            for s in &scopes {
-                s.parse::<Scope>()?;
+        for s in scopes.iter().filter(|s| *s != "*") {
+            if s.parse::<Scope>()? == Scope::SshUser {
+                return Err("SSH user certificates are for people, not tokens: use `notario login --web`".into());
             }
+        }
+        if scopes.iter().any(|s| s == "*") {
+            // `*` covers the classic scopes; explicit ones stay listed.
+            let explicit = scopes.iter().filter(|s| s.parse::<Scope>().is_ok_and(Scope::is_explicit)).cloned();
+            scopes = std::iter::once("*".to_string()).chain(explicit).collect();
         }
         self.scopes = scopes;
         let clean = |v: Option<Vec<String>>| -> Option<Vec<String>> {
@@ -220,7 +248,8 @@ impl TokenSpec {
 
     /// One-line summary for listings.
     pub fn summary(&self) -> String {
-        let scopes = if self.scopes.iter().any(|s| s == "*") { "all scopes".into() } else { self.scopes.join(", ") };
+        let scopes =
+            self.scopes.iter().map(|s| if s == "*" { "all scopes" } else { s.as_str() }).collect::<Vec<_>>().join(", ");
         match self.limits() {
             Some(l) => format!("{scopes} · {l}"),
             None => scopes,
@@ -266,7 +295,7 @@ impl TokenPolicy {
     }
 
     pub fn has(&self, s: Scope) -> bool {
-        self.all || self.scopes.contains(&s)
+        self.scopes.contains(&s) || (self.all && !s.is_explicit())
     }
 
     pub fn max_days(&self) -> Option<u32> {
@@ -506,6 +535,17 @@ mod tests {
         assert!(TokenSpec { scopes: vec![], ..Default::default() }.validate().is_err());
         let star = TokenSpec { scopes: vec!["read".into(), "*".into()], ..Default::default() }.validate().unwrap();
         assert_eq!(star.scopes, vec!["*"]);
+        // `*` never includes the SSH scopes; ssh-host must be named, ssh-user is for people.
+        assert!(!all.has(Scope::SshUser) && !all.has(Scope::SshHost));
+        let host = TokenSpec { scopes: vec!["ssh-host".into(), "*".into()], ..Default::default() }.validate().unwrap();
+        assert_eq!(host.scopes, vec!["*", "ssh-host"]);
+        let hp = TokenPolicy::new("h", host);
+        assert!(hp.has(Scope::SshHost) && hp.has(Scope::Keys) && !hp.has(Scope::SshUser));
+        assert_eq!(hp.spec.summary(), "all scopes, ssh-host");
+        let only = policy(&["ssh-host"], None, None, None);
+        assert!(only.has(Scope::SshHost) && !only.has(Scope::Read));
+        let e = TokenSpec { scopes: vec!["ssh-user".into()], ..Default::default() }.validate().unwrap_err();
+        assert!(e.contains("for people"), "{e}");
     }
 
     #[test]

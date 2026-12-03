@@ -28,6 +28,12 @@ pub fn spawn(state: AppState) {
             if let Err(e) = state.current_crl().await {
                 tracing::error!("CRL refresh failed: {e}");
             }
+            // Expired SSH certificates leave the KRL.
+            if (state.ssh.user.is_some() || state.ssh.host.is_some())
+                && let Err(e) = crate::ssh::refresh_krl(&state).await
+            {
+                tracing::error!("KRL refresh failed: {e}");
+            }
             match crate::tls::ensure_server_cert(&state).await {
                 Ok(true) => tracing::info!("server certificate renewed and reloaded"),
                 Ok(false) => {}

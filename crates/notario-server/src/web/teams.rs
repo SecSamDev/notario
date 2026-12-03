@@ -38,6 +38,8 @@ pub struct TeamForm {
     pub names: String,
     pub profiles: Vec<String>,
     pub max_days: String,
+    /// SSH principals, comma or space separated.
+    pub ssh_principals: String,
 }
 
 impl TeamForm {
@@ -52,6 +54,7 @@ impl TeamForm {
                 "names" => f.names = v,
                 "profile" => f.profiles.push(v),
                 "max_days" => f.max_days = v,
+                "ssh_principals" => f.ssh_principals = v,
                 _ => {}
             }
         }
@@ -67,7 +70,14 @@ impl TeamForm {
             names: t.patterns().join("\n"),
             profiles: spec.profiles.unwrap_or_default(),
             max_days: spec.max_days.map(|d| d.to_string()).unwrap_or_default(),
+            ssh_principals: t.ssh_principals().join(", "),
         }
+    }
+
+    /// The validated SSH principals.
+    fn ssh(&self) -> Result<Vec<String>, String> {
+        let list: Vec<&str> = self.ssh_principals.split(|c: char| c == ',' || c.is_whitespace()).collect();
+        db::validate_ssh_principals(&list)
     }
 
     pub fn has_profile(&self, p: &str) -> bool {
@@ -132,15 +142,17 @@ async fn create_team(State(s): State<AppState>, u: WebUser, body: axum::body::By
     u.check_csrf(&f.csrf)?;
     u.require_admin(&s, "create teams").await?;
     let name = f.name.trim().to_string();
-    let spec = match db::validate_team_name(&name).and_then(|_| f.spec()) {
-        Ok(spec) => spec,
+    let (spec, ssh) = match db::validate_team_name(&name).and_then(|_| Ok((f.spec()?, f.ssh()?))) {
+        Ok(v) => v,
         Err(e) => return teams_render(&s, &u, Ctx::new(&u, "teams").flash("err", e), f).await,
     };
     let id = match db::create_team(&s.db, &name, f.description.trim(), &spec).await {
         Ok(id) => id,
         Err(e) => return teams_render(&s, &u, Ctx::new(&u, "teams").flash("err", e.to_string()), f).await,
     };
-    audit::record(&s.db, &u.actor(), "team.create", Some(&name), Outcome::Ok, json!({ "policy": spec.limits() })).await;
+    db::set_team_ssh_principals(&s.db, id, &ssh).await?;
+    let detail = json!({ "policy": spec.limits(), "ssh_principals": ssh });
+    audit::record(&s.db, &u.actor(), "team.create", Some(&name), Outcome::Ok, detail).await;
     Ok(Redirect::to(&format!("/teams/{id}?created=1")).into_response())
 }
 
@@ -220,20 +232,17 @@ async fn update_team(State(s): State<AppState>, u: WebUser, Path(id): Path<i64>,
     let team = visible_team(&s, &u, id).await?;
     // Only global admins change what a team may do: team admins can't widen their own scope.
     u.require_admin(&s, "change a team's names, profiles or validity").await?;
-    let spec = match f.spec() {
-        Ok(spec) => spec,
+    let (spec, ssh) = match f.spec().and_then(|spec| Ok((spec, f.ssh()?))) {
+        Ok(v) => v,
         Err(e) => return team_render(&s, &u, team, Ctx::new(&u, "teams").flash("err", e), Some(f)).await,
     };
     db::update_team(&s.db, id, f.description.trim(), &spec).await?;
-    audit::record(
-        &s.db,
-        &u.actor(),
-        "team.update",
-        Some(&team.name),
-        Outcome::Ok,
-        json!({ "before": team.summary(), "policy": spec.limits() }),
-    )
-    .await;
+    db::set_team_ssh_principals(&s.db, id, &ssh).await?;
+    let mut detail = json!({ "before": team.summary(), "policy": spec.limits() });
+    if ssh != team.ssh_principals() {
+        detail["ssh_principals"] = json!({ "before": team.ssh_principals(), "after": ssh });
+    }
+    audit::record(&s.db, &u.actor(), "team.update", Some(&team.name), Outcome::Ok, detail).await;
     let team = visible_team(&s, &u, id).await?;
     team_render(&s, &u, team, Ctx::new(&u, "teams").flash("ok", "Team updated."), None).await
 }

@@ -190,6 +190,22 @@ pub async fn scope_for(s: &crate::state::AppState, p: &crate::authz::Principal) 
     }
     let certs = crate::db::list_certs(&s.db, &crate::db::CertFilter { limit: 1_000_000, ..Default::default() }).await?;
     r.certs.extend(certs.into_iter().filter(|c| p.allows_cert(Scope::Audit, c)).map(|c| c.serial));
+    // SSH certificates: members' user certificates and host certificates for the team's names.
+    let mut members = std::collections::HashSet::new();
+    for id in &teams {
+        for m in crate::db::team_members(&s.db, *id).await? {
+            members.insert(m.user_id);
+        }
+    }
+    for c in crate::db::list_ssh_certs(&s.db, None, None, 1_000_000).await? {
+        let mine = c.kind == "user" && c.user_id.is_some_and(|u| members.contains(&u));
+        let names = c.principals_vec();
+        let host =
+            c.kind == "host" && p.grants.iter().any(|g| g.has(Scope::Audit) && names.iter().all(|n| g.name_allowed(n)));
+        if mine || host {
+            r.targets.push(crate::ssh::target(c.serial));
+        }
+    }
     for e in crate::scanner::list(&s.db).await? {
         if p.name_allowed(Scope::Audit, &e.host) {
             r.targets.push(e.label());

@@ -56,6 +56,82 @@ pub struct Config {
     /// Login policy.
     #[serde(default, skip_serializing_if = "AuthConfig::is_default")]
     pub auth: AuthConfig,
+    /// SSH certificate issuance.
+    #[serde(default, skip_serializing_if = "SshConfig::is_default")]
+    pub ssh: SshConfig,
+}
+
+/// SSH certificates (`[ssh]`, ssh.rs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SshConfig {
+    /// Default lifetime of user certificates, in hours.
+    pub user_hours: u32,
+    /// Longest user certificate a request may ask for.
+    pub user_max_hours: u32,
+    /// Default lifetime of host certificates, in days.
+    pub host_days: u32,
+    pub host_max_days: u32,
+    /// Extensions in user certificates.
+    pub user_extensions: Vec<String>,
+    /// Host name patterns of the `@cert-authority` line in `/ssh/known_hosts`. Empty: `*.<s>`
+    /// for every `acme.allowed_suffixes` entry.
+    pub host_patterns: Vec<String>,
+}
+
+/// The standard OpenSSH user certificate extensions.
+pub const SSH_EXTENSIONS: [&str; 5] =
+    ["permit-X11-forwarding", "permit-agent-forwarding", "permit-port-forwarding", "permit-pty", "permit-user-rc"];
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        SshConfig {
+            user_hours: 16,
+            user_max_hours: 24,
+            host_days: 30,
+            host_max_days: 90,
+            user_extensions: SSH_EXTENSIONS.iter().map(|s| s.to_string()).collect(),
+            host_patterns: Vec::new(),
+        }
+    }
+}
+
+impl SshConfig {
+    fn is_default(&self) -> bool {
+        *self == SshConfig::default()
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.user_max_hours == 0 || self.user_max_hours > 24 * 366 {
+            anyhow::bail!("ssh.user_max_hours must be 1 to {}", 24 * 366);
+        }
+        if self.user_hours == 0 || self.user_hours > self.user_max_hours {
+            anyhow::bail!("ssh.user_hours must be 1 to ssh.user_max_hours ({})", self.user_max_hours);
+        }
+        if self.host_max_days == 0 || self.host_max_days > 3650 {
+            anyhow::bail!("ssh.host_max_days must be 1 to 3650");
+        }
+        if self.host_days == 0 || self.host_days > self.host_max_days {
+            anyhow::bail!("ssh.host_days must be 1 to ssh.host_max_days ({})", self.host_max_days);
+        }
+        if let Some(e) = self.user_extensions.iter().find(|e| !SSH_EXTENSIONS.contains(&e.as_str())) {
+            anyhow::bail!("ssh.user_extensions: unknown extension '{e}' (known: {})", SSH_EXTENSIONS.join(", "));
+        }
+        if let Some(p) = self.host_patterns.iter().find(|p| {
+            p.is_empty() || p.len() > 255 || p.chars().any(|c| c.is_whitespace() || c.is_control() || c == ',')
+        }) {
+            anyhow::bail!("ssh.host_patterns: '{}' is not a known_hosts pattern", p.escape_debug());
+        }
+        Ok(())
+    }
+
+    /// Patterns for the `@cert-authority` line.
+    pub fn known_hosts_patterns(&self, acme_suffixes: &[String]) -> Vec<String> {
+        if !self.host_patterns.is_empty() {
+            return self.host_patterns.clone();
+        }
+        acme_suffixes.iter().map(|s| format!("*.{}", s.trim_start_matches("*.").trim_start_matches('.'))).collect()
+    }
 }
 
 /// Login policy (`[auth]`).
@@ -573,6 +649,7 @@ impl Config {
             keys: KeysConfig::default(),
             metrics: MetricsConfig::default(),
             auth: AuthConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 
@@ -586,6 +663,7 @@ impl Config {
         cfg.keys.ssh_host.validate("ssh_host").with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.auth.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.ssh.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.audit.forward.validate().with_context(|| format!("in {}", path.display()))?;
         if cfg.downloads_dir.is_none() {
             cfg.downloads_dir = std::env::var_os("NOTARIO_DOWNLOADS_DIR").map(PathBuf::from);

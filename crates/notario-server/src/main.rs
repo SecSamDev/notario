@@ -22,6 +22,7 @@ mod ratelimit;
 mod scanner;
 mod scope;
 mod signer;
+mod ssh;
 mod state;
 mod tls;
 mod totp;
@@ -174,7 +175,8 @@ enum Cmd {
     /// Create an API token and print it.
     Token {
         name: String,
-        /// Scopes: read, issue, revoke, keys, audit (comma-separated). Default: everything.
+        /// Scopes: read, issue, revoke, keys, audit, ssh-host (comma-separated). Default: `*`, which
+        /// is everything except ssh-host.
         #[arg(long, value_delimiter = ',', default_value = "*")]
         scope: Vec<String>,
         /// Allowed names, e.g. '*.k8s.lan', nas.lan, 10.0.5.0/24 (comma-separated or repeated).
@@ -303,6 +305,9 @@ enum TeamCmd {
         max_days: Option<u32>,
         #[arg(long, default_value = "")]
         description: String,
+        /// SSH logins the team's operators and admins get in user certificates, e.g. deploy,www-data.
+        #[arg(long)]
+        ssh_principals: Option<String>,
     },
     /// Change a team's names, profiles, validity or description (only what is given).
     Update {
@@ -317,6 +322,9 @@ enum TeamCmd {
         max_days: Option<u32>,
         #[arg(long)]
         description: Option<String>,
+        /// SSH logins for the team's operators and admins (comma-separated); "" removes them.
+        #[arg(long)]
+        ssh_principals: Option<String>,
     },
     /// List teams.
     List,
@@ -779,6 +787,7 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         vault,
         ssh,
         crl_lock: tokio::sync::Mutex::new(()),
+        krl_lock: tokio::sync::Mutex::new(()),
         scan_lock: tokio::sync::Mutex::new(()),
         acme,
         login_limiter: ratelimit::LoginLimiter::default(),
@@ -975,8 +984,9 @@ async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
         async move { db::team_by_name(&db, &name).await?.ok_or_else(|| anyhow::anyhow!("no team named '{name}'")) }
     };
     match cmd {
-        TeamCmd::Create { name, names, profile, max_days, description } => {
+        TeamCmd::Create { name, names, profile, max_days, description, ssh_principals } => {
             db::validate_team_name(&name).map_err(anyhow::Error::msg)?;
+            let ssh = db::validate_ssh_principals(&[ssh_principals.unwrap_or_default()]).map_err(anyhow::Error::msg)?;
             let spec = scope::TokenSpec {
                 scopes: vec![],
                 profiles: Some(profile),
@@ -986,12 +996,21 @@ async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
             }
             .validate_team()
             .map_err(anyhow::Error::msg)?;
-            db::create_team(&db, &name, &description, &spec).await?;
-            cli_audit(&db, "team.create", &name, serde_json::json!({ "policy": spec.limits() })).await;
+            let id = db::create_team(&db, &name, &description, &spec).await?;
+            db::set_team_ssh_principals(&db, id, &ssh).await?;
+            cli_audit(&db, "team.create", &name, serde_json::json!({ "policy": spec.limits(), "ssh_principals": ssh }))
+                .await;
             println!("Team {name} created: {}", spec.limits().unwrap_or_default());
+            if !ssh.is_empty() {
+                println!("  SSH principals for operators and admins: {}", ssh.join(", "));
+            }
         }
-        TeamCmd::Update { name, names, profile, max_days, description } => {
+        TeamCmd::Update { name, names, profile, max_days, description, ssh_principals } => {
             let t = team(name).await?;
+            let ssh = match &ssh_principals {
+                Some(p) => db::validate_ssh_principals(std::slice::from_ref(p)).map_err(anyhow::Error::msg)?,
+                None => t.ssh_principals(),
+            };
             let old = t.spec(&["*"]);
             let profiles = match profile {
                 Some(p) if p.iter().any(|x| x == "any") => None,
@@ -1012,18 +1031,22 @@ async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
             .validate_team()
             .map_err(anyhow::Error::msg)?;
             db::update_team(&db, t.id, description.as_deref().unwrap_or(&t.description), &spec).await?;
-            cli_audit(
-                &db,
-                "team.update",
-                &t.name,
-                serde_json::json!({ "before": t.summary(), "policy": spec.limits() }),
-            )
-            .await;
+            db::set_team_ssh_principals(&db, t.id, &ssh).await?;
+            let mut detail = serde_json::json!({ "before": t.summary(), "policy": spec.limits() });
+            if ssh != t.ssh_principals() {
+                detail["ssh_principals"] = serde_json::json!({ "before": t.ssh_principals(), "after": ssh });
+            }
+            cli_audit(&db, "team.update", &t.name, detail).await;
             println!("Team {} updated: {}", t.name, spec.limits().unwrap_or_default());
+            if !ssh.is_empty() {
+                println!("  SSH principals for operators and admins: {}", ssh.join(", "));
+            }
         }
         TeamCmd::List => {
             for t in db::list_teams(&db).await? {
-                println!("{:<20} {:>3} members  {}", t.name, t.members, t.summary());
+                let ssh = t.ssh_principals();
+                let ssh = if ssh.is_empty() { String::new() } else { format!("  ssh: {}", ssh.join(",")) };
+                println!("{:<20} {:>3} members  {}{ssh}", t.name, t.members, t.summary());
             }
         }
         TeamCmd::Delete { name } => {

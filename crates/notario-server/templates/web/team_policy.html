@@ -11,4 +11,7 @@
     <label>Maximum validity (days) <input type="number" name="max_days" min="1" value="{{ form.max_days }}" placeholder="profile maximum" style="max-width: 180px"></label>
   </div>
 </div>
+<label>SSH principals <input type="text" name="ssh_principals" value="{{ form.ssh_principals }}" placeholder="e.g. deploy, www-data" maxlength="4000">
+  <span class="hint">Login names the team's operators and admins get in SSH user certificates, besides their own user name. Each is a login on every server that trusts this CA's user CA.</span>
+</label>
 <label>Description <input type="text" name="description" value="{{ form.description }}" placeholder="optional"></label>

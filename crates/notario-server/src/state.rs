@@ -22,6 +22,8 @@ pub struct Inner {
     pub ssh: crate::keystore::SshCas,
     /// Serialises CRL generation.
     pub crl_lock: tokio::sync::Mutex<()>,
+    /// Serialises KRL generation.
+    pub krl_lock: tokio::sync::Mutex<()>,
     /// Serialises full endpoint scans.
     pub scan_lock: tokio::sync::Mutex<()>,
     pub acme: AcmeState,

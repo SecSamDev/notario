@@ -201,8 +201,9 @@ pin_file = "/etc/notario/pkcs11-pin"     # or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11
 
 Notario 0.5 adds two SSH CAs: a **user CA** that servers trust for logins (`TrustedUserCAKeys`)
 and a **host CA** that clients trust for server keys (`@cert-authority` in `known_hosts`).
-This release creates the keys and publishes them. Issuing certificates (`notario ssh login`,
-host certificates, revocation and the KRL) comes in the next releases.
+Notario issues user and host certificates over the API, revokes them and publishes a key
+revocation list (KRL). The `notario ssh` commands and the installer flags come in the next
+release; until then use the API as shown below.
 
 - **Where the keys live:** they follow the intermediate.
   - With a file intermediate, they are Ed25519 keys in `ssh_user_ca.key` and
@@ -229,8 +230,72 @@ host certificates, revocation and the KRL) comes in the next releases.
 
   ```sh
   curl -fsS http://ca.lan/ssh/user_ca.pub > /etc/ssh/notario_user_ca.pub   # on a server
-  echo "@cert-authority *.lan $(curl -fsS http://ca.lan/ssh/host_ca.pub)" >> ~/.ssh/known_hosts
+  curl -fsS http://ca.lan/ssh/known_hosts >> /etc/ssh/ssh_known_hosts       # on a client
   ```
+
+### User certificates
+
+People get them, not API tokens: log in with `notario login --web` (or use a web session) and
+send your public key.
+
+```sh
+TOKEN=$(sed -n 's/^token = "\(.*\)"$/\1/p' ~/.config/notario/config.toml)
+jq -n --rawfile k ~/.ssh/id_ed25519.pub '{public_key: $k}' |
+  curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- \
+    https://ca.lan/api/v1/ssh/user | jq -r .certificate > ~/.ssh/id_ed25519-cert.pub
+```
+
+- **Principals (login names):** your user name, plus the **SSH principals** of every team
+  where you are an operator or admin. Administrators set them on the team
+  (`notario-server team update payments --ssh-principals deploy,www-data`, or the team page);
+  team admins can't. Global administrators follow the same rule, so a `root` login is always
+  a visible, audited team setting. Ask for fewer with `"principals": ["deploy"]`.
+- **Lifetime:** 16 hours by default; `"hours": N` up to `ssh.user_max_hours` (24).
+- **Extensions:** `ssh.user_extensions` (pty, agent, port and X11 forwarding, user rc).
+- **Key id:** `notario:<user>:<serial>`, which sshd logs with every login.
+
+### Host certificates
+
+Need the `ssh-host` scope: team operators and admins have it for the team's names, and API
+tokens get it only when it is named (`*` does not include it).
+
+```sh
+notario-server token web-hosts --team payments --scope ssh-host   # or Tokens in the web UI
+jq -n --rawfile k /etc/ssh/ssh_host_ed25519_key.pub '{public_key: $k, names: ["web1.payments.lan"]}' |
+  curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- \
+    https://ca.lan/api/v1/ssh/host | jq -r .certificate > /etc/ssh/ssh_host_ed25519_key-cert.pub
+```
+
+All names must be allowed by one team (or token). The lifetime is 30 days by default, up to
+`ssh.host_max_days` (90) and the team's maximum validity. Clients that have the
+`/ssh/known_hosts` line then trust the host without a first-use prompt.
+
+### Servers: trust users, honour revocations
+
+```text
+# /etc/ssh/sshd_config.d/notario.conf
+TrustedUserCAKeys /etc/ssh/notario_user_ca.pub
+RevokedKeys /etc/ssh/notario.krl
+HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
+# Optional: which certificate principals may log in as which account
+# AuthorizedPrincipalsFile /etc/ssh/principals/%u
+```
+
+Fetch `http://ca.lan/ssh/krl` to `/etc/ssh/notario.krl` before reloading sshd, and again
+regularly (a timer; slice 5's installer does it). sshd reads the file on every login. A
+missing or unreadable `RevokedKeys` file refuses every key.
+
+### Listing and revoking
+
+- `GET /api/v1/ssh/certs` lists what you may see: your own user certificates, and host
+  certificates for names you may read. `GET /api/v1/ssh/certs/{serial}` shows one.
+- `POST /api/v1/ssh/certs/{serial}/revoke`: your own user certificates, host certificates
+  for names you have `ssh-host` on, or anything for administrators. The KRL is rebuilt at
+  once, and hourly so that expired certificates drop out of it.
+- Audit: `ssh.user.issue`, `ssh.host.issue`, `ssh.revoke` (target `ssh:<serial>`), and
+  refusals as `access.denied` or `token.denied`. Metrics:
+  `notario_ssh_certificates_issued_total{kind}`, `notario_ssh_krl_revoked`,
+  `notario_ssh_krl_version`.
 
 ## Users and teams
 
@@ -454,6 +519,10 @@ from = "Notario <notario@example.com>"
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
 | `auth.require_mfa_for_admins` | `false` | Administrator rights need a second factor on password logins. See [Two-factor login](#two-factor-login-totp) |
+| `ssh.user_hours`, `ssh.user_max_hours` | `16`, `24` | Lifetime of SSH user certificates (default, maximum a request may ask for) |
+| `ssh.host_days`, `ssh.host_max_days` | `30`, `90` | Lifetime of SSH host certificates |
+| `ssh.user_extensions` | all five | Extensions in user certificates: `permit-pty`, `permit-agent-forwarding`, `permit-port-forwarding`, `permit-X11-forwarding`, `permit-user-rc` |
+| `ssh.host_patterns` | from `acme.allowed_suffixes` | Host patterns of the `/ssh/known_hosts` line, e.g. `["*.lan", "10.0.*"]` |
 | `auth.cli_session_hours` | `12` | Longest command-line session (`notario login --web`), 1 to 720. See [Logging in from the command line](#logging-in-from-the-command-line) |
 | `audit.retention_days` | 365 | Audit events older than this are deleted (checked daily) |
 | `audit.forward.*` | off | Send audit events to a SIEM as syslog over TLS. See [Forwarding the audit log to a SIEM](#forwarding-the-audit-log-to-a-siem) |
@@ -645,6 +714,10 @@ keys:
   name constraints are checked on the final certificate (CSR SANs and renewals included). Tokens
   created before scopes existed keep full access. Refusals are audited as `token.denied`. A team
   token is checked against its team on every call as well.
+- **SSH certificates:** only administrators grant logins other than a user's own name (team
+  SSH principals). User certificates go to people only; `*` tokens have neither SSH scope.
+  Serials are random 63-bit numbers. sshd refuses every certificate if the KRL file is
+  missing, so fetch it before pointing `RevokedKeys` at it.
 - **Command-line sessions:** the device code the CLI polls with is 32 random bytes and only
   its hash is kept; the token is handed out once and stored hashed, in the same table as web
   sessions, so it ends with them. A CLI token is never accepted as a web cookie, nor a cookie
@@ -701,6 +774,10 @@ when it is on `PATH`.
   (skipped without `softhsm2-util`).
 - The SSH CAs: public keys checked with `ssh-keygen`, sealed key files, backup, and an
   install made with `init --no-ssh` that gets its CAs from `ssh init`.
+- SSH certificates: user and host certificates read back by `ssh-keygen -L`, principals by
+  role, refusals for `*` tokens and names outside the team, the KRL, `/ssh/known_hosts`, and
+  a real `sshd` started as the test user that accepts the certificate and refuses it after
+  revocation.
 - `notario login --web` approved and denied through the web forms: what a team operator's and a
   viewer's sessions may do, the polling errors, logout, ending a session in Settings,
   disabling the user, and `require_mfa_for_admins`.

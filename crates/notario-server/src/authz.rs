@@ -40,8 +40,10 @@ impl Role {
 
     pub fn describe(self) -> &'static str {
         match self {
-            Role::Viewer => "see the team's certificates",
-            Role::Operator => "issue, renew and revoke them; read the team's audit log",
+            Role::Viewer => "see the team's certificates; SSH certificates for their own user name",
+            Role::Operator => {
+                "issue, renew and revoke them; read the team's audit log; SSH logins as the team's principals; SSH host certificates"
+            }
             Role::Admin => "operator, plus stored keys / PFX, members, team tokens and EAB keys",
         }
     }
@@ -49,9 +51,9 @@ impl Role {
     /// Scopes this role has within its team's names and profiles.
     pub fn scopes(self) -> &'static [&'static str] {
         match self {
-            Role::Viewer => &["read"],
-            Role::Operator => &["read", "issue", "revoke", "audit"],
-            Role::Admin => &["read", "issue", "revoke", "audit", "keys"],
+            Role::Viewer => &["read", "ssh-user"],
+            Role::Operator => &["read", "issue", "revoke", "audit", "ssh-user", "ssh-host"],
+            Role::Admin => &["read", "issue", "revoke", "audit", "keys", "ssh-user", "ssh-host"],
         }
     }
 }
@@ -190,7 +192,8 @@ impl Principal {
     pub fn from_token(name: &str, spec: TokenSpec, team: Option<&Team>) -> Self {
         let mut layers = vec![TokenPolicy::new(name, spec)];
         if let Some(t) = team {
-            layers.push(TokenPolicy::new(&t.name, t.spec(&["*"])));
+            // The team limits names, not scopes: `ssh-host` is named because `*` excludes it.
+            layers.push(TokenPolicy::new(&t.name, t.spec(&["*", "ssh-host"])));
         }
         Principal {
             name: name.to_string(),
@@ -444,6 +447,7 @@ pub(crate) mod tests {
             name_patterns: serde_json::to_string(names).unwrap(),
             max_days: max.map(i64::from),
             created_at: 0,
+            ssh_principals: "[]".into(),
             members: 0,
         }
     }
@@ -531,6 +535,24 @@ pub(crate) mod tests {
         assert_eq!(p.issue_max_days(), Some(30));
         assert_eq!(p.deny_action(), "access.denied");
         assert_eq!(Principal::from_acme(7, &team(2, "x", None, &["*.x.lan"], None)).issue_max_days(), None);
+    }
+
+    #[test]
+    fn ssh_scopes() {
+        let t = team(1, "payments", None, &["*.payments.lan"], None);
+        let p = Principal::from_memberships("u", false, &[member(&t, "viewer")]);
+        assert!(p.has(Scope::SshUser) && !p.has(Scope::SshHost));
+        let p = Principal::from_memberships("u", false, &[member(&t, "operator")]);
+        assert!(p.name_allowed(Scope::SshHost, "h.payments.lan") && !p.name_allowed(Scope::SshHost, "nas.lan"));
+        // `*` tokens get no SSH scopes; ssh-host must be named, and the team still limits names.
+        let star = Principal::from_token("all", spec(&["*"], None, None, None), None);
+        assert!(!star.has(Scope::SshHost) && !star.has(Scope::SshUser));
+        let host = Principal::from_token("h", spec(&["ssh-host"], None, None, None), Some(&t));
+        assert!(host.name_allowed(Scope::SshHost, "h.payments.lan") && !host.name_allowed(Scope::SshHost, "nas.lan"));
+        assert!(!host.has(Scope::Read) && !host.has(Scope::SshUser));
+        let team_star = Principal::from_token("ci", spec(&["*"], None, None, None), Some(&t));
+        assert!(!team_star.has(Scope::SshHost));
+        assert!(Principal::admin("root", Kind::Web).has(Scope::SshHost));
     }
 
     #[test]

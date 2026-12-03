@@ -45,6 +45,9 @@ notario whoami</code></pre>
       {% for sc in scopes %}
       <label class="check" data-scope><input type="checkbox" name="scope" value="{{ sc.as_str() }}" {% if form.has_scope(sc.as_str()) %}checked{% endif %}> <code>{{ sc.as_str() }}</code> <span class="muted small">{{ sc.describe() }}</span></label>
       {% endfor %}
+      {% for sc in explicit_scopes %}
+      <label class="check"><input type="checkbox" name="scope" value="{{ sc.as_str() }}" {% if form.has_scope(sc.as_str()) %}checked{% endif %}> <code>{{ sc.as_str() }}</code> <span class="muted small">{{ sc.describe() }}</span></label>
+      {% endfor %}
     </fieldset>
 
     <fieldset>

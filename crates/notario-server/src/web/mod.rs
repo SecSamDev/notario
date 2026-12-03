@@ -1079,6 +1079,7 @@ struct TokensPage {
     https_base: String,
     form: TokenForm,
     scopes: [crate::scope::Scope; 5],
+    explicit_scopes: [crate::scope::Scope; 1],
     profiles: [Profile; 3],
     any_expired: bool,
     /// `(id, name)` of the teams the user can create tokens for.
@@ -1101,6 +1102,7 @@ async fn tokens_render(
         https_base: s.cfg.https_base(),
         form,
         scopes: crate::scope::Scope::ALL,
+        explicit_scopes: crate::scope::Scope::TOKEN_EXPLICIT,
         profiles: Profile::ALL,
         teams: u.credential_team_choices(s).await?,
     }))
@@ -1135,7 +1137,7 @@ pub fn token_detail(spec: &crate::scope::TokenSpec) -> serde_json::Value {
 
 /// Check a team token against its team: it may ask for no more than the team allows.
 pub fn check_team_token(spec: &crate::scope::TokenSpec, team: &db::Team) -> Result<(), String> {
-    spec.is_subset_of(&team.spec(&["*"]), &crate::scope::Scope::ALL)
+    spec.is_subset_of(&team.spec(&["*"]), &crate::scope::Scope::TOKEN)
         .map_err(|e| format!("a token of team {} can't have that: {e}", team.name))
 }
 

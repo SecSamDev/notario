@@ -15,7 +15,11 @@ A token has scopes and optional restrictions, set when it is created (web UI →
 | `revoke` | `POST …/revoke` |
 | `keys` | `key.pem`, `POST …/pfx`, and the stored key in a renew response |
 | `audit` | `GET /audit` |
-| `*` | everything |
+| `ssh-host` | `POST /ssh/host` for the token's (and team's) names; never part of `*` |
+| `*` | everything above except `ssh-host` |
+
+SSH **user** certificates (`POST /ssh/user`) are for people, never tokens: a person logs in
+with `notario login --web` and uses that session's token.
 
 - **Names** (`nas.lan`, `*.k8s.lan` = anything below k8s.lan, `10.0.5.0/24`): every SAN of a TLS
   server certificate must match (a DNS-looking CN counts as a SAN); for client and code-signing
@@ -63,6 +67,25 @@ A token has scopes and optional restrictions, set when it is created (web UI →
 | `GET /token` | | the calling token's name, scopes, restrictions and expiry; for team tokens also `team` and `team_policy` (`profiles`, `name_patterns`, `max_days`, `summary`), which apply too |
 | `GET /endpoints?problems=true` | | TLS endpoints and what they serve (below) |
 | `GET /audit?action=&actor=&target=&outcome=&since=&until=&limit=&offset=` | | audit events, newest first |
+| `POST /ssh/user` | `{"public_key":"ssh-ed25519 AAAA…","principals":["deploy"],"hours":16}` (principals and hours optional) | `201` SSH certificate object; session tokens only |
+| `POST /ssh/host` | `{"public_key":"…","names":["web1.lan"],"days":30}` | `201` SSH certificate object; needs `ssh-host` |
+| `GET /ssh/certs?kind=user\|host&mine=true&limit=` | | SSH certificates you may see |
+| `GET /ssh/certs/{serial}` | | one SSH certificate object |
+| `POST /ssh/certs/{serial}/revoke` | | `{"revoked":true,"certificate":{…}}`; the KRL is rebuilt |
+
+### SSH certificate object
+
+```json
+{ "serial": "8213…", "kind": "user", "status": "valid", "key_id": "notario:alice:8213…",
+  "principals": ["alice", "deploy"], "key_type": "ssh-ed25519", "key_fp": "SHA256:…",
+  "ca_fp": "SHA256:…", "valid_after": "…", "valid_before": "…", "requested_by": "cli:alice",
+  "revoked_at": null, "certificate": "ssh-ed25519-cert-v01@openssh.com AAAA… notario:alice:8213…" }
+```
+
+Save `certificate` next to the private key as `<key>-cert.pub`. User principals are the user
+name plus the SSH principals of teams where the user is an operator or admin. Public, no token:
+`/ssh/user_ca.pub`, `/ssh/host_ca.pub`, `/ssh/known_hosts` (an `@cert-authority` line) and
+`/ssh/krl` (for sshd's `RevokedKeys`).
 
 ### Endpoint scan results
 

@@ -47,7 +47,13 @@ Later candidates, not scheduled:
   - The session's principal comes from `web::user_principal`, shared with web sessions, so `require_mfa_for_admins` applies to CLI sessions approved from a password-only admin login.
   - `[auth] cli_session_hours` (default 12, max 720); `notario login --web [--hours]`, `notario logout`, `notario whoami` for sessions, Settings → Command-line sessions with **End**.
   - Not done: a manual look at `/device` in a real browser (the e2e drives the forms with curl).
-- [ ] 0.5.0 SSH CA (slices 4-5: issuance + KRL route, clients and installers)
+- [x] 0.5.0 slice 4: SSH certificate issuance, revocation, `/ssh/krl` and `/ssh/known_hosts` (§3 below). Done 2026-12-03 on `feat/0.5`; full e2e 272 checks green (section 13, plus SoftHSM and lego). Decisions and changes from §3:
+  - **Admins follow the same principal rules as everyone:** user name plus the `ssh_principals` of teams where the user is operator or admin. Only global admins edit team principals (CLI `team update --ssh-principals`, team page). No principals in requests beyond that set.
+  - **User certificates are for people only** (web and CLI sessions; `ApiCaller::user_id()`). Tokens can only get `ssh-host`, named explicitly; `*` includes neither (`Scope::EXPLICIT`; `TokenPolicy::has`). Team layers name `ssh-host` next to `*`.
+  - `ssh_certs` has no `team_id`; ownership is `user_id` for user certificates and the names for host certificates. Serials are random 63-bit. The KRL is stored in `krl_state`, rebuilt on revoke and hourly (expired certificates drop out). An unknown CA fingerprint (a replaced CA) is left out with a warning.
+  - API: `POST /api/v1/ssh/user`, `POST /api/v1/ssh/host`, `GET /api/v1/ssh/certs[/{serial}]`, `POST /api/v1/ssh/certs/{serial}/revoke`. 503 (`ServiceError::Unavailable`) when the CA is not set up. `[ssh]` config: `user_hours`, `user_max_hours`, `host_days`, `host_max_days`, `user_extensions`, `host_patterns`.
+  - e2e uses the local `/usr/sbin/sshd` run as the test user on port 18222 instead of an openssh-server container (no image, no root). It checks the user certificate login, the host certificate against `@cert-authority`, and the refusal after revocation (sshd rereads `RevokedKeys` per login, no restart).
+- [ ] 0.5.0 SSH CA slice 5: `notario ssh login`/`host-cert`, `linux.sh --ssh-client/--ssh-server/--ssh-host-token`, `windows.ps1 -SshClient`, the web SSH page (list, revoke, sign a pasted key; `ssh::issue_user` takes a `Principal` + `User`, so a `WebUser` can call it), the `ssh.md` skill topic.
 - [ ] 0.6.0 code signing + TSA
 
 Notes for later slices:
@@ -56,8 +62,8 @@ Notes for later slices:
   finishes before `notify run`, the digest subject also says "1 endpoint needs attention",
   and the exact-subject grep at `e2e.sh:362` fails. Loosen that check, or wait for the scan
   before the run.
-- Slice 4: the `ssh-user` scope is "session tokens only by default": that is
-  `ApiCaller.credential` being `Credential::Session` (api/mod.rs). Its migration is `0013_ssh`.
+- Slice 5: the KRL must be fetched before sshd points at it (a missing `RevokedKeys` file refuses
+  every key). The installer's timer should keep the old file when a download fails.
 - Slice 4: `CertRequest` refuses empty principals, serial 0, commas and spaces in principals,
   and duplicate options. Issuance picks the extensions (`permit-pty` and so on) and random
   non-zero serials. Token signing must go through `spawn_blocking`, as the intermediate does.
@@ -123,7 +129,7 @@ Notes for later slices:
 
 ### 4. SIEM audit forwarding
 
-- `[audit.forward] enabled, target = "corristo.myrtana.local:6514"`, `tls = true`,
+- `[audit.forward] enabled, target = "corristo.myrtana.internal:6514"`, `tls = true`,
   `ca_file`, `format = "ecs"`.
 - Transport: RFC 5424 syslog over TLS with octet counting (RFC 5425). This is what usiemd
   accepts on 6514.

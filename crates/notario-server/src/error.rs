@@ -9,6 +9,8 @@ pub enum ServiceError {
     NotFound(String),
     Unauthorized(String),
     Forbidden(String),
+    /// Something the server needs is not set up (503).
+    Unavailable(String),
     Internal(anyhow::Error),
 }
 
@@ -18,7 +20,8 @@ impl std::fmt::Display for ServiceError {
             ServiceError::BadRequest(m)
             | ServiceError::NotFound(m)
             | ServiceError::Unauthorized(m)
-            | ServiceError::Forbidden(m) => f.write_str(m),
+            | ServiceError::Forbidden(m)
+            | ServiceError::Unavailable(m) => f.write_str(m),
             ServiceError::Internal(e) => write!(f, "internal error: {e:#}"),
         }
     }
@@ -33,6 +36,7 @@ impl ServiceError {
             ServiceError::NotFound(_) => StatusCode::NOT_FOUND,
             ServiceError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             ServiceError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ServiceError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ServiceError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

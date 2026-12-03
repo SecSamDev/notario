@@ -10,6 +10,7 @@
   <dl class="kv">
     <dt>Names</dt><dd>{{ team.patterns().join(", ") }}</dd>
     <dt>Limits</dt><dd>{{ team.summary() }}</dd>
+    <dt>SSH principals</dt><dd>{% if team.ssh_principals().is_empty() %}<span class="muted">none (members' SSH certificates name only their user name)</span>{% else %}<code>{{ team.ssh_principals().join(", ") }}</code> <span class="small muted">for operators and admins</span>{% endif %}</dd>
     <dt>Certificates</dt><dd><a href="/certs?owner={{ team.id }}">Certificates this team owns →</a></dd>
   </dl>
 </div>

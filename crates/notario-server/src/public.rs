@@ -115,6 +115,8 @@ pub fn router() -> Router<AppState> {
         .route("/crl/intermediate.pem", get(crl_pem))
         .route("/ssh/user_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::User)))
         .route("/ssh/host_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::Host)))
+        .route("/ssh/krl", get(ssh_krl))
+        .route("/ssh/known_hosts", get(ssh_known_hosts))
         .route("/install", get(install_page))
         .route("/install/linux.sh", get(linux_sh))
         .route("/install/windows.ps1", get(windows_ps1))
@@ -191,6 +193,36 @@ async fn ssh_ca_pub(State(s): State<AppState>, kind: SshCaKind) -> Response {
         )
             .into_response(),
     }
+}
+
+/// The key revocation list for sshd's `RevokedKeys` (and clients' `RevokedHostKeys`).
+async fn ssh_krl(State(s): State<AppState>) -> Response {
+    if s.ssh.user.is_none() && s.ssh.host.is_none() {
+        return (StatusCode::NOT_FOUND, "No SSH CA is set up on this server (notario-server ssh init).\n")
+            .into_response();
+    }
+    match crate::ssh::current_krl(&s).await {
+        Ok(k) => {
+            let mut r = file("application/octet-stream", "notario.krl", k.krl);
+            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("\"krl-{}\"", k.version)) {
+                r.headers_mut().insert(header::ETAG, v);
+            }
+            r
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+/// An `@cert-authority` line for `/etc/ssh/ssh_known_hosts`: clients trust host certificates
+/// from the host CA for the configured names.
+async fn ssh_known_hosts(State(s): State<AppState>) -> Response {
+    let Some(ca) = s.ssh.host.as_ref() else {
+        return (StatusCode::NOT_FOUND, "The SSH host CA is not set up on this server (notario-server ssh init).\n")
+            .into_response();
+    };
+    let patterns = s.cfg.ssh.known_hosts_patterns(&s.cfg.acme.allowed_suffixes).join(",");
+    let line = ca.public_line(&format!("notario-ssh-host-ca@{}", s.cfg.hostname));
+    file("text/plain; charset=utf-8", "ssh_known_hosts", format!("@cert-authority {patterns} {line}\n"))
 }
 
 async fn linux_sh(State(s): State<AppState>) -> Response {

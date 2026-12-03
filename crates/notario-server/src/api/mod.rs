@@ -33,9 +33,11 @@ pub fn router() -> Router<AppState> {
         .route("/endpoints", get(endpoints))
         .route("/logout", post(logout))
         .merge(device::router())
+        .merge(ssh::router())
 }
 
 mod device;
+mod ssh;
 
 /// Prefix of command-line session tokens (`notario login --web`); API tokens are
 /// `notario_<random>`.
@@ -44,7 +46,7 @@ pub const CLI_TOKEN_PREFIX: &str = "notario_cli_";
 /// What authenticated an API call.
 pub enum Credential {
     /// An API token, with its own spec (reported by whoami) and its team (team tokens only).
-    Token { spec: TokenSpec, team: Option<db::Team> },
+    Token { spec: TokenSpec, team: Option<Box<db::Team>> },
     /// A command-line session acting as a user.
     Session {
         id: i64,
@@ -81,7 +83,7 @@ impl ApiCaller {
         Origin { source: "api", requested_by, acme_account_id: None, ip: self.ip, policy: Some(&self.principal) }
     }
 
-    async fn denied(&self, s: &AppState, e: ServiceError, what: &str) -> ServiceError {
+    pub(crate) async fn denied(&self, s: &AppState, e: ServiceError, what: &str) -> ServiceError {
         self.denied_on(s, e, what, &self.name.clone()).await
     }
 
@@ -187,7 +189,7 @@ impl FromRequestParts<AppState> for ApiCaller {
                 let spec = t.spec();
                 Ok(ApiCaller {
                     principal: Principal::from_token(&name, spec.clone(), team.as_ref()),
-                    credential: Credential::Token { spec, team },
+                    credential: Credential::Token { spec, team: team.map(Box::new) },
                     name,
                     ip,
                 })

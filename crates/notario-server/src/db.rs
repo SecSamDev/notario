@@ -969,6 +969,153 @@ pub async fn use_token(db: &Db, token_hash: &str) -> Result<Option<ApiToken>> {
     Ok(t)
 }
 
+// ---------------------------------------------------------------- SSH certificates
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct SshCertRow {
+    pub serial: i64,
+    /// `user` or `host`.
+    pub kind: String,
+    pub ca_fp: String,
+    pub key_id: String,
+    /// JSON array.
+    pub principals: String,
+    pub pubkey_fp: String,
+    pub pubkey_type: String,
+    pub cert: String,
+    pub valid_after: i64,
+    pub valid_before: i64,
+    pub requested_by: String,
+    pub user_id: Option<i64>,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+    pub revoked_by: Option<String>,
+}
+
+impl SshCertRow {
+    pub fn principals_vec(&self) -> Vec<String> {
+        serde_json::from_str(&self.principals).unwrap_or_default()
+    }
+    pub fn status(&self) -> &'static str {
+        if self.revoked_at.is_some() {
+            "revoked"
+        } else if self.valid_before <= now() {
+            "expired"
+        } else {
+            "valid"
+        }
+    }
+}
+
+const SSH_COLS: &str =
+    "serial, kind, ca_fp, key_id, principals, pubkey_fp, pubkey_type, cert, valid_after, valid_before,
+     requested_by, user_id, created_at, revoked_at, revoked_by";
+
+/// Store a new SSH certificate. False when the serial is taken (pick another).
+pub async fn insert_ssh_cert(db: &Db, c: &SshCertRow) -> Result<bool> {
+    let r = sqlx::query(
+        "INSERT INTO ssh_certs (serial, kind, ca_fp, key_id, principals, pubkey_fp, pubkey_type, cert, valid_after,
+            valid_before, requested_by, user_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(serial) DO NOTHING",
+    )
+    .bind(c.serial)
+    .bind(&c.kind)
+    .bind(&c.ca_fp)
+    .bind(&c.key_id)
+    .bind(&c.principals)
+    .bind(&c.pubkey_fp)
+    .bind(&c.pubkey_type)
+    .bind(&c.cert)
+    .bind(c.valid_after)
+    .bind(c.valid_before)
+    .bind(&c.requested_by)
+    .bind(c.user_id)
+    .bind(c.created_at)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+pub async fn get_ssh_cert(db: &Db, serial: i64) -> Result<Option<SshCertRow>> {
+    Ok(sqlx::query_as::<_, SshCertRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {SSH_COLS} FROM ssh_certs WHERE serial = ?"
+    )))
+    .bind(serial)
+    .fetch_optional(db)
+    .await?)
+}
+
+/// SSH certificates, newest first; `kind` and `user_id` narrow the list.
+pub async fn list_ssh_certs(db: &Db, kind: Option<&str>, user_id: Option<i64>, limit: i64) -> Result<Vec<SshCertRow>> {
+    Ok(sqlx::query_as::<_, SshCertRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {SSH_COLS} FROM ssh_certs WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR user_id = ?2)
+         ORDER BY created_at DESC, serial DESC LIMIT ?3"
+    )))
+    .bind(kind)
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Mark a certificate revoked. False when it already was (or doesn't exist).
+pub async fn revoke_ssh_cert(db: &Db, serial: i64, by: &str) -> Result<bool> {
+    Ok(sqlx::query("UPDATE ssh_certs SET revoked_at = ?, revoked_by = ? WHERE serial = ? AND revoked_at IS NULL")
+        .bind(now())
+        .bind(by)
+        .bind(serial)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// `(CA fingerprint, serials)` of revoked certificates that have not expired yet: expired
+/// ones are refused by sshd anyway and leave the KRL.
+pub async fn revoked_ssh_for_krl(db: &Db) -> Result<Vec<(String, Vec<u64>)>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT ca_fp, serial FROM ssh_certs WHERE revoked_at IS NOT NULL AND valid_before > ? ORDER BY ca_fp, serial",
+    )
+    .bind(now())
+    .fetch_all(db)
+    .await?;
+    let mut out: Vec<(String, Vec<u64>)> = Vec::new();
+    for (fp, serial) in rows {
+        let Ok(serial) = u64::try_from(serial) else { continue };
+        match out.last_mut() {
+            Some((f, v)) if *f == fp => v.push(serial),
+            _ => out.push((fp, vec![serial])),
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct KrlState {
+    pub version: i64,
+    pub generated_at: i64,
+    pub krl: Vec<u8>,
+}
+
+pub async fn get_krl(db: &Db) -> Result<Option<KrlState>> {
+    Ok(sqlx::query_as::<_, KrlState>("SELECT version, generated_at, krl FROM krl_state WHERE id = 1")
+        .fetch_optional(db)
+        .await?)
+}
+
+pub async fn put_krl(db: &Db, k: &KrlState) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO krl_state (id, version, generated_at, krl) VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET version = excluded.version, generated_at = excluded.generated_at, krl = excluded.krl",
+    )
+    .bind(k.version)
+    .bind(k.generated_at)
+    .bind(&k.krl)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- teams
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -980,12 +1127,14 @@ pub struct Team {
     pub name_patterns: String,
     pub max_days: Option<i64>,
     pub created_at: i64,
+    /// JSON array: SSH principals for the team's operators and admins.
+    pub ssh_principals: String,
     /// Number of members (only filled by `list_teams`).
     #[sqlx(default)]
     pub members: i64,
 }
 
-const TEAM_COLS: &str = "id, name, description, profiles, name_patterns, max_days, created_at";
+const TEAM_COLS: &str = "id, name, description, profiles, name_patterns, max_days, created_at, ssh_principals";
 
 impl Team {
     /// The team's limits as a token spec with the given scopes. Unreadable patterns mean no
@@ -1001,6 +1150,11 @@ impl Team {
     }
     pub fn patterns(&self) -> Vec<String> {
         serde_json::from_str(&self.name_patterns).unwrap_or_default()
+    }
+    /// Principals the team's operators and admins get in SSH user certificates. Unreadable
+    /// means none (fail closed).
+    pub fn ssh_principals(&self) -> Vec<String> {
+        serde_json::from_str(&self.ssh_principals).unwrap_or_default()
     }
     /// Names, profiles and validity, for listings.
     pub fn summary(&self) -> String {
@@ -1066,6 +1220,42 @@ pub async fn create_team(db: &Db, name: &str, description: &str, spec: &crate::s
     Ok(r.0)
 }
 
+/// Set the team's SSH principals (already checked with [`validate_ssh_principals`]).
+pub async fn set_team_ssh_principals(db: &Db, id: i64, principals: &[String]) -> Result<()> {
+    sqlx::query("UPDATE teams SET ssh_principals = ? WHERE id = ?")
+        .bind(serde_json::to_string(principals)?)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Most SSH principals one team may grant.
+pub const MAX_TEAM_PRINCIPALS: usize = 32;
+
+/// Trim, drop empties and duplicates, and check each principal like a certificate would:
+/// 1 to 255 bytes, no spaces, commas or control characters.
+pub fn validate_ssh_principals<S: AsRef<str>>(list: &[S]) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in list.iter().flat_map(|p| p.as_ref().split(',')).map(str::trim).filter(|p| !p.is_empty()) {
+        if p.len() > notario_core::ssh::cert::MAX_NAME
+            || p.chars().any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        {
+            return Err(format!(
+                "SSH principal '{}' must be 1 to 255 characters without spaces or commas",
+                p.escape_debug()
+            ));
+        }
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    if out.len() > MAX_TEAM_PRINCIPALS {
+        return Err(format!("at most {MAX_TEAM_PRINCIPALS} SSH principals per team"));
+    }
+    Ok(out)
+}
+
 pub async fn update_team(db: &Db, id: i64, description: &str, spec: &crate::scope::TokenSpec) -> Result<()> {
     sqlx::query("UPDATE teams SET description = ?, profiles = ?, name_patterns = ?, max_days = ? WHERE id = ?")
         .bind(description)
@@ -1104,7 +1294,8 @@ pub struct Membership {
 
 pub async fn memberships(db: &Db, user_id: i64) -> Result<Vec<Membership>> {
     Ok(sqlx::query_as::<_, Membership>(
-        "SELECT t.id, t.name, t.description, t.profiles, t.name_patterns, t.max_days, t.created_at, m.role
+        "SELECT t.id, t.name, t.description, t.profiles, t.name_patterns, t.max_days, t.created_at, t.ssh_principals,
+                m.role
          FROM team_members m JOIN teams t ON t.id = m.team_id WHERE m.user_id = ? ORDER BY t.name",
     )
     .bind(user_id)
@@ -1366,6 +1557,58 @@ mod tests {
         assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "password");
         set_session_auth(&db, "t", "totp").await.unwrap();
         assert_eq!(get_session(&db, "t").await.unwrap().unwrap().auth, "totp");
+    }
+
+    fn ssh_row(serial: i64, kind: &str, ca: &str, user: Option<i64>, valid_before: i64) -> SshCertRow {
+        SshCertRow {
+            serial,
+            kind: kind.into(),
+            ca_fp: ca.into(),
+            key_id: format!("k{serial}"),
+            principals: r#"["alice"]"#.into(),
+            pubkey_fp: "SHA256:x".into(),
+            pubkey_type: "ssh-ed25519".into(),
+            cert: "c".into(),
+            valid_after: 0,
+            valid_before,
+            requested_by: "cli:alice".into(),
+            user_id: user,
+            created_at: serial,
+            revoked_at: None,
+            revoked_by: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_certs_and_krl_groups() {
+        let db = mem_db().await;
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let a = create_user(&db, "a", "h", false).await.unwrap();
+        let later = now() + 3600;
+        assert!(insert_ssh_cert(&db, &ssh_row(5, "user", "U", Some(a), later)).await.unwrap());
+        assert!(!insert_ssh_cert(&db, &ssh_row(5, "host", "H", None, later)).await.unwrap(), "serial taken");
+        for (serial, kind, ca, vb) in [(6, "user", "U", later), (7, "host", "H", later), (8, "user", "U", now() - 10)] {
+            insert_ssh_cert(&db, &ssh_row(serial, kind, ca, Some(a), vb)).await.unwrap();
+        }
+        assert_eq!(list_ssh_certs(&db, Some("user"), Some(a), 100).await.unwrap().len(), 3);
+        assert_eq!(list_ssh_certs(&db, Some("host"), None, 100).await.unwrap().len(), 1);
+        assert_eq!(get_ssh_cert(&db, 5).await.unwrap().unwrap().status(), "valid");
+        assert_eq!(get_ssh_cert(&db, 8).await.unwrap().unwrap().status(), "expired");
+        for serial in [5, 6, 7, 8] {
+            assert!(revoke_ssh_cert(&db, serial, "web:a").await.unwrap());
+        }
+        assert!(!revoke_ssh_cert(&db, 5, "web:a").await.unwrap(), "already revoked");
+        assert!(!revoke_ssh_cert(&db, 99, "web:a").await.unwrap());
+        // The expired certificate (8) is left out; the rest are grouped by CA.
+        assert_eq!(revoked_ssh_for_krl(&db).await.unwrap(), vec![("H".into(), vec![7]), ("U".into(), vec![5, 6])]);
+        assert!(get_krl(&db).await.unwrap().is_none());
+        put_krl(&db, &KrlState { version: 1, generated_at: 1, krl: vec![1] }).await.unwrap();
+        put_krl(&db, &KrlState { version: 2, generated_at: 2, krl: vec![2] }).await.unwrap();
+        assert_eq!(get_krl(&db).await.unwrap().unwrap().version, 2);
+        // Team principals.
+        assert_eq!(validate_ssh_principals(&[" deploy, root ", "deploy", ""]).unwrap(), vec!["deploy", "root"]);
+        assert!(validate_ssh_principals(&["a b"]).is_err());
+        assert!(validate_ssh_principals(&(0..33).map(|i| format!("u{i}")).collect::<Vec<_>>()).is_err());
     }
 
     #[tokio::test]

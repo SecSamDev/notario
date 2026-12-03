@@ -904,5 +904,116 @@ contains 'need a second factor' < "$W/cli-ada.txt" && [ "$(code -H "Authorizatio
 sed -i '/^\[auth\]$/,/^require_mfa_for_admins/d' "$D/config.toml"
 restart_server
 
+# 13. SSH certificates: issuance, the KRL, known_hosts, and a live sshd run as this user
+if command -v ssh-keygen >/dev/null; then
+  ME=$(id -un) K="$W/ssh"
+  mkdir -p "$K"
+  "$SRV" --data-dir "$D" team update payments --ssh-principals "deploy,$ME" | contains "SSH principals for operators and admins: deploy, $ME" \
+    && "$SRV" --data-dir "$D" team list | contains "^payments .*ssh: deploy,$ME" && ok "team SSH principals set from the CLI" || fail "team ssh principals"
+  pwlogin "$DB" bob bob-password-1234 >/dev/null
+  devlogin "$W/cli-alice3"; approve "$DA" "$UC" >/dev/null; wait $DLPID
+  devlogin "$W/cli-bob2"; approve "$DB" "$UC" >/dev/null; wait $DLPID
+  AT=(-H "Authorization: Bearer $(clitoken "$W/cli-alice3")" -H 'Content-Type: application/json')
+  BT=(-H "Authorization: Bearer $(clitoken "$W/cli-bob2")" -H 'Content-Type: application/json')
+  ssh-keygen -q -t ed25519 -N '' -C alice -f "$K/alice"
+  ssh-keygen -q -t ecdsa -N '' -C bob -f "$K/bob"
+  ssh-keygen -q -t ed25519 -N '' -f "$K/h1"
+  sshreq() { jq -n --rawfile k "$1" --argjson extra "${2:-null}" '{public_key:$k} + ($extra // {})'; }
+  [ "$(sshreq "$K/alice.pub" | code "${AT[@]}" -d @- "$U/api/v1/ssh/user")" = 201 ] && ok "ssh: a team admin's session gets a user certificate" || fail "ssh user cert: $(cat "$W/last.json")"
+  ASER=$(jq -r .serial "$W/last.json")
+  jq -r .certificate "$W/last.json" > "$K/alice-cert.pub"
+  jq -e --arg me "$ME" '.principals == ["alice","deploy",$me] and .kind == "user" and .status == "valid"
+    and ((.valid_before|fromdate) - now | . > 15.9*3600 and . < 16.1*3600)' "$W/last.json" >/dev/null \
+    && ok "ssh: principals are the user name plus the team's, valid 16 hours" || fail "ssh user cert json $(cat "$W/last.json")"
+  ssh-keygen -L -f "$K/alice-cert.pub" > "$K/alice-L.txt"
+  contains 'ssh-ed25519-cert-v01@openssh.com user certificate' < "$K/alice-L.txt" && contains "Serial: $ASER$" < "$K/alice-L.txt" \
+    && contains "Key ID: \"notario:alice:$ASER\"" < "$K/alice-L.txt" && contains "Signing CA: ED25519 $UFP" < "$K/alice-L.txt" \
+    && contains 'permit-pty' < "$K/alice-L.txt" && contains "^ *$ME$" < "$K/alice-L.txt" \
+    && ok "ssh-keygen -L reads the user certificate (serial, key id, CA, principals, extensions)" || fail "ssh-keygen -L: $(cat "$K/alice-L.txt")"
+  [ "$(sshreq "$K/bob.pub" | code "${BT[@]}" -d @- "$U/api/v1/ssh/user")" = 201 ] && jq -e '.principals == ["bob"] and .key_type == "ecdsa-sha2-nistp256"' "$W/last.json" >/dev/null \
+    && ok "ssh: a viewer gets only their own user name" || fail "ssh viewer cert $(cat "$W/last.json")"
+  BSER=$(jq -r .serial "$W/last.json")
+  [ "$(sshreq "$K/bob.pub" '{"principals":["deploy"]}' | code "${BT[@]}" -d @- "$U/api/v1/ssh/user")" = 403 ] \
+    && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=access.denied&actor=cli:bob" | jq -e 'any(.[]; .detail.request == "ssh user certificate")' >/dev/null \
+    && ok "ssh: a principal outside the user's set is refused (403, audited)" || fail "ssh: principal outside"
+  [ "$(sshreq "$K/alice.pub" '{"hours":25}' | code "${AT[@]}" -d @- "$U/api/v1/ssh/user")" = 400 ] && ok "ssh: more than ssh.user_max_hours is refused" || fail "ssh hours"
+  [ "$(jq -n '{public_key:"ssh-dss AAAA"}' | code "${AT[@]}" -d @- "$U/api/v1/ssh/user")" = 400 ] && ok "ssh: a bad public key is refused (400)" || fail "ssh bad key"
+  [ "$(sshreq "$K/alice.pub" | code "${AUTH[@]}" -d @- "$U/api/v1/ssh/user")" = 403 ] && contains 'for people' < "$W/last.json" \
+    && [ "$(sshreq "$K/h1.pub" '{"names":["h1.payments.lan"]}' | code "${AUTH[@]}" -d @- "$U/api/v1/ssh/host")" = 403 ] \
+    && ok "ssh: a '*' token gets neither user nor host certificates" || fail "ssh: * token"
+  HTOK=$("$SRV" --data-dir "$D" token web-hosts --team payments --scope ssh-host 2>/dev/null)
+  HT=(-H "Authorization: Bearer $HTOK" -H 'Content-Type: application/json')
+  [ "$(sshreq "$K/h1.pub" '{"names":["h1.payments.lan","H1.Payments.Lan."]}' | code "${HT[@]}" -d @- "$U/api/v1/ssh/host")" = 201 ] \
+    && jq -e '.principals == ["h1.payments.lan"]' "$W/last.json" >/dev/null \
+    && jq -r .certificate "$W/last.json" > "$K/h1-cert.pub" && ssh-keygen -L -f "$K/h1-cert.pub" | contains 'host certificate' \
+    && ok "ssh: a team token with ssh-host gets a host certificate for the team's names" || fail "ssh host cert $(cat "$W/last.json")"
+  HSER=$(jq -r .serial "$W/last.json")
+  [ "$(sshreq "$K/h1.pub" '{"names":["nas.lan"]}' | code "${HT[@]}" -d @- "$U/api/v1/ssh/host")" = 403 ] && ok "ssh: host names outside the team are refused" || fail "ssh host outside"
+  [ "$(sshreq "$K/h1.pub" '{"names":["h2.payments.lan"]}' | code "${AT[@]}" -d @- "$U/api/v1/ssh/host")" = 201 ] \
+    && [ "$(sshreq "$K/h1.pub" '{"names":["h2.payments.lan"]}' | code "${BT[@]}" -d @- "$U/api/v1/ssh/host")" = 403 ] \
+    && ok "ssh: team operators get host certificates, viewers don't" || fail "ssh host roles"
+  curl -fsS "http://127.0.0.1:$HTTP/ssh/known_hosts" | contains "^@cert-authority .*\*\.lan.* ssh-ed25519 " && ok "ssh: /ssh/known_hosts has the @cert-authority line" || fail "known_hosts"
+  curl -fsS "http://127.0.0.1:$HTTP/ssh/krl" -o "$K/krl" && ssh-keygen -Q -f "$K/krl" "$K/alice-cert.pub" >/dev/null && ok "ssh: /ssh/krl is a valid KRL" || fail "krl"
+  [ "$(code "${AT[@]}" "$U/api/v1/ssh/certs")" = 200 ] && jq -e --arg a "$ASER" --arg b "$BSER" 'any(.[]; .serial==$a) and all(.[]; .serial != $b)' "$W/last.json" >/dev/null \
+    && ok "ssh: people see their own user certificates, not others'" || fail "ssh list"
+  [ "$(code "${AUTH[@]}" "$U/api/v1/ssh/certs")" = 200 ] && jq -e --arg h "$HSER" 'any(.[]; .serial==$h) and all(.[]; .kind=="host")' "$W/last.json" >/dev/null \
+    && ok "ssh: tokens with read see host certificates only" || fail "ssh list token"
+  [ "$(code "${AT[@]}" -X POST "$U/api/v1/ssh/certs/$BSER/revoke")" = 404 ] && ok "ssh: another user's certificate can't be revoked (404)" || fail "ssh revoke other"
+
+  # A real sshd, run as this user on a high port: user certificate in, host certificate trusted.
+  if [ -x /usr/sbin/sshd ]; then
+    SD="$W/sshd" SPORT=18222
+    mkdir -p "$SD"
+    ssh-keygen -q -t ed25519 -N '' -f "$SD/host_key"
+    LHTOK=$("$SRV" --data-dir "$D" token local-hosts --scope ssh-host 2>/dev/null)
+    sshreq "$SD/host_key.pub" '{"names":["localhost"]}' | "${C[@]}" -H "Authorization: Bearer $LHTOK" -H 'Content-Type: application/json' -d @- "$U/api/v1/ssh/host" \
+      | jq -r .certificate > "$SD/host_key-cert.pub"
+    cp "$W/ssh_user_ca.pub" "$SD/user_ca.pub"
+    curl -fsS "http://127.0.0.1:$HTTP/ssh/krl" -o "$SD/krl"
+    echo "$ME" > "$SD/principals"
+    cat > "$SD/sshd_config" <<EOF
+Port $SPORT
+ListenAddress 127.0.0.1
+HostKey $SD/host_key
+HostCertificate $SD/host_key-cert.pub
+TrustedUserCAKeys $SD/user_ca.pub
+RevokedKeys $SD/krl
+AuthorizedPrincipalsFile $SD/principals
+AuthorizedKeysFile none
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes no
+PidFile $SD/sshd.pid
+EOF
+    /usr/sbin/sshd -f "$SD/sshd_config" -D -e > "$SD/sshd.log" 2>&1 &
+    SSHD=$!
+    trap 'kill $SPID $SSHD 2>/dev/null || true' EXIT
+    for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$SPORT) 2>/dev/null && break; sleep 0.1; done
+    printf '@cert-authority localhost %s\n' "$(cut -d' ' -f1,2 "$W/ssh_host_ca.pub")" > "$SD/known_hosts"
+    sshc() { ssh -F none -i "$K/alice" -o CertificateFile="$K/alice-cert.pub" -o IdentitiesOnly=yes -o UserKnownHostsFile="$SD/known_hosts" \
+      -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=5 -p $SPORT "$ME@localhost" echo notario-ssh-ok 2>&1; }
+    sshc | contains '^notario-ssh-ok$' && ok "live sshd: the user certificate logs in, and the client trusts the host certificate" || fail "live sshd login: $(sshc) $(tail -5 "$SD/sshd.log")"
+    [ "$(code "${AT[@]}" -X POST "$U/api/v1/ssh/certs/$ASER/revoke")" = 200 ] && jq -e '.certificate.status == "revoked"' "$W/last.json" >/dev/null \
+      && ok "ssh: the owner revokes their certificate" || fail "ssh revoke $(cat "$W/last.json")"
+    [ "$(code "${AT[@]}" -X POST "$U/api/v1/ssh/certs/$ASER/revoke")" = 400 ] && ok "ssh: revoking twice is refused" || fail "ssh revoke twice"
+    curl -fsS "http://127.0.0.1:$HTTP/ssh/krl" -o "$SD/krl"
+    { ssh-keygen -Q -f "$SD/krl" "$K/alice-cert.pub" 2>&1 || true; } | contains 'REVOKED' && ok "ssh-keygen -Q: the new KRL revokes the certificate" || fail "krl after revoke"
+    ! sshc | contains notario-ssh-ok && contains 'revoked by file' < "$SD/sshd.log" && ok "live sshd: refuses the certificate after revocation" || fail "live sshd after revoke"
+    kill $SSHD; wait $SSHD 2>/dev/null || true
+  else
+    echo "SKIP live sshd checks (no /usr/sbin/sshd)"
+  fi
+  "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=300" > "$W/audit-ssh.json"
+  jq -e --arg a "ssh:$ASER" --arg h "ssh:$HSER" 'any(.[]; .action=="ssh.user.issue" and .actor=="cli:alice" and .target==$a)
+    and any(.[]; .action=="ssh.host.issue" and .actor=="token:payments/web-hosts" and .target==$h)' "$W/audit-ssh.json" >/dev/null \
+    && ok "audit: ssh.user.issue and ssh.host.issue" || fail "audit: ssh issue events"
+  curl -fsS -H "Authorization: Bearer $(cat "$W/metrics-token")" "http://127.0.0.1:$MET/metrics" > "$W/metrics-ssh.txt"
+  awk '/^notario_ssh_certificates_issued_total\{kind="user"\}/ {ok=$2>=2} END {exit !ok}' "$W/metrics-ssh.txt" && contains '^notario_ssh_krl_version [0-9]' < "$W/metrics-ssh.txt" \
+    && ok "metrics: SSH issuance and the KRL" || fail "metrics: ssh $(grep ssh "$W/metrics-ssh.txt")"
+else
+  echo "SKIP SSH issuance checks (no ssh-keygen)"
+fi
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

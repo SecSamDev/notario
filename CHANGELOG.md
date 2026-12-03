@@ -25,7 +25,21 @@ All notable changes to this project are documented here. The format follows
   - Their public keys are served at `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. `status` shows
     their fingerprints, `backup` includes the sealed key files, and the audit log records
     `ssh.ca.create`.
-  - Issuing SSH certificates comes in a later release.
+- SSH certificate authorities, part 2: issuing and revoking.
+  - `POST /api/v1/ssh/user`: a user certificate for the caller (people only: web or
+    `notario login --web` sessions). Principals are the user name plus the new team **SSH
+    principals** for teams where the user is an operator or admin; 16 hours by default
+    (`[ssh] user_hours`, `user_max_hours`).
+  - `POST /api/v1/ssh/host`: host certificates for names one team or token allows, with the
+    new `ssh-host` scope (team operators and admins; tokens only when named, never by `*`).
+  - `GET /api/v1/ssh/certs`, `GET /api/v1/ssh/certs/{serial}`,
+    `POST /api/v1/ssh/certs/{serial}/revoke`.
+  - `/ssh/krl` (for sshd's `RevokedKeys`) and `/ssh/known_hosts` (an `@cert-authority` line),
+    over HTTP and HTTPS. The KRL is rebuilt on every revocation and hourly.
+  - Teams have SSH principals (`notario-server team create|update --ssh-principals`, or the
+    team page); only administrators set them.
+  - Audit events `ssh.user.issue`, `ssh.host.issue`, `ssh.revoke`; metrics
+    `notario_ssh_certificates_issued_total`, `notario_ssh_krl_revoked`, `notario_ssh_krl_version`.
 - `notario login --web`: log the CLI in through the browser. The CLI shows a code, you approve
   it on the new `/device` page (after the usual login: password, 2FA or single sign-on), and the
   CLI gets a session that acts as you for 12 hours (`[auth] cli_session_hours`, up to 720).

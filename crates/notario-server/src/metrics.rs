@@ -61,6 +61,11 @@ pub fn inc_by(name: &'static str, labels: &[(&'static str, &str)], n: u64) {
     *series.entry(labels).or_default() += n;
 }
 
+/// One SSH certificate signed (`kind` = user, host).
+pub fn ssh_issued(kind: &str) {
+    inc("notario_ssh_certificates_issued_total", &[("kind", kind)]);
+}
+
 /// Record one signing operation (`op` = leaf, crl).
 pub fn observe_signing(op: &str, secs: f64, ok: bool) {
     let mut r = registry();
@@ -134,6 +139,7 @@ const COUNTER_HELP: &[(&str, &str)] = &[
         "Certificates signed since start, by profile, source and kind (issue, renew).",
     ),
     ("notario_acme_errors_total", "ACME error responses by RFC 8555 error type."),
+    ("notario_ssh_certificates_issued_total", "SSH certificates signed since start, by kind (user, host)."),
     ("notario_signing_errors_total", "Failed signing operations by operation (leaf, crl)."),
     ("notario_audit_forward_sent_total", "Audit events written to the SIEM connection ([audit.forward])."),
     ("notario_audit_forward_errors_total", "Audit forwarding failures by stage (connect, tls, write, db)."),
@@ -203,6 +209,18 @@ pub async fn render(s: &AppState) -> anyhow::Result<String> {
             "nextUpdate of the current CRL (Unix time). Clients reject the CRL after it.",
             &[],
             crl.next_update,
+        );
+    }
+
+    if let Some(k) = db::get_krl(&s.db).await? {
+        let revoked: usize = db::revoked_ssh_for_krl(&s.db).await?.iter().map(|(_, v)| v.len()).sum();
+        out.gauge("notario_ssh_krl_revoked", "SSH certificates in the KRL (revoked, not expired yet).", &[], revoked);
+        out.gauge("notario_ssh_krl_version", "Version of the current SSH KRL.", &[], k.version);
+        out.gauge(
+            "notario_ssh_krl_generated_timestamp_seconds",
+            "When the current SSH KRL was made (Unix time).",
+            &[],
+            k.generated_at,
         );
     }
 
