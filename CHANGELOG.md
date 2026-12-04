@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 ### Added
 
 - Two-factor login (TOTP, RFC 6238) for local accounts. Set it up in Settings with any

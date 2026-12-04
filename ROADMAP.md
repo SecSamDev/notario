@@ -11,7 +11,7 @@ FreeIPA/Dogtag and AD CS.
   - remote code signing and a timestamp authority;
   - metrics, SIEM export and MFA for local accounts.
 
-**Order:** 0.4.0 hardening and operations, then 0.5.0 SSH CA, then 0.6.0 code signing and TSA.
+**Order:** 0.4.0 hardening and operations, then 0.5.0 SSH CA, then 0.6.0 code signing and TSA Added 2026-12-04: a post-quantum slice (PQ-1) between the 0.5.0 release and 0.6.0; see "Post-quantum" below.
 
 **Decisions:**
 
@@ -73,8 +73,10 @@ Later candidates, not scheduled:
   - **`<picture>` with `prefers-color-scheme`** in README and guides, so GitHub shows the reader's theme.
   - **`scripts/check-docs.py`:** relative links, images and GitHub heading anchors in `*.md` and `docs/`; run by e2e section 7.
   - UI items seen in the screenshots: at 1280 px the nav wraps "Docs" onto a second line; the footer shows 0.4.0 until the version bump (re-run `scripts/screenshots.sh` after bumping to 0.5.0, so the images show it).
-- [ ] Release 0.5.0 (`release` skill): bump to 0.5.0, re-run the screenshots, tag.
+- [x] **0.5.0 released 2026-12-04** (tag `v0.5.0` on `main`): TOTP, CLI login through the browser, the SSH CA, the installers' CLI and SSH setup, and the `docs/` guides with screenshots regenerated at 0.5.0. The nav wrap at 1280 px is still open (a small CSS fix).
+- [ ] PQ-1: hybrid post-quantum TLS key exchange (rustls `ring` → `aws-lc-rs`, X25519MLKEM768), the scanner reports each endpoint's key-exchange group, and `docs/post-quantum.md`. See "Post-quantum" below.
 - [ ] 0.6.0 code signing + TSA
+- [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
 Notes for later slices:
 
@@ -292,6 +294,68 @@ Notes for later slices:
   and `linux.sh --ssh-server` runs inside Debian.
 
 ---
+
+## Post-quantum (planned 2026-12-04)
+
+Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-26-4956, 2 Dec
+2026) and the joint NSA/CISA/ONCD statement.
+
+- **What the advisory says:**
+  - It is aimed at National Security Systems. It brings no new algorithms or dates.
+  - CNSA 2.0 stays ML-KEM-1024, ML-DSA-87, LMS/XMSS for firmware, AES-256 and SHA-384/512.
+  - From 1 Jan 2027, new NSS acquisitions must use it. Legacy systems are phased out by about 2030–2031.
+  - The AI-assisted lattice papers it cites break nothing in use; NSA says they are "not an
+    immediate and widespread threat".
+- **Why key exchange comes first:** recorded traffic can be decrypted later (harvest now, decrypt
+  later). A forged signature needs a quantum computer at signing time.
+- **Where Notario stands:**
+  - **Root and intermediate:** ECDSA P-384 with SHA-384 (CNSA 1.0).
+  - **Leaf certificates:** P-256 for TLS, RSA-3072 for code signing.
+  - **Key sealing:** AES-256-GCM.
+  - **SSH CA:** Ed25519 or ECDSA. OpenSSH 10 already defaults to `mlkem768x25519-sha256` key
+    exchange, and ML-DSA for SSH is still only Internet-Drafts.
+  - **Gap:** rustls uses the `ring` provider (`notario-server/src/main.rs:371` and the
+    `Cargo.toml` features), which has no ML-KEM. So the listener, CLI, scanner, SMTP and audit
+    forwarding never negotiate hybrid key exchange.
+- **ML-DSA certificates:**
+  - **Libraries:** rcgen 0.14.10 has `PKCS_ML_DSA_44/65/87` with `aws_lc_rs`. rustls ≥ 0.23.44
+    with aws-lc-rs verifies ML-DSA, and webpki 0.103 has `aws-lc-rs-unstable`.
+  - **Clients:** Chrome 150+ accepts ML-DSA in private PKI. Chrome won't put ML-DSA X.509 in its
+    public store (Merkle Tree Certificates instead). Firefox, Windows Schannel, macOS, Java and
+    appliances are unconfirmed.
+  - **Conclusion:** an ML-DSA-only hierarchy would break most clients today.
+- **PQ-1 (next after the 0.5.0 release):**
+  1. **Switch to aws-lc-rs.** Move rustls, tokio-rustls, axum-server, reqwest, lettre, rcgen and
+     webpki to `aws-lc-rs`, keeping rustls `prefer-post-quantum`, and drop `ring` unless something
+     still needs it. Costs:
+     - aws-lc-sys needs cmake, and NASM for the Windows cross-build;
+     - the Dockerfile builder stage;
+     - `deny.toml` licences;
+     - CI.
+  2. **Scanner:** record the negotiated key-exchange group per endpoint (a migration plus a column
+     on the Endpoints page), as an inventory of which services are post-quantum.
+  3. **`docs/post-quantum.md`:**
+     - what is covered;
+     - hybrid key exchange for the services using Notario certificates (nginx/OpenSSL 3.5
+       `ssl_ecdh_curve X25519MLKEM768:X25519`, Caddy/Traefik defaults, OpenSSH ≥ 10);
+     - why the CA stays ECDSA for now.
+  4. **Verification:**
+     - `openssl s_client -groups X25519MLKEM768` (OpenSSL ≥ 3.5) negotiates the hybrid group, and
+       an e2e check asserts it;
+     - classical-only clients still connect;
+     - the Docker image and the Windows CLI cross-build work;
+     - `cargo deny` is green.
+- **PQ-2 (conditional):**
+  - `notario root init --key-type ml-dsa-87` and an ML-DSA-65/87 intermediate, run alongside the
+    ECDSA hierarchy and chosen per certificate.
+  - It touches the database (two intermediates), CRLs, scanner chain checks, installers trusting
+    two roots, and fuzzing.
+  - Software keys only: PKCS#11 tokens rarely do ML-DSA.
+  - Composite certificates are out: rcgen and rustls don't support them.
+  - Wait until Firefox, Windows and OpenSSL clients are confirmed.
+- **Out of scope for now:**
+  - ML-DSA for SSH;
+  - ML-DSA for Authenticode: check Microsoft's support when 0.6.0 is planned.
 
 ## 0.6.0: code-signing service and timestamp authority
 
