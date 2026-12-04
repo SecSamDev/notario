@@ -1,0 +1,55 @@
+# Security notes
+
+- The root key is encrypted with PBKDF2-SHA256 (600k iterations) and AES-256-CBC as
+  PKCS#8, readable by OpenSSL. It is only needed to sign or revoke intermediates.
+- **The intermediate key and `master.key` live in the data dir**, mode 0600, which is 0700.
+  Anyone who can read them can issue certificates that every client trusts. Name
+  constraints (`--permit-dns`) limit the damage if they leak. With the key on a
+  [PKCS#11 token](deployment.md#keys-on-a-hardware-token-pkcs11), a copy of the data dir no longer signs. An
+  attacker on the running server still can, while the token is plugged in and the PIN is
+  readable.
+- **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
+  `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
+  `state` is single-use, expires after 10 minutes and is bound to the browser that started the
+  login. Answers from the provider are size-limited and redirects are not followed. The
+  provider's TLS certificate must chain to this CA's root, the built-in roots or `oidc.ca_file`.
+  MFA is the provider's job (Authelia: `authorization_policy: two_factor`).
+- **Web UI:** argon2 passwords, HttpOnly + Secure + SameSite cookies, and per-session CSRF
+  tokens. The API uses bearer tokens, stored hashed. Failed logins are rate limited per client
+  IP (20, then one every 15 s) and per user name (10, then one a minute); the server answers
+  `429` and audits the refusal.
+- **Users and teams:** permissions are rebuilt from the database on every request, so disabling
+  a user or changing a role takes effect at once. Certificates outside a user's teams answer
+  `404`, so they can't be probed. Refusals are audited as `access.denied`, and team members'
+  view of the audit log hides refusals about certificates outside their teams.
+- **API tokens:** give each machine its own token with only the scopes and names it needs. A
+  token restricted to `*.k8s.lan` can't see, renew, revoke or download anything else, and its
+  name constraints are checked on the final certificate (CSR SANs and renewals included). Tokens
+  created before scopes existed keep full access. Refusals are audited as `token.denied`. A team
+  token is checked against its team on every call as well.
+- **SSH certificates:** only administrators grant logins other than a user's own name (team
+  SSH principals). User certificates go to people only; `*` tokens have neither SSH scope.
+  Serials are random 63-bit numbers. sshd refuses every certificate if the KRL file is
+  missing, so fetch it before pointing `RevokedKeys` at it.
+- **Command-line sessions:** the device code the CLI polls with is 32 random bytes and only
+  its hash is kept; the token is handed out once and stored hashed, in the same table as web
+  sessions, so it ends with them. A CLI token is never accepted as a web cookie, nor a cookie
+  as an API token. At most 5 logins wait per client address (1,000 in total). The approval page
+  shows where the request came from, because a user code can be phished like a link.
+- **Endpoint scanner:** it accepts any certificate when probing (it only reports what it sees)
+  and connects only to names from issued certificates and entries an admin added.
+- **ACME:** EAB is required by default, the server checks identifiers against
+  `allowed_suffixes`, and IP identifiers must be private. Accounts registered with a team's EAB
+  key are also limited to the team's names (`rejectedIdentifier` otherwise), and their
+  certificates to the team's maximum validity. Deleting an EAB key or a team deactivates the
+  accounts registered with it. Keep `require_eab = true` when you use teams: accounts without
+  EAB are global.
+- **Notifications:** team admins can only point webhooks at `notify.webhook_allowed_hosts`, since
+  the server sends these requests from inside the network. Redirects are not followed, and
+  webhook URLs (which often hold a secret) are shown only as scheme and host in logs and the
+  audit log.
+- **Not implemented yet:**
+  - OCSP (revocation is via CRL).
+  - The tls-alpn-01 challenge.
+  - A built-in RFC 3161 timestamp server (use a public TSA when code signing).
+  - Passkeys / WebAuthn (two-factor login is TOTP).

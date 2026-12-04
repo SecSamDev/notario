@@ -68,7 +68,12 @@ Later candidates, not scheduled:
   - **windows.ps1 -SshClient:** the block in `%ProgramData%\ssh\ssh_known_hosts`; the fingerprint is computed in PowerShell and compared with `-cne` (base64 is case-sensitive).
   - **e2e section 15:** the CLI on the host, then the installer in an `ubuntu:26.04` container (`/run/sshd` created and `pam_loginuid` made optional, as Docker needs), a login as `deploy` with host-key checking through the installed known_hosts, revocation through `refresh-krl`, failed and invalid KRL downloads, renewal with SIGHUP, and the uninstall.
   - **Not tested on a real system yet:** systemd timers (the container has no systemd), and `windows.ps1 -SshClient`/`-Cli` on Windows.
-- [ ] Docs slice: `scripts/screenshots.sh` (demo server in `/dev/shm`, Playwright in Docker, light and dark), README cut down to an overview, user and admin guides in `docs/` with images. Then release 0.5.0.
+- [x] Docs slice: README cut to an overview (about 120 lines); its sections moved into `docs/` (getting started, deployment, configuration, users and teams, SSO, 2FA, notifications, monitoring, operations, security, development), plus new `docs/web-ui.md` (a tour with a screenshot per page) and `docs/cli.md`.
+  - **`scripts/screenshots.sh`:** a demo server in `/dev/shm` (ports 28080/28443, `http_url`/`https_url` set to `ca.lan`, scheduled scans off so only the 4 demo endpoints show) with made-up teams, users, certificates, endpoints (`openssl s_server` on 127.0.0.2-4), tokens and SSH certificates; then `scripts/screenshots.py` in `notario-screenshots:1.65.2` (the `mcr.microsoft.com/playwright/python:v1.65.2-noble` image ships the browsers but not the Python package, so the script builds this image once). 19 pages × light/dark → `docs/images/` (4.2 MB after optipng). The CLI's host name is set to `laptop`, and the work dir path is shown as `/var/lib/notario`.
+  - **`<picture>` with `prefers-color-scheme`** in README and guides, so GitHub shows the reader's theme.
+  - **`scripts/check-docs.py`:** relative links, images and GitHub heading anchors in `*.md` and `docs/`; run by e2e section 7.
+  - UI items seen in the screenshots: at 1280 px the nav wraps "Docs" onto a second line; the footer shows 0.4.0 until the version bump (re-run `scripts/screenshots.sh` after bumping to 0.5.0, so the images show it).
+- [ ] Release 0.5.0 (`release` skill): bump to 0.5.0, re-run the screenshots, tag.
 - [ ] 0.6.0 code signing + TSA
 
 Notes for later slices:

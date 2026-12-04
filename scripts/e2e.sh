@@ -595,6 +595,7 @@ restart_server
   && ok "audit: mfa.reset by the CLI and the web" || fail "audit: mfa.reset"
 
 # 7. docs, installers, skill
+python3 scripts/check-docs.py >"$W/check-docs.txt" && ok "repository docs: every link, image and anchor resolves" || fail "repository docs: $(cat "$W/check-docs.txt")"
 curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh" && sh -n "$W/linux.sh" && ok "linux.sh is valid sh" || fail "linux.sh is valid sh"
 grep -q "$(openssl x509 -in "$W/root/root.crt" -outform DER | sha256sum | cut -d' ' -f1)" "$W/linux.sh" && ok "linux.sh pins the root SHA-256" || fail "linux.sh pins the root SHA-256"
 curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | contains "$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)" && ok "windows.ps1 pins the root thumbprint" || fail "windows.ps1 pins the root thumbprint"

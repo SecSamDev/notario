@@ -2,7 +2,7 @@
 
 Notario is a certificate authority: a bug in it can let someone obtain certificates that your
 machines trust. It is a homelab project and has not been independently audited. Read
-[Security notes](README.md#security-notes) for what it protects, what it doesn't, and what is not
+[Security notes](docs/security.md) for what it protects, what it doesn't, and what is not
 implemented yet.
 
 ## Reporting a vulnerability

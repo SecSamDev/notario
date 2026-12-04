@@ -81,6 +81,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Documentation: the README is now an overview, and the guides are in `docs/` (getting started,
+  deployment, the web UI, the CLI, SSH, users and teams, SSO, two-factor login, notifications,
+  configuration, monitoring, operations, security, development), with screenshots of every page
+  in light and dark mode. `scripts/screenshots.sh` makes the screenshots again from a demo
+  server, and `scripts/check-docs.py` checks every link, image and anchor.
 - `notario login --server` is optional when a server is already saved, and `--token` is needed
   only without `--web`.
 
