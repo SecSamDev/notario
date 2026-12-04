@@ -61,6 +61,24 @@ All notable changes to this project are documented here. The format follows
   with `--uninstall --cli` / `-Uninstall -Cli`. The install page shows these commands and the
   `notario login --web --fingerprint …` line.
 
+- SSH setup from the installers, and host certificates from the CLI:
+  - `linux.sh --ssh-server`: sshd trusts user certificates. The script checks the pinned CA
+    fingerprint, downloads the revocation list before sshd points at it, adds a drop-in in
+    `sshd_config.d` after `sshd -t`, and refreshes the list every 15 minutes (systemd timer
+    or cron), keeping the old file when a download fails.
+  - `linux.sh --ssh-host-token T [--ssh-host-names a,b]`: host certificates for every host
+    key, `HostCertificate` lines, and a daily renewal that reloads sshd only when a
+    certificate changed.
+  - `linux.sh --ssh-client` and `windows.ps1 -SshClient`: the `@cert-authority` line in the
+    system `ssh_known_hosts`, checked against the pinned host CA fingerprint.
+  - `--uninstall` with these flags removes those pieces again.
+  - `notario ssh host-cert [--key …] [--name …] [--days N] [--renew] [--token-file F]`
+    writes `<key>-cert.pub` atomically; `--renew` replaces a certificate only when it is
+    missing, for another key or other names, or has less than a third of its lifetime left.
+  - The CLI reads `NOTARIO_CA_FILE` (a root certificate for system jobs) and
+    `NOTARIO_TOKEN_FILE`.
+  - The install page has an SSH section with these commands.
+
 ### Changed
 
 - `notario login --server` is optional when a server is already saved, and `--token` is needed

@@ -1,7 +1,9 @@
-//! `notario ssh`: SSH certificates for the logged-in user (`notario login --web`).
+//! `notario ssh`: SSH certificates for the logged-in user (`notario login --web`), and host
+//! certificates for this machine's sshd (`host-cert`).
 
 use crate::client::{self, Api, CLI_TOKEN_PREFIX};
 use anyhow::{Context, Result, bail};
+use notario_core::ssh::{CertKind, ParsedCert, SshPublicKey, cert};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -203,9 +205,192 @@ pub fn revoke(serial: &str) -> Result<()> {
     Ok(())
 }
 
+/// The host keys `host-cert` certifies when no `--key` is given (those that exist).
+pub const HOST_KEYS: [&str; 3] =
+    ["/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_ecdsa_key.pub", "/etc/ssh/ssh_host_rsa_key.pub"];
+
+/// Whether a host certificate on disk must be replaced.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Renewal {
+    Keep,
+    Renew(&'static str),
+}
+
+/// Renew when the certificate is missing, is for another key or other names, or has less than
+/// a third of its lifetime left. Names compare without case (DNS names).
+pub fn needs_renewal(existing: Option<&ParsedCert>, names: &[String], key_blob: &[u8], now: u64) -> Renewal {
+    let Some(c) = existing else { return Renewal::Renew("no certificate yet") };
+    if c.kind != CertKind::Host {
+        return Renewal::Renew("it is not a host certificate");
+    }
+    if c.key.blob() != key_blob {
+        return Renewal::Renew("it certifies another key");
+    }
+    let norm = |v: &[String]| {
+        let mut v: Vec<String> = v.iter().map(|n| n.to_ascii_lowercase()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if norm(&c.principals) != norm(names) {
+        return Renewal::Renew("the names changed");
+    }
+    if now >= c.valid_before {
+        return Renewal::Renew("it has expired");
+    }
+    let lifetime = c.valid_before.saturating_sub(c.valid_after);
+    if (c.valid_before - now).saturating_mul(3) < lifetime {
+        return Renewal::Renew("less than a third of its lifetime is left");
+    }
+    Renewal::Keep
+}
+
+pub struct HostCertArgs {
+    pub keys: Vec<PathBuf>,
+    pub names: Vec<String>,
+    pub days: Option<u32>,
+    pub renew: bool,
+    pub token_file: Option<PathBuf>,
+}
+
+fn read_bounded(path: &Path, max: u64, what: &str) -> Result<String> {
+    let len = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?.len();
+    if len > max {
+        bail!("{} is too large to be {what}", path.display());
+    }
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Write `content` to `path` through a temporary file in the same directory, so sshd never
+/// reads half a certificate.
+fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let tmp = PathBuf::from(format!("{}.notario-tmp", path.to_string_lossy()));
+    std::fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
+/// Get (or with `--renew`, renew when needed) host certificates for this machine's host keys.
+pub fn host_cert(a: HostCertArgs) -> Result<()> {
+    let keys: Vec<PathBuf> = if a.keys.is_empty() {
+        let found: Vec<PathBuf> = HOST_KEYS.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
+        if found.is_empty() {
+            bail!("no host keys found in /etc/ssh: pass --key /path/to/ssh_host_…_key.pub");
+        }
+        found
+    } else {
+        a.keys
+    };
+    let mut api: Option<Api> = None;
+    let mut written = 0;
+    let now = client::now().max(0) as u64;
+    for k in keys {
+        let (private, pub_path) = key_paths(&k);
+        let key = SshPublicKey::parse_line(&read_bounded(&pub_path, MAX_PUBKEY, "a public key")?)
+            .with_context(|| format!("reading {}", pub_path.display()))?;
+        let cert_file = cert_path(&private);
+        let existing = if cert_file.exists() {
+            match read_bounded(&cert_file, cert::MAX_CERT_LEN as u64, "a certificate").map(|s| cert::parse_line(&s)) {
+                Ok(Ok(c)) => Some(c),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let names = match (&a.names[..], &existing) {
+            ([], Some(c)) if a.renew => c.principals.clone(),
+            ([], _) => bail!("pass --name for the names clients use to reach this host (repeat for several)"),
+            (n, _) => n.to_vec(),
+        };
+        if a.renew {
+            match needs_renewal(existing.as_ref(), &names, key.blob(), now) {
+                Renewal::Keep => {
+                    let until = existing.as_ref().map_or(0, |c| c.valid_before.min(i64::MAX as u64) as i64);
+                    println!("{}: still valid until {}", cert_file.display(), client::fmt_time(until));
+                    continue;
+                }
+                Renewal::Renew(why) => println!("{}: renewing ({why})", cert_file.display()),
+            }
+        }
+        if api.is_none() {
+            api = Some(match &a.token_file {
+                Some(f) => {
+                    let server = client::load_config()
+                        .server
+                        .context("no server configured: set NOTARIO_URL or run `notario login --server …`")?;
+                    Api::new(&server, &client::read_token_file(f)?)?
+                }
+                None => Api::from_config()?,
+            });
+        }
+        let v: Value = api
+            .as_ref()
+            .expect("set above")
+            .post("/ssh/host", &json!({ "public_key": key.to_line(), "names": names, "days": a.days }))?
+            .json()?;
+        let line = v["certificate"].as_str().context("server sent no certificate")?;
+        write_atomic(&cert_file, &format!("{line}\n"))?;
+        written += 1;
+        println!(
+            "{}: issued serial {} for {} until {}",
+            cert_file.display(),
+            v["serial"].as_str().unwrap_or("?"),
+            names.join(", "),
+            v["valid_before"].as_str().unwrap_or("?")
+        );
+    }
+    // Only for people at a terminal: the installer and the renewal job reload sshd themselves.
+    if written > 0 && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        eprintln!(
+            "Point sshd at the certificate (HostCertificate <file> in sshd_config) and reload it \
+             (systemctl reload ssh) so it serves the new certificate."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(kind: CertKind, names: &[&str], after: u64, before: u64) -> ParsedCert {
+        ParsedCert {
+            key: SshPublicKey::parse_line(KEY).unwrap(),
+            serial: 9,
+            kind,
+            key_id: "h".into(),
+            principals: names.iter().map(|s| s.to_string()).collect(),
+            valid_after: after,
+            valid_before: before,
+            ca_key: vec![1],
+        }
+    }
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIL59ILn27m056bpaaU7q8nAoGpW0EI4KBn+RNTfY8qQf";
+    const OTHER: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPsdx2NHQB2EEOYw0wXLmBQBhN2O1xxmNnF8fP1ABr4a";
+
+    #[test]
+    fn renewal() {
+        let key = SshPublicKey::parse_line(KEY).unwrap();
+        let names = vec!["web1.lan".to_string(), "10.0.0.5".to_string()];
+        let c = parsed(CertKind::Host, &["10.0.0.5", "WEB1.lan"], 1000, 4000);
+        // Fresh, names in another order and case: keep.
+        assert_eq!(needs_renewal(Some(&c), &names, key.blob(), 1500), Renewal::Keep);
+        assert_eq!(needs_renewal(Some(&c), &names, key.blob(), 2999), Renewal::Keep);
+        assert!(matches!(needs_renewal(Some(&c), &names, key.blob(), 3001), Renewal::Renew(_)));
+        assert!(matches!(needs_renewal(Some(&c), &names, key.blob(), 4000), Renewal::Renew(_)));
+        assert!(matches!(needs_renewal(None, &names, key.blob(), 1500), Renewal::Renew(_)));
+        let other = SshPublicKey::parse_line(OTHER).unwrap();
+        assert!(matches!(needs_renewal(Some(&c), &names, other.blob(), 1500), Renewal::Renew(_)));
+        assert!(matches!(needs_renewal(Some(&c), &names[..1], key.blob(), 1500), Renewal::Renew(_)));
+        let user = parsed(CertKind::User, &["10.0.0.5", "web1.lan"], 1000, 4000);
+        assert!(matches!(needs_renewal(Some(&user), &names, key.blob(), 1500), Renewal::Renew(_)));
+    }
 
     #[test]
     fn sessions() {

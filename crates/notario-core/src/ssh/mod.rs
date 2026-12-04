@@ -11,6 +11,6 @@ pub mod pubkey;
 mod wire;
 
 pub use ca::{SshCaKey, generate_ed25519};
-pub use cert::{CertKind, CertRequest, SshCertificate};
+pub use cert::{CertKind, CertRequest, ParsedCert, SshCertificate};
 pub use krl::{CaSection, Krl};
 pub use pubkey::{SshKeyType, SshPublicKey};

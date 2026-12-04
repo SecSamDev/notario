@@ -117,40 +117,7 @@ impl SshPublicKey {
         let type_name = r.str().map_err(|_| err("not an SSH public key"))?;
         let kind = SshKeyType::from_name(type_name).ok_or_else(|| unsupported(type_name))?;
         let fields_at = blob.len() - r.remaining();
-        match kind {
-            SshKeyType::Ed25519 | SshKeyType::SkEd25519 => {
-                if r.string()?.len() != 32 {
-                    return Err(err("Ed25519 public key must be 32 bytes"));
-                }
-            }
-            SshKeyType::EcdsaP256 | SshKeyType::EcdsaP384 | SshKeyType::SkEcdsaP256 => {
-                let (curve, len) = if kind == SshKeyType::EcdsaP384 { ("nistp384", 97) } else { ("nistp256", 65) };
-                if r.str()? != curve {
-                    return Err(err(format!("{type_name} key must use curve {curve}")));
-                }
-                let q = r.string()?;
-                if q.len() != len || q[0] != 0x04 {
-                    return Err(err("ECDSA public key must be an uncompressed point"));
-                }
-            }
-            SshKeyType::Rsa => {
-                let e = r.positive_mpint()?;
-                let n = r.positive_mpint()?;
-                if e.len() > 8 || e.last().is_none_or(|b| b & 1 == 0) || (e.len() == 1 && e[0] < 3) {
-                    return Err(err("RSA public exponent is invalid"));
-                }
-                let bits = n.len() * 8 - n[0].leading_zeros() as usize;
-                if !(2048..=16384).contains(&bits) {
-                    return Err(err(format!("RSA key has {bits} bits; 2048 to 16384 are accepted")));
-                }
-            }
-        }
-        if matches!(kind, SshKeyType::SkEd25519 | SshKeyType::SkEcdsaP256) {
-            let app = r.string()?;
-            if app.is_empty() || app.len() > MAX_APPLICATION {
-                return Err(err("security key application is empty or too long"));
-            }
-        }
+        read_fields(kind, &mut r)?;
         r.finish()?;
         Ok(SshPublicKey { kind, blob: blob.to_vec(), fields_at, comment: String::new() })
     }
@@ -192,6 +159,46 @@ impl SshPublicKey {
         }
         s
     }
+}
+
+/// Read and check the type-specific fields of a `kind` key (everything after the type name).
+pub(crate) fn read_fields(kind: SshKeyType, r: &mut Reader) -> Result<()> {
+    let type_name = kind.name();
+    match kind {
+        SshKeyType::Ed25519 | SshKeyType::SkEd25519 => {
+            if r.string()?.len() != 32 {
+                return Err(err("Ed25519 public key must be 32 bytes"));
+            }
+        }
+        SshKeyType::EcdsaP256 | SshKeyType::EcdsaP384 | SshKeyType::SkEcdsaP256 => {
+            let (curve, len) = if kind == SshKeyType::EcdsaP384 { ("nistp384", 97) } else { ("nistp256", 65) };
+            if r.str()? != curve {
+                return Err(err(format!("{type_name} key must use curve {curve}")));
+            }
+            let q = r.string()?;
+            if q.len() != len || q[0] != 0x04 {
+                return Err(err("ECDSA public key must be an uncompressed point"));
+            }
+        }
+        SshKeyType::Rsa => {
+            let e = r.positive_mpint()?;
+            let n = r.positive_mpint()?;
+            if e.len() > 8 || e.last().is_none_or(|b| b & 1 == 0) || (e.len() == 1 && e[0] < 3) {
+                return Err(err("RSA public exponent is invalid"));
+            }
+            let bits = n.len() * 8 - n[0].leading_zeros() as usize;
+            if !(2048..=16384).contains(&bits) {
+                return Err(err(format!("RSA key has {bits} bits; 2048 to 16384 are accepted")));
+            }
+        }
+    }
+    if matches!(kind, SshKeyType::SkEd25519 | SshKeyType::SkEcdsaP256) {
+        let app = r.string()?;
+        if app.is_empty() || app.len() > MAX_APPLICATION {
+            return Err(err("security key application is empty or too long"));
+        }
+    }
+    Ok(())
 }
 
 /// `SHA256:<base64 without padding>` of a key blob.

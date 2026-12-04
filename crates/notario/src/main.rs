@@ -248,6 +248,29 @@ enum SshCmd {
     },
     /// Revoke an SSH certificate.
     Revoke { serial: String },
+    /// Get host certificates for this machine's sshd host keys (needs the `ssh-host` scope for
+    /// the names), written as <key>-cert.pub next to each key.
+    HostCert {
+        /// Host public key (default: every /etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key.pub). Repeat
+        /// for several.
+        #[arg(long = "key")]
+        keys: Vec<PathBuf>,
+        /// Name clients use to reach this host. Repeat for several. With --renew, defaults to the
+        /// names in the current certificate.
+        #[arg(long = "name")]
+        names: Vec<String>,
+        /// Days the certificate lasts (default and maximum set by the server).
+        #[arg(long)]
+        days: Option<u32>,
+        /// Only replace a certificate that is missing, for another key or names, or has less than
+        /// a third of its lifetime left.
+        #[arg(long)]
+        renew: bool,
+        /// Read the API token from this file instead of the saved login (NOTARIO_TOKEN_FILE
+        /// does the same for every command).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -317,6 +340,9 @@ fn main() -> Result<()> {
             }
             SshCmd::List { kind, all, json } => ssh::list(kind, all, json),
             SshCmd::Revoke { serial } => ssh::revoke(&serial),
+            SshCmd::HostCert { keys, names, days, renew, token_file } => {
+                ssh::host_cert(ssh::HostCertArgs { keys, names, days, renew, token_file })
+            }
         },
         Cmd::Trust { cmd } => match cmd {
             TrustCmd::Install { server, fingerprint } => trust::install(server, fingerprint),

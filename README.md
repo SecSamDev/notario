@@ -213,8 +213,10 @@ pin_file = "/etc/notario/pkcs11-pin"     # or NOTARIO_PKCS11_PIN, NOTARIO_PKCS11
 Notario 0.5 adds two SSH CAs: a **user CA** that servers trust for logins (`TrustedUserCAKeys`)
 and a **host CA** that clients trust for server keys (`@cert-authority` in `known_hosts`).
 Notario issues user and host certificates, revokes them and publishes a key revocation list
-(KRL). People use `notario ssh login` or the **SSH** page in the web UI; hosts use the API
-(the installer flags come in the next release).
+(KRL). People use `notario ssh login` or the **SSH** page in the web UI. Servers and clients
+are set up with the installer's `--ssh-server`, `--ssh-host-token` and `--ssh-client` flags
+(see [Servers](#servers-trust-users-honour-revocations)), and hosts renew their certificates
+with `notario ssh host-cert --renew`.
 
 - **Where the keys live:** they follow the intermediate.
   - With a file intermediate, they are Ed25519 keys in `ssh_user_ca.key` and
@@ -238,11 +240,6 @@ Notario issues user and host certificates, revokes them and publishes a key revo
   included, is left alone.
 - **Public keys:** `http://<ca>/ssh/user_ca.pub` and `/ssh/host_ca.pub` (also over HTTPS).
   `notario-server status` prints their fingerprints.
-
-  ```sh
-  curl -fsS http://ca.lan/ssh/user_ca.pub > /etc/ssh/notario_user_ca.pub   # on a server
-  curl -fsS http://ca.lan/ssh/known_hosts >> /etc/ssh/ssh_known_hosts       # on a client
-  ```
 
 ### User certificates
 
@@ -280,16 +277,49 @@ tokens get it only when it is named (`*` does not include it).
 
 ```sh
 notario-server token web-hosts --team payments --scope ssh-host   # or Tokens in the web UI
-jq -n --rawfile k /etc/ssh/ssh_host_ed25519_key.pub '{public_key: $k, names: ["web1.payments.lan"]}' |
-  curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- \
-    https://ca.lan/api/v1/ssh/host | jq -r .certificate > /etc/ssh/ssh_host_ed25519_key-cert.pub
+# on the host: certificates, HostCertificate drop-in, daily renewal (timer notario-host-cert)
+curl -fsSL http://ca.lan/install/linux.sh | sudo sh -s -- --ssh-host-token notario_… --ssh-host-names web1.payments.lan
+# or just the CLI, for any key:
+NOTARIO_URL=https://ca.lan NOTARIO_TOKEN_FILE=/etc/notario/host-token \
+  notario ssh host-cert --name web1.payments.lan            # every /etc/ssh/ssh_host_*_key.pub
+notario ssh host-cert --renew                               # only when a third of the lifetime is left
 ```
+
+- `host-cert` writes `<key>-cert.pub` next to each key, atomically. With `--renew` it keeps
+  a certificate unless it is missing, for another key or other names, or has less than a third
+  of its lifetime left; the names default to the current certificate's.
+- `NOTARIO_CA_FILE` points the CLI at the root certificate for system jobs that never ran
+  `notario login`; `NOTARIO_TOKEN_FILE` (or `--token-file`) keeps the token out of the
+  process list.
+- The installer stores the token in `/etc/notario/host-token` (0600) for the renewals: use a
+  team token with only `ssh-host` and an expiry. It is visible in the process list while the
+  installer runs.
 
 All names must be allowed by one team (or token). The lifetime is 30 days by default, up to
 `ssh.host_max_days` (90) and the team's maximum validity. Clients that have the
 `/ssh/known_hosts` line then trust the host without a first-use prompt.
 
 ### Servers: trust users, honour revocations
+
+```sh
+curl -fsSL http://ca.lan/install/linux.sh | sudo sh -s -- --ssh-server   # add --ssh-host-token … for host certificates
+curl -fsSL http://ca.lan/install/linux.sh | sudo sh -s -- --ssh-client   # clients: /etc/ssh/ssh_known_hosts
+& ([scriptblock]::Create((irm http://ca.lan/install/windows.ps1))) -SshClient   # Windows clients
+```
+
+`--ssh-server`:
+
+- checks the user CA against the fingerprint pinned in the script;
+- downloads the KRL **before** writing `/etc/ssh/sshd_config.d/50-notario-users.conf`;
+- runs `sshd -t` (and removes the drop-in again if it fails), checks with `sshd -T` that no
+  earlier setting wins, and reloads sshd;
+- refreshes the KRL every 15 minutes (systemd timer `notario-krl`, else `/etc/cron.d`). A
+  failed download or an invalid file keeps the old KRL.
+
+sshd_config must include `sshd_config.d/*.conf` (the default on current Debian, Ubuntu and
+Fedora); the script never edits it. `--uninstall --ssh-server` removes every sshd piece, the
+drop-ins first, and leaves `authorized_keys` alone; `--uninstall --ssh-client` removes the
+`known_hosts` block. Without the installer:
 
 ```text
 # /etc/ssh/sshd_config.d/notario.conf
@@ -301,8 +331,8 @@ HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub
 ```
 
 Fetch `http://ca.lan/ssh/krl` to `/etc/ssh/notario.krl` before reloading sshd, and again
-regularly (a timer; slice 5's installer does it). sshd reads the file on every login. A
-missing or unreadable `RevokedKeys` file refuses every key.
+regularly. sshd reads the file on every login. A missing or unreadable `RevokedKeys` file
+refuses every key.
 
 ### Listing and revoking
 
@@ -785,7 +815,10 @@ when it is on `PATH`.
   audit log, disabling users, the last-admin rule and login rate limiting.
 - Notifications to a local webhook catcher and SMTP sink: dedupe, retry after a failure, and
   the SSRF guard.
-- `linux.sh` inside a Debian container, with and without `--cli`.
+- `linux.sh` inside a Debian container, with and without `--cli`, and its SSH flags inside an
+  Ubuntu container: sshd drop-ins, a certificate login with host-key checking, the KRL refresh
+  (including failed downloads), host-certificate renewal and the uninstall.
+- `notario ssh host-cert` with a token file, `--renew`, and team sessions.
 - lego issuing, renewing and revoking over ACME, and with a team EAB key (team names only,
   validity capped, account deactivated when the key is deleted).
 - A second server whose intermediate key is on a SoftHSM2 token: init, import, its own HTTPS

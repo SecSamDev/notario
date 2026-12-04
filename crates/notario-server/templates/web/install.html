@@ -27,6 +27,24 @@
 <pre><code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Cli</code></pre>
 <p class="small">Remove: <code>&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall</code> (add <code>-Cli</code> to remove the CLI too)</p>
 
+<h2 id="ssh">SSH certificates</h2>
+{% if v.ssh_user_fp.starts_with("SHA256:") && v.ssh_host_fp.starts_with("SHA256:") %}
+<p class="small muted">The installers pin the SSH CAs like the root: user CA <code>{{ v.ssh_user_fp }}</code>, host CA <code>{{ v.ssh_host_fp }}</code>. Combine the flags below in one run, and with <code>--cli</code>. <a href="/docs/ssh">How SSH certificates work</a>.</p>
+<h3>Servers: accept user certificates</h3>
+<pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-server</code></pre>
+<p class="small">Adds <code>/etc/ssh/sshd_config.d/50-notario-users.conf</code> (<code>TrustedUserCAKeys</code>, <code>RevokedKeys</code>) after checking it with <code>sshd -t</code>, and refreshes the revocation list every 15 minutes. People then log in as the principals in their certificate; existing keys keep working.</p>
+<h3>Servers: host certificates</h3>
+<pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-host-token notario_… --ssh-host-names web1.lan,10.0.0.5</code></pre>
+<p class="small">Needs a token with the <code>ssh-host</code> scope for those names. It stays on the server (<code>/etc/notario/host-token</code>) to renew the certificates every day once a third of their lifetime is left, so use a team token with only that scope and an expiry. The token is visible to other users of the machine while the installer runs.</p>
+<h3>Clients: trust host certificates</h3>
+<pre><code>curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-client
+&amp; ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -SshClient</code></pre>
+<p class="small">Adds the <code>@cert-authority</code> line to the system <code>ssh_known_hosts</code>: no more "unknown host key" prompts for servers with a notario host certificate.</p>
+<p class="small">Remove: add the same flag to <code>--uninstall</code> / <code>-Uninstall</code> (<code>--ssh-server</code> removes everything sshd-related).</p>
+{% else %}
+<p class="small muted">The SSH certificate authorities are not set up on this server (<code>notario-server ssh init</code>).</p>
+{% endif %}
+
 <h2>Manual downloads</h2>
 <div class="card actions">
   <a class="btn secondary" href="/ca/root.crt">root.crt (PEM)</a>

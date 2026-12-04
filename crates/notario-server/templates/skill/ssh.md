@@ -34,6 +34,24 @@ ssh -i ~/.ssh/notario_ed25519 deploy@web1.lan
 ## Server setup (trust the user CA)
 
 ```sh
+curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-server
+```
+
+The installer checks the CA against the pinned fingerprint, downloads the revocation list (KRL)
+**before** pointing sshd at it, writes `/etc/ssh/sshd_config.d/50-notario-users.conf`, checks it
+with `sshd -t` (and removes it again if that fails), reloads sshd, and refreshes the KRL every
+15 minutes (systemd timer `notario-krl`, else `/etc/cron.d`). A failed download keeps the old
+KRL. `--uninstall --ssh-server` removes all of it.
+
+- The login name must be one of the certificate's principals. To map principals to accounts
+  differently, use `AuthorizedPrincipalsFile /etc/ssh/principals/%u`.
+- Existing `authorized_keys` keep working; nothing is removed.
+- sshd_config needs `Include /etc/ssh/sshd_config.d/*.conf` (the default on current Debian,
+  Ubuntu and Fedora); the script never edits sshd_config itself.
+
+Without the installer:
+
+```sh
 curl -fsS {{ v.http_base }}/ssh/user_ca.pub -o /etc/ssh/notario_user_ca.pub
 curl -fsS {{ v.http_base }}/ssh/krl -o /etc/ssh/notario.krl        # BEFORE sshd points at it
 cat > /etc/ssh/sshd_config.d/notario.conf <<'CONF'
@@ -43,11 +61,8 @@ CONF
 sshd -t && systemctl reload ssh     # or sshd
 ```
 
-- A missing or unreadable `RevokedKeys` file makes sshd refuse **every** key. Fetch it first,
-  and refresh it regularly (a timer, hourly); keep the old file when a download fails.
-- The login name must be one of the certificate's principals. To map principals to accounts
-  differently, use `AuthorizedPrincipalsFile /etc/ssh/principals/%u`.
-- Existing `authorized_keys` keep working; nothing is removed.
+A missing or unreadable `RevokedKeys` file makes sshd refuse **every** key: fetch it first, and
+refresh it regularly, keeping the old file when a download fails.
 
 ## Host certificates (servers prove who they are)
 
@@ -55,17 +70,34 @@ Needs the `ssh-host` scope: team operators and admins have it for the team's nam
 only when it is named (`--scope ssh-host`; `*` does not include it). Valid {{ v.ssh_host_days }} days by default.
 
 ```sh
-jq -n --rawfile k /etc/ssh/ssh_host_ed25519_key.pub '{public_key: $k, names: ["web1.lan"]}' |
-  curl -fsS -H "Authorization: Bearer $NOTARIO_TOKEN" -H 'Content-Type: application/json' -d @- \
-    {{ v.https_base }}/api/v1/ssh/host | jq -r .certificate > /etc/ssh/ssh_host_ed25519_key-cert.pub
-echo 'HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub' >> /etc/ssh/sshd_config.d/notario.conf
+curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-host-token notario_… --ssh-host-names web1.lan,10.0.0.5
 ```
 
-Every name must be allowed by one team or token. Clients then trust it with:
+This installs the CLI, certifies every `/etc/ssh/ssh_host_*_key.pub`, adds `HostCertificate`
+lines in `/etc/ssh/sshd_config.d/50-notario-host.conf` and renews daily once a third of the
+lifetime is left (timer `notario-host-cert`), reloading sshd only when a certificate changed.
+The token stays in `/etc/notario/host-token` (0600): create a team token with only `ssh-host`
+and an expiry for it. While the installer runs, the token is visible in the process list.
+
+With the CLI (any machine, any key):
 
 ```sh
-curl -fsS {{ v.http_base }}/ssh/known_hosts >> /etc/ssh/ssh_known_hosts   # or ~/.ssh/known_hosts
+NOTARIO_TOKEN_FILE=/etc/notario/host-token NOTARIO_URL={{ v.https_base }} \
+  notario ssh host-cert --name web1.lan --name 10.0.0.5     # writes /etc/ssh/ssh_host_*_key-cert.pub
+notario ssh host-cert --renew                               # only when needed; keeps the names
 ```
+
+`NOTARIO_CA_FILE` points the CLI at the root certificate when the user has not run `notario
+login` (system jobs). Every name must be allowed by one team or token.
+
+## Clients: trust host certificates
+
+```sh
+curl -fsSL {{ v.http_base }}/install/linux.sh | sudo sh -s -- --ssh-client          # /etc/ssh/ssh_known_hosts
+& ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -SshClient    # %ProgramData%\ssh\ssh_known_hosts
+```
+
+Or by hand: `curl -fsS {{ v.http_base }}/ssh/known_hosts >> ~/.ssh/known_hosts`.
 
 ## Revoke
 

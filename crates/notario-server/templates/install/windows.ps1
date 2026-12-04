@@ -3,17 +3,22 @@
 #
 #   irm {{ v.http_base }}/install/windows.ps1 | iex                                       # trust the root CA
 #   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Cli         # ... and install notario
-#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall   # add -Cli to remove it too
+#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -SshClient   # ... and trust SSH host certificates
+#   & ([scriptblock]::Create((irm {{ v.http_base }}/install/windows.ps1))) -Uninstall   # add -Cli / -SshClient to remove those too
 #
 # Root CA:  {{ v.root_name }}
 # SHA-1 thumbprint: {{ v.root_sha1 }}
-param([switch]$Uninstall, [switch]$Cli)
+# SSH host CA: {{ v.ssh_host_fp }}
+param([switch]$Uninstall, [switch]$Cli, [switch]$SshClient)
 
 $ErrorActionPreference = 'Stop'
 $CaUrl = '{{ v.http_base }}'
 $HttpsUrl = '{{ v.https_base }}'
 $RootSha256 = '{{ v.root_sha256_plain }}'
 $CliDir = Join-Path $env:ProgramFiles 'notario'
+$SshHostFp = '{{ v.ssh_host_fp }}'
+# The global known_hosts file of the OpenSSH client that ships with Windows.
+$KnownHosts = Join-Path $env:ProgramData 'ssh\ssh_known_hosts'
 $RootThumbprint = '{{ v.root_sha1 }}'
 $IntermediateThumbprint = '{{ v.intermediate_sha1 }}'
 
@@ -65,7 +70,40 @@ function Install-Cli([string]$Tmp) {
     Write-Host "  notario login --server $HttpsUrl --web --fingerprint $RootSha256"
 }
 
+function Remove-KnownHostsBlock {
+    if (-not (Test-Path $KnownHosts)) { return }
+    $keep = New-Object System.Collections.Generic.List[string]
+    $skip = $false
+    foreach ($l in [IO.File]::ReadAllLines($KnownHosts)) {
+        if ($l -eq '# BEGIN notario') { $skip = $true; continue }
+        if ($l -eq '# END notario') { $skip = $false; continue }
+        if (-not $skip) { $keep.Add($l) }
+    }
+    [IO.File]::WriteAllLines($KnownHosts, $keep)
+}
+
+function Install-SshClient {
+    if ($SshHostFp -like '*not set up*') { throw 'The server has no SSH host CA yet (notario-server ssh init).' }
+    Write-Host 'Downloading the SSH host CA (known_hosts line)'
+    $text = (Invoke-WebRequest -UseBasicParsing -Uri "$HttpsUrl/ssh/known_hosts").Content
+    if ($text -is [byte[]]) { $text = [Text.Encoding]::UTF8.GetString($text) }
+    $line = $text -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -like '@cert-authority *' } | Select-Object -First 1
+    if (-not $line) { throw 'The server sent no @cert-authority line.' }
+    $f = $line -split '\s+'
+    $sha = [Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($f[3]))
+    $fp = 'SHA256:' + [Convert]::ToBase64String($sha).TrimEnd('=')
+    # Base64 is case-sensitive: -cne, not -ne.
+    if ($fp -cne $SshHostFp) { throw "SSH host CA fingerprint mismatch: got $fp, expected $SshHostFp. NOT installing." }
+    New-Item -ItemType Directory -Force -Path (Split-Path $KnownHosts) | Out-Null
+    Remove-KnownHostsBlock
+    $old = if (Test-Path $KnownHosts) { [IO.File]::ReadAllText($KnownHosts) } else { '' }
+    if ($old -and -not $old.EndsWith("`n")) { $old += "`n" }
+    [IO.File]::WriteAllText($KnownHosts, $old + "# BEGIN notario`n$line`n# END notario`n")
+    Write-Host "ssh trusts host certificates from notario for: $($f[1])" -ForegroundColor Green
+}
+
 if ($Uninstall) {
+    if ($SshClient) { Remove-KnownHostsBlock; Write-Host "Removed the notario block from $KnownHosts" }
     if ($Cli) {
         if (Test-Path $CliDir) { Remove-Item -Recurse -Force $CliDir; Write-Host "Removed $CliDir (each user's %APPDATA%\notario is kept)" }
         Set-CliPath $false
@@ -105,6 +143,7 @@ try {
     Write-Host 'Firefox policy ImportEnterpriseRoots enabled'
     Write-Host 'Done. Restart open browsers.' -ForegroundColor Green
     if ($Cli) { Install-Cli $tmp }
+    if ($SshClient) { Install-SshClient }
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

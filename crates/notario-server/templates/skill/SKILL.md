@@ -52,7 +52,8 @@ admin or an administrator when a name is outside the team.
    anything that supports ACME (Caddy, Traefik, certbot, acme.sh, OPNsense, cert-manager).
 4. **Sign an EXE/MSI/script** → `references/code-signing.md`.
 5. **SSH logins or host keys** (certificates instead of `authorized_keys`, `known_hosts` without
-   first-use prompts, revoking access) → `references/ssh.md`.
+   first-use prompts, revoking access, `linux.sh --ssh-server/--ssh-host-token/--ssh-client`)
+   → `references/ssh.md`.
 6. **Anything about the API** → `references/api.md`.
 7. **Is the new certificate actually deployed?** → `GET /api/v1/endpoints` (or
    `notario endpoints --problems`): the server scans every name of its TLS certificates and reports

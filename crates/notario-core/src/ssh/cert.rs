@@ -3,7 +3,8 @@
 
 use super::ca::SshCaKey;
 use super::pubkey::SshPublicKey;
-use super::wire::Writer;
+use super::pubkey::{MAX_KEY_LEN, SshKeyType, read_fields};
+use super::wire::{Reader, Writer};
 use crate::{Error, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -170,6 +171,115 @@ pub fn sign(req: &CertRequest, ca: &SshCaKey) -> Result<SshCertificate> {
     Ok(SshCertificate { cert_type: req.key.kind().cert_name(), blob: w.into_vec() })
 }
 
+/// Longest certificate line [`parse_line`] reads: the key and the CA key (an RSA key each, at
+/// most), the signature and the options.
+pub const MAX_CERT_LEN: usize = 64 * 1024;
+
+/// What a certificate says, read back from a `-cert.pub` line.
+///
+/// The CA's signature is **not** checked: this is for deciding whether a certificate on disk
+/// needs renewing, not for trusting one. sshd and ssh do the real check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCert {
+    /// The certified public key.
+    pub key: SshPublicKey,
+    pub serial: u64,
+    pub kind: CertKind,
+    pub key_id: String,
+    pub principals: Vec<String>,
+    pub valid_after: u64,
+    pub valid_before: u64,
+    /// The signing CA's public key blob.
+    pub ca_key: Vec<u8>,
+}
+
+impl ParsedCert {
+    /// `SHA256:…` of the signing CA.
+    pub fn ca_fingerprint(&self) -> String {
+        super::pubkey::fingerprint(&self.ca_key)
+    }
+}
+
+/// Parse a certificate line (`<cert type> <base64> [comment]`). The input is untrusted: sizes
+/// are bounded and nothing panics.
+pub fn parse_line(line: &str) -> Result<ParsedCert> {
+    if line.len() > MAX_CERT_LEN {
+        return Err(err("certificate line is too long"));
+    }
+    let mut parts = line.split_ascii_whitespace();
+    let type_name = parts.next().unwrap_or_default();
+    let b64 = parts.next().ok_or_else(|| err("certificate line has no data"))?;
+    let blob = STANDARD.decode(b64).map_err(|_| err("certificate data is not valid base64"))?;
+    let cert = parse_blob(&blob)?;
+    if cert.key.kind().cert_name() != type_name {
+        return Err(err("the line's type does not match the certificate"));
+    }
+    Ok(cert)
+}
+
+/// Parse a certificate blob (the base64-decoded middle of a certificate line).
+pub fn parse_blob(blob: &[u8]) -> Result<ParsedCert> {
+    if blob.len() > MAX_CERT_LEN {
+        return Err(err("certificate is too long"));
+    }
+    let mut r = Reader::new(blob);
+    let type_name = r.str().map_err(|_| err("not an SSH certificate"))?;
+    let kind = SshKeyType::ALL
+        .into_iter()
+        .find(|t| t.cert_name() == type_name)
+        .ok_or_else(|| err(format!("unsupported certificate type '{}'", type_name.escape_debug())))?;
+    r.string()?; // nonce
+    let fields_at = blob.len() - r.remaining();
+    read_fields(kind, &mut r)?;
+    let fields = &blob[fields_at..blob.len() - r.remaining()];
+    let mut key_blob = Writer::new();
+    key_blob.string(kind.name().as_bytes()).raw(fields);
+    let key = SshPublicKey::from_blob(&key_blob.into_vec())?;
+    let serial = r.u64()?;
+    let cert_kind = match r.u32()? {
+        1 => CertKind::User,
+        2 => CertKind::Host,
+        t => return Err(err(format!("unknown certificate type {t}"))),
+    };
+    let key_id = r.str()?;
+    if key_id.len() > 1024 || key_id.chars().any(char::is_control) {
+        return Err(err("certificate key id is too long or has control characters"));
+    }
+    let mut pr = Reader::new(r.string()?);
+    let mut principals = Vec::new();
+    while pr.remaining() > 0 {
+        if principals.len() == MAX_PRINCIPALS {
+            return Err(err(format!("certificate has more than {MAX_PRINCIPALS} principals")));
+        }
+        let p = pr.str()?;
+        if p.is_empty() || p.len() > MAX_NAME || p.chars().any(char::is_control) {
+            return Err(err("certificate principal is empty, too long or has control characters"));
+        }
+        principals.push(p.to_string());
+    }
+    let valid_after = r.u64()?;
+    let valid_before = r.u64()?;
+    r.string()?; // critical options
+    r.string()?; // extensions
+    r.string()?; // reserved
+    let ca_key = r.string()?;
+    if ca_key.is_empty() || ca_key.len() > MAX_KEY_LEN {
+        return Err(err("certificate CA key is empty or too long"));
+    }
+    r.string()?; // signature
+    r.finish()?;
+    Ok(ParsedCert {
+        key,
+        serial,
+        kind: cert_kind,
+        key_id: key_id.to_string(),
+        principals,
+        valid_after,
+        valid_before,
+        ca_key: ca_key.to_vec(),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -261,6 +371,86 @@ pub(crate) mod tests {
         for (i, c) in cases.iter().enumerate() {
             assert!(sign(c, &ca).is_err(), "case {i} accepted");
         }
+    }
+
+    #[test]
+    fn parses_what_it_signs() {
+        let ca = SshCaKey::new(generate_ed25519().unwrap().into()).unwrap();
+        for key in [ED25519, P256] {
+            let req = request(key, 77);
+            let cert = sign(&req, &ca).unwrap();
+            let p = parse_line(&cert.to_line("comment here")).unwrap();
+            assert_eq!(p.key.blob(), req.key.blob());
+            assert_eq!((p.serial, p.kind, p.key_id.as_str()), (77, CertKind::User, "alice@notario"));
+            assert_eq!(p.principals, req.principals);
+            assert_eq!((p.valid_after, p.valid_before), (req.valid_after, req.valid_before));
+            assert_eq!(p.ca_fingerprint(), ca.fingerprint());
+        }
+    }
+
+    #[test]
+    fn parse_refuses_damaged_certificates() {
+        let ca = SshCaKey::new(generate_ed25519().unwrap().into()).unwrap();
+        let cert = sign(&request(ED25519, 5), &ca).unwrap();
+        // Every truncation fails cleanly, and so does trailing data.
+        for n in 0..cert.blob.len() {
+            assert!(parse_blob(&cert.blob[..n]).is_err(), "truncated at {n} accepted");
+        }
+        let mut long = cert.blob.clone();
+        long.push(0);
+        assert!(parse_blob(&long).is_err());
+        // A public key is not a certificate, and the line's type must match.
+        assert!(parse_line(ED25519).is_err());
+        let line = cert.to_line("");
+        let swapped = line.replacen("ssh-ed25519-cert-v01@openssh.com", "ecdsa-sha2-nistp256-cert-v01@openssh.com", 1);
+        assert!(parse_line(&swapped).is_err());
+        assert!(parse_line("ssh-ed25519-cert-v01@openssh.com !!!").is_err());
+        assert!(parse_line(&"A".repeat(MAX_CERT_LEN + 1)).is_err());
+    }
+
+    /// Certificates ssh-keygen signs parse too, including host certificates.
+    #[test]
+    fn parses_ssh_keygen_certificates() {
+        let Some(keygen) = ssh_keygen() else {
+            eprintln!("SKIP: ssh-keygen not found");
+            return;
+        };
+        let dir = scratch("parse");
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(&keygen).args(args).output().unwrap();
+            assert!(out.status.success(), "ssh-keygen {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let ca = dir.join("ca");
+        let host = dir.join("host");
+        run(&["-q", "-t", "ed25519", "-N", "", "-f", ca.to_str().unwrap()]);
+        run(&["-q", "-t", "ecdsa", "-N", "", "-f", host.to_str().unwrap()]);
+        let host_pub = dir.join("host.pub");
+        run(&[
+            "-q",
+            "-s",
+            ca.to_str().unwrap(),
+            "-h",
+            "-I",
+            "web1",
+            "-n",
+            "web1.lan,10.0.0.5",
+            "-z",
+            "4242",
+            "-V",
+            "20300101:20300201",
+            host_pub.to_str().unwrap(),
+        ]);
+        let line = std::fs::read_to_string(dir.join("host-cert.pub")).unwrap();
+        let p = parse_line(&line).unwrap();
+        assert_eq!((p.kind, p.serial, p.key_id.as_str()), (CertKind::Host, 4242, "web1"));
+        assert_eq!(p.principals, ["web1.lan", "10.0.0.5"]);
+        assert_eq!(p.key.kind(), SshKeyType::EcdsaP256);
+        let host_key = SshPublicKey::parse_line(&std::fs::read_to_string(&host_pub).unwrap()).unwrap();
+        assert_eq!(p.key.blob(), host_key.blob());
+        let ca_key = SshPublicKey::parse_line(&std::fs::read_to_string(dir.join("ca.pub")).unwrap()).unwrap();
+        assert_eq!(p.ca_fingerprint(), ca_key.fingerprint());
+        assert!(p.valid_after < p.valid_before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `ssh-keygen -L` reads back what we wrote, for each CA key type.

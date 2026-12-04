@@ -1093,5 +1093,91 @@ if command -v ssh-keygen >/dev/null; then
     && ok "notario ssh login refuses an API token and leaves the config alone" || fail "ssh login with API token $(cat "$W/ssh-api.txt")"
 fi
 
+# 15. SSH host certificates from the CLI, and the installer's --ssh-server/--ssh-host-token/--ssh-client
+if command -v ssh-keygen >/dev/null; then
+  NH() { NOTARIO_URL="https://127.0.0.1:$HTTPS" NOTARIO_CA_FILE="$W/root/root.crt" HOME="$W/nohome" XDG_CONFIG_HOME="$W/nohome" \
+    "$NOTARIO" ssh host-cert "$@" 2>&1; }
+  ssh-keygen -q -t ed25519 -N '' -f "$K/h5"
+  (umask 077; printf '%s\n' "$HTOK" > "$K/htok")
+  NH --key "$K/h5.pub" --name h5.payments.lan --token-file "$K/htok" > "$W/hc1.txt"
+  ssh-keygen -L -f "$K/h5-cert.pub" > "$K/h5-L.txt"
+  contains 'issued serial' < "$W/hc1.txt" && contains 'host certificate' < "$K/h5-L.txt" && contains '^ *h5.payments.lan$' < "$K/h5-L.txt" \
+    && ok "notario ssh host-cert: a token with ssh-host certifies a host key (NOTARIO_CA_FILE, --token-file)" || fail "ssh host-cert $(cat "$W/hc1.txt")"
+  H5SUM=$(cksum < "$K/h5-cert.pub")
+  NH --key "$K/h5" --renew --token-file "$K/htok" | contains 'still valid until' && [ "$(cksum < "$K/h5-cert.pub")" = "$H5SUM" ] \
+    && NOTARIO_TOKEN_FILE="$K/htok" NH --key "$K/h5.pub" --renew | contains 'still valid until' \
+    && ok "notario ssh host-cert --renew keeps a fresh certificate (names taken from it)" || fail "host-cert --renew keep"
+  NH --key "$K/h5.pub" --renew --name h6.payments.lan --token-file "$K/htok" | contains 'renewing (the names changed)' \
+    && ssh-keygen -L -f "$K/h5-cert.pub" | contains '^ *h6.payments.lan$' && ok "notario ssh host-cert --renew re-issues when the names change" || fail "host-cert --renew names"
+  XDG_CONFIG_HOME="$W/cli-alice3" "$NOTARIO" ssh host-cert --key "$K/h5.pub" --name h7.payments.lan 2>&1 | contains 'issued serial' \
+    && ! XDG_CONFIG_HOME="$W/cli-bob2" "$NOTARIO" ssh host-cert --key "$K/h5.pub" --name h7.payments.lan >/dev/null 2>&1 \
+    && ok "notario ssh host-cert: a team admin's session works, a viewer's is refused" || fail "host-cert sessions"
+  curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" | contains "^SSH_HOST_FP=\"$HFP\"" \
+    && curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" | contains "^\$SshHostFp = '$HFP'" \
+    && ok "installers pin the SSH host CA fingerprint" || fail "installers: SSH fingerprints"
+  if docker image inspect mcr.microsoft.com/powershell:lts-debian-12 >/dev/null 2>&1; then
+    curl -fsS "http://127.0.0.1:$HTTP/install/windows.ps1" -o "$W/windows.ps1"
+    docker run --rm -v "$W/windows.ps1:/w.ps1:ro" mcr.microsoft.com/powershell:lts-debian-12 pwsh -NoProfile -Command \
+      '$t=$null;$e=$null;[void][System.Management.Automation.Language.Parser]::ParseFile("/w.ps1",[ref]$t,[ref]$e); exit $e.Count' \
+      && ok "windows.ps1 parses (pwsh)" || fail "windows.ps1 parse errors"
+  else
+    echo "SKIP windows.ps1 parse (no mcr.microsoft.com/powershell image)"
+  fi
+
+  if command -v docker >/dev/null && docker image inspect ubuntu:26.04 >/dev/null 2>&1; then
+    CT="notario-e2e-ssh-$$" SP15=18224
+    trap 'kill $SPID 2>/dev/null; docker rm -f "$CT" >/dev/null 2>&1 || true' EXIT
+    docker run -d --name "$CT" --network host --add-host ca.lan:127.0.0.1 -v "$W/linux.sh:/linux.sh:ro" ubuntu:26.04 sleep infinity >/dev/null
+    dx() { docker exec "$CT" sh -c "$1"; }
+    dx 'export DEBIAN_FRONTEND=noninteractive; apt-get -qq update >/dev/null && apt-get -qq install -y openssh-server curl ca-certificates >/dev/null 2>&1
+      mkdir -p /run/sshd && useradd -m deploy && usermod -p "*" deploy
+      sed -i "s/^session\s*required\s*pam_loginuid.so/session optional pam_loginuid.so/" /etc/pam.d/sshd'
+    curl -fsS "http://127.0.0.1:$HTTP/install/linux.sh" -o "$W/linux.sh"
+    dx "sh /linux.sh --ssh-server --ssh-client --ssh-host-token $HTOK --ssh-host-names h3.payments.lan" > "$W/ssh-install.txt" 2>&1 \
+      || fail "linux.sh --ssh-server --ssh-client --ssh-host-token: $(tail -5 "$W/ssh-install.txt")"
+    dx 'sh /linux.sh --ssh-client' >/dev/null 2>&1
+    dx 'test -s /etc/ssh/notario.krl && test -s /etc/ssh/notario_user_ca.pub && sshd -t
+      grep -qx "TrustedUserCAKeys /etc/ssh/notario_user_ca.pub" /etc/ssh/sshd_config.d/50-notario-users.conf
+      grep -qx "HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub" /etc/ssh/sshd_config.d/50-notario-host.conf
+      sshd -T | grep -qix "revokedkeys /etc/ssh/notario.krl"
+      [ "$(stat -c %a /etc/notario/host-token)" = 600 ] && [ "$(grep -c "^# BEGIN notario$" /etc/ssh/ssh_known_hosts)" = 1 ]' \
+      && { contains 'no systemd and no cron' < "$W/ssh-install.txt" || dx 'test -f /etc/cron.d/notario-krl && test -f /etc/cron.d/notario-host-cert'; } \
+      && ok "linux.sh: sshd drop-ins pass sshd -t, the KRL is in place, one known_hosts block, token file 0600, jobs scheduled (or a warning)" || fail "linux.sh ssh files $(tail -5 "$W/ssh-install.txt")"
+    dx 'ssh-keygen -L -f /etc/ssh/ssh_host_ed25519_key-cert.pub' | contains '^ *h3.payments.lan$' \
+      && ok "linux.sh --ssh-host-token: host certificates for the given names" || fail "linux.sh host cert"
+    docker cp "$CT:/etc/ssh/ssh_known_hosts" "$K/ct_known_hosts"
+    dx "/usr/sbin/sshd -p $SP15 -o ListenAddress=127.0.0.1"
+    for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/$SP15) 2>/dev/null && break; sleep 0.1; done
+    nssh login --principal deploy > "$W/ssh15-login.txt"
+    S15=$(sed -n 's/^SSH certificate \([0-9]*\) written.*/\1/p' "$W/ssh15-login.txt")
+    sshct() { ssh -F none -i "$SH/.ssh/notario_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$K/ct_known_hosts" -o GlobalKnownHostsFile=/dev/null \
+      -o HostKeyAlias=h3.payments.lan -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=5 -p $SP15 deploy@127.0.0.1 echo notario-ct-ok 2>&1; }
+    sshct | contains '^notario-ct-ok$' \
+      && ok "installed sshd: a user certificate logs in as its principal; the client trusts the host certificate via the installed known_hosts" \
+      || fail "ssh into the installed sshd: $(sshct)"
+    nssh revoke "$S15" >/dev/null && dx /usr/local/lib/notario/refresh-krl && ! sshct | contains notario-ct-ok \
+      && ok "installed sshd: refresh-krl picks up a revocation, and the certificate is refused" || fail "refresh-krl after revoke"
+    KSUM=$(dx 'cksum < /etc/ssh/notario.krl')
+    ! dx 'NOTARIO_KRL_URL=https://ca.lan:1/ssh/krl /usr/local/lib/notario/refresh-krl' >/dev/null 2>&1 \
+      && ! dx "NOTARIO_KRL_URL=https://ca.lan:$HTTPS/health /usr/local/lib/notario/refresh-krl" >/dev/null 2>&1 \
+      && [ "$(dx 'cksum < /etc/ssh/notario.krl')" = "$KSUM" ] \
+      && ok "refresh-krl keeps the old KRL when the download fails or is not a KRL" || fail "refresh-krl failure handling"
+    PID1=$(dx 'cat /run/sshd.pid')
+    dx 'rm /etc/ssh/ssh_host_ed25519_key-cert.pub; /usr/local/lib/notario/renew-host-cert' > "$W/ssh-renew.txt" 2>&1
+    contains 'renewing (no certificate yet)' < "$W/ssh-renew.txt" && contains 'still valid' < "$W/ssh-renew.txt" \
+      && dx 'ssh-keygen -L -f /etc/ssh/ssh_host_ed25519_key-cert.pub' | contains '^ *h3.payments.lan$' && sleep 1 \
+      && [ "$(dx 'cat /run/sshd.pid')" = "$PID1" ] && nssh login --principal deploy >/dev/null && sshct | contains '^notario-ct-ok$' \
+      && ok "renew-host-cert replaces a missing certificate, reloads sshd, and logins still work" || fail "renew-host-cert $(cat "$W/ssh-renew.txt")"
+    dx 'sh /linux.sh --uninstall --ssh-server --ssh-client' > "$W/ssh-uninstall.txt" 2>&1
+    dx 'sshd -t && ! ls /etc/ssh/sshd_config.d/50-notario-* 2>/dev/null && test ! -e /etc/ssh/notario.krl && test ! -e /etc/notario \
+      && test ! -e /usr/local/lib/notario && test ! -e /etc/cron.d/notario-krl && ! grep -q "BEGIN notario" /etc/ssh/ssh_known_hosts' \
+      && ok "linux.sh --uninstall --ssh-server --ssh-client removes the sshd and known_hosts pieces (sshd -t still passes)" \
+      || fail "linux.sh ssh uninstall $(cat "$W/ssh-uninstall.txt")"
+    docker rm -f "$CT" >/dev/null
+  else
+    echo "SKIP SSH installer container test (needs docker and ubuntu:26.04)"
+  fi
+fi
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

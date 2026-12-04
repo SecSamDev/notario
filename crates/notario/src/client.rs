@@ -58,7 +58,32 @@ fn load_file_config() -> ClientConfig {
     std::fs::read_to_string(config_file()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
-/// The saved configuration; `NOTARIO_URL` and `NOTARIO_TOKEN` override it.
+/// Largest token file read.
+const MAX_TOKEN_FILE: u64 = 4096;
+
+/// Read a token from a file (one line). Warns when others may read it.
+pub fn read_token_file(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading token file {}", path.display()))?;
+    if meta.len() > MAX_TOKEN_FILE {
+        bail!("{} is too large to be a token file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            eprintln!("warning: {} can be read by other users: chmod 600 it", path.display());
+        }
+    }
+    let token = std::fs::read_to_string(path).with_context(|| format!("reading token file {}", path.display()))?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("{} does not hold a single token", path.display());
+    }
+    Ok(token.to_string())
+}
+
+/// The saved configuration; `NOTARIO_URL` and `NOTARIO_TOKEN` (or `NOTARIO_TOKEN_FILE`)
+/// override it.
 pub fn load_config() -> ClientConfig {
     let mut c = load_file_config();
     if let Ok(u) = std::env::var("NOTARIO_URL") {
@@ -67,6 +92,14 @@ pub fn load_config() -> ClientConfig {
     if let Ok(t) = std::env::var("NOTARIO_TOKEN") {
         c.token = Some(t);
         c.token_expires_at = None;
+    } else if let Some(f) = std::env::var_os("NOTARIO_TOKEN_FILE") {
+        match read_token_file(Path::new(&f)) {
+            Ok(t) => {
+                c.token = Some(t);
+                c.token_expires_at = None;
+            }
+            Err(e) => eprintln!("warning: NOTARIO_TOKEN_FILE ignored: {e:#}"),
+        }
     }
     c
 }
@@ -150,7 +183,14 @@ impl Api {
 
     pub fn new(server: &str, token: &str) -> Result<Api> {
         let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(120));
-        if let Ok(pem) = std::fs::read(root_file()) {
+        // NOTARIO_CA_FILE (e.g. /etc/notario/root.crt for system jobs) wins over the root
+        // pinned at login. reqwest trusts only its built-in roots otherwise.
+        if let Some(f) = std::env::var_os("NOTARIO_CA_FILE") {
+            let pem = std::fs::read(&f).with_context(|| format!("reading NOTARIO_CA_FILE {}", f.to_string_lossy()))?;
+            b = b.add_root_certificate(
+                reqwest::Certificate::from_pem(&pem).context("NOTARIO_CA_FILE is not a PEM certificate")?,
+            );
+        } else if let Ok(pem) = std::fs::read(root_file()) {
             b = b.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
         }
         Ok(Api { base: format!("{}/api/v1", server.trim_end_matches('/')), token: token.to_string(), http: b.build()? })
@@ -634,4 +674,29 @@ pub fn revoke(serial: &str, reason: &str) -> Result<()> {
     api.post(&format!("/certificates/{serial}/revoke"), &json!({ "reason": reason }))?;
     println!("Revoked {serial} ({reason}). The CRL has been updated.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_files() {
+        let dir = std::env::temp_dir().join(format!("notario-token-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok");
+        std::fs::write(&ok, "notario_abc123\n").unwrap();
+        assert_eq!(read_token_file(&ok).unwrap(), "notario_abc123");
+        let two = dir.join("two");
+        std::fs::write(&two, "notario_a notario_b\n").unwrap();
+        assert!(read_token_file(&two).is_err());
+        let empty = dir.join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        assert!(read_token_file(&empty).is_err());
+        let big = dir.join("big");
+        std::fs::write(&big, "a".repeat(5000)).unwrap();
+        assert!(read_token_file(&big).is_err());
+        assert!(read_token_file(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
