@@ -9,8 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - An RFC 3161 timestamp authority at `POST /tsa` (`application/timestamp-query`) on HTTP and
-  HTTPS, for `signtool /tr`, `Set-AuthenticodeSignature -TimestampServer`, `osslsigncode -ts`
-  and `openssl ts`. It accepts SHA-256, SHA-384 and SHA-512 imprints, echoes the nonce, includes
+  HTTPS, for `signtool /tr`, `osslsigncode -ts` and `openssl ts`. Checked with signtool on
+  Windows 11 for EXEs and PowerShell scripts, with RSA and ECDSA TSA keys. Windows PowerShell's
+  `-TimestampServer` sends the older Authenticode request instead, and gets HTTP 415. It accepts SHA-256, SHA-384 and SHA-512 imprints, echoes the nonce, includes
   the TSA certificate and the intermediate on `certReq`, and has 1 s accuracy. The token is a
   CMS `SignedData` with signingCertificateV2. Bad requests get a rejection with the right
   `PKIFailureInfo`. The TSA certificate is served at `/ca/tsa.crt`. See

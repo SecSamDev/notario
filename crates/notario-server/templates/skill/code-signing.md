@@ -45,7 +45,14 @@ signtool verify /pa /v app.exe
 
 ```powershell
 $pfx = Get-PfxCertificate -FilePath codesign.pfx
+{%- if v.tsa_local %}
+# Windows PowerShell's -TimestampServer only speaks the older Authenticode protocol, which this
+# server does not; sign first, then add the RFC 3161 timestamp with signtool.
+Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -HashAlgorithm SHA256
+signtool timestamp /tr {{ v.tsa_url }} /td SHA256 script.ps1
+{%- else %}
 Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -TimestampServer {{ v.tsa_url }} -HashAlgorithm SHA256
+{%- endif %}
 Get-AuthenticodeSignature script.ps1
 ```
 
