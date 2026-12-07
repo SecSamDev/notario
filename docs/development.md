@@ -50,6 +50,11 @@ when it is on `PATH`.
   a request, content type, size), metrics, the inventory entry, the API refusing the
   `timestamping` profile, the backup, `--replace`, and an ECDSA P-384 TSA key on the SoftHSM2
   token.
+- Managed signing keys: `signing-key create/show/list/update/retire`, the API and web refusing
+  `key.pem`, PFX and the key in the ZIP (while ordinary code-signing certificates still
+  download), renewal moving the key to the new certificate, the Signing page as an admin, a team
+  admin, a team viewer and an outsider, retiring (certificate revoked), the audit events, and a
+  key on the SoftHSM2 token.
 - `scripts/acme_probe.py`:
   - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
     cross-account access.

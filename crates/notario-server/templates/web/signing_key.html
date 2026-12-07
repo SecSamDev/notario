@@ -1,0 +1,32 @@
+{% extends "web/base.html" %}
+{% block title %}Signing key {{ k.name }}{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>Signing key {{ k.name }} {% if k.retired.is_some() %}<span class="badge revoked">retired</span>{% else %}<span class="badge valid">active</span>{% endif %}</h1>
+  <a href="/signing" class="muted">← All signing keys</a>
+</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Team</dt><dd>{{ k.team }}</dd>
+    <dt>Key</dt><dd>{{ k.key_type }}, {{ k.place }}. It never leaves the server.</dd>
+    <dt>Certificate</dt><dd><a href="/certs/{{ k.cert_serial }}">{{ k.cert_subject }}</a> <span class="badge {{ k.cert_status }}">{{ k.cert_status }}</span><div class="small muted">serial <span class="mono">{{ k.cert_serial }}</span>, expires {{ k.cert_expires }}</div></dd>
+    <dt>Approval</dt><dd>{% if k.approval %}Every signature needs a second person's approval{% else %}Not required{% endif %}</dd>
+    <dt>Created</dt><dd>{{ k.created }} by {{ k.created_by }}</dd>
+    {% if let Some(t) = k.retired %}<dt>Retired</dt><dd>{{ t }}</dd>{% endif %}
+  </dl>
+</div>
+{% if ctx.is_admin && k.retired.is_none() %}
+<h2>Settings</h2>
+<form method="post" action="/signing/{{ k.name }}/approval" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <label class="check"><input type="checkbox" name="approval" {% if k.approval %}checked{% endif %}> Every signature needs a second person's approval (the requester can't approve their own request)</label>
+  <div><button type="submit" class="secondary">Save</button></div>
+</form>
+<h2>Retire</h2>
+<form method="post" action="/signing/{{ k.name }}/retire" class="card" data-confirm="Retire signing key {{ k.name }}? It can no longer sign, and its certificate is revoked.">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <p class="small">The key can no longer sign, and its certificate is revoked (cessation of operation). Signatures timestamped before now keep validating; untimestamped ones stop.</p>
+  <button type="submit" class="danger">Retire</button>
+</form>
+{% endif %}
+{% endblock %}

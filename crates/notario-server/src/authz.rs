@@ -383,6 +383,7 @@ pub(crate) mod tests {
             revoked_at: None,
             revocation_reason: None,
             created_at: 0,
+            exportable: true,
         }
     }
 

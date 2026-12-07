@@ -109,6 +109,17 @@ Later candidates, not scheduled:
       - **Finding:** Windows PowerShell 5.1's `Set-AuthenticodeSignature -TimestampServer` sends the legacy Authenticode request (base64 `SPC_TIME_STAMP_REQUEST`, 1.3.6.1.4.1.311.3.2.1, as `application/octet-stream`), not RFC 3161, so it gets a 415. The docs now say to sign the script, then run `signtool timestamp /tr`. Serving the legacy protocol is a candidate for later.
       - **Gotcha:** `Get-AuthenticodeSignature` on a copy of a catalog-signed system binary (`whoami.exe`) reports the Microsoft catalog signature, not the embedded one. Test with unsigned binaries, or read `signtool verify /v`.
     - **Not tested yet:** a timestamp on an MSI, and ECDSA TSA keys on Windows versions before 11.
+  - [x] Slice 2: managed signing keys (§1 below). Done 2026-12-07 on `feat/0.7`. Decisions and changes from §1:
+    - **`signing_keys`** (migration `0015_signing`) has `key_type`, `created_at` and `retired_at` on top of the planned columns. `team_id` is nullable (no team: administrators only) and `ON DELETE SET NULL`.
+    - **`key_ref`:** a file key is PKCS#8 sealed with AAD `notario:signing-key:<name>`; a token key is the `KeyConfig` JSON (module, token, label, PIN file, never the PIN). File keys live in the database, not in files, so `backup` already covers them.
+    - **`certificates.exportable`:** `key_pem` and `pfx` refuse with 403, `has_key()` is false (so the ZIP leaves the key out), and the API shows `"exportable"`. Renewal keeps `exportable = 0`, and `signing_key_follow_renewal` moves the key to the new serial.
+    - **CLI:** `signing-key create` (`--team`, `--cn`, `--org`, `--days`, `--key-type`, `--pkcs11` for the intermediate's token or `--pkcs11-module/-token/-pin-file`, `--key-label`, `--approval`), plus `list`, `show` (opens the key and compares its SPKI with the certificate), `update --approval on|off` and `retire` (revokes the certificate with cessationOfOperation; a token key stays on the token).
+    - **Web:** a `/signing` page and `/signing/{name}`. Administrators create, switch approval and retire. Team members see their teams' keys, and other keys answer 404. The nav link shows for administrators and team admins. The certificate page names the managed key.
+    - **Creation goes through `issue_managed`:** `enforce` applies with the web admin's principal; the CLI has none. Team limits are not applied to the key's team, because only administrators create keys.
+    - **`codesign::load_key`** (blocking) is the hook for slice 3.
+    - **Audit:** `signing_key.create`, `.update` and `.retire`, with target `signing-key:<name>`, which `scope_for` adds for team audit views.
+    - **Tests:** e2e section 17, plus a P-256 signing key on SoftHSM in section 10. Full e2e: 351 checks green, with Docker, SoftHSM and lego and nothing skipped. The run caught `--approval on|off` being parsed as a bare flag (clap treats `bool` as `SetTrue` even with a value parser); fixed with `ArgAction::Set`.
+  - [ ] Slice 3: the signing API (§2) and `notario sign` (§3).
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
 Notes for later slices:

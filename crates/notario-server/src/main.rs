@@ -5,6 +5,7 @@ mod api;
 mod audit;
 mod authz;
 mod clientip;
+mod codesign;
 mod config;
 mod crypto;
 mod db;
@@ -182,6 +183,74 @@ struct TsaInitArgs {
 }
 
 #[derive(Subcommand)]
+enum SigningKeyCmd {
+    /// Generate a managed code-signing key and issue its certificate. The key never leaves the
+    /// server: key.pem and PFX downloads of the certificate are refused.
+    Create {
+        /// Short name: lowercase letters, digits and dashes (used in URLs, the API and audit).
+        name: String,
+        /// Team that may use the key (team admins, once signing is enabled). Without one, only
+        /// administrators.
+        #[arg(long)]
+        team: Option<String>,
+        /// Common name of the certificate (the publisher name Windows shows). Default: the
+        /// key's name.
+        #[arg(long)]
+        cn: Option<String>,
+        /// Organization of the certificate. Default: the intermediate's.
+        #[arg(long)]
+        org: Option<String>,
+        /// Certificate validity in days (code-signing maximum: 1095).
+        #[arg(long, default_value_t = 730)]
+        days: u32,
+        /// Key type: rsa3072 (default), rsa4096, ecdsa-p256, ecdsa-p384.
+        #[arg(long, default_value = "rsa3072")]
+        key_type: KeyAlgorithm,
+        /// Generate the key on the intermediate's PKCS#11 token (or the one named by
+        /// --pkcs11-module/--pkcs11-token). Default: sealed with master.key in the database.
+        #[arg(long)]
+        pkcs11: bool,
+        /// PKCS#11 module of another token (implies --pkcs11).
+        #[arg(long, requires = "pkcs11_token")]
+        pkcs11_module: Option<PathBuf>,
+        /// Label of that token.
+        #[arg(long)]
+        pkcs11_token: Option<String>,
+        /// File with that token's PIN.
+        #[arg(long)]
+        pkcs11_pin_file: Option<PathBuf>,
+        /// Label of the key pair on the token. Default: notario-sign-<name>.
+        #[arg(long)]
+        key_label: Option<String>,
+        /// Every signature needs a second person's approval (four-eyes).
+        #[arg(long)]
+        approval: bool,
+    },
+    /// List the signing keys.
+    List,
+    /// Show a key, open it and check it against its certificate.
+    Show { name: String },
+    /// Change a key's settings.
+    Update {
+        name: String,
+        /// Require a second person's approval for every signature: on or off.
+        #[arg(long, value_parser = parse_on_off, action = clap::ArgAction::Set, value_name = "on|off")]
+        approval: bool,
+    },
+    /// Stop using a key: it can no longer sign, and its certificate is revoked
+    /// (cessationOfOperation).
+    Retire { name: String },
+}
+
+fn parse_on_off(s: &str) -> std::result::Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("'{s}': use on or off")),
+    }
+}
+
+#[derive(Subcommand)]
 enum TsaCmd {
     /// Create the timestamp authority: a key (file or PKCS#11) and a certificate from the
     /// intermediate with the critical timeStamping EKU. Restart the server after.
@@ -269,6 +338,11 @@ enum Cmd {
     Tsa {
         #[command(subcommand)]
         cmd: TsaCmd,
+    },
+    /// Managed code-signing keys: generated and kept on the server, never downloadable.
+    SigningKey {
+        #[command(subcommand)]
+        cmd: SigningKeyCmd,
     },
 }
 
@@ -549,6 +623,7 @@ fn main() -> Result<()> {
         Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
         Cmd::Ssh { cmd: SshCmd::Init(a) } => rt.block_on(ssh_init(&data, a)),
         Cmd::Tsa { cmd: TsaCmd::Init(a) } => rt.block_on(tsa_init(&data, a)),
+        Cmd::SigningKey { cmd } => rt.block_on(signing_key(&data, cmd)),
     }
 }
 
@@ -778,6 +853,130 @@ async fn ssh_init(data: &DataDir, a: SshInitArgs) -> Result<()> {
     }
     db.close().await;
     println!("Restart the server to use the new CA keys.");
+    Ok(())
+}
+
+async fn signing_key(data: &DataDir, cmd: SigningKeyCmd) -> Result<()> {
+    let s = load_state(data).await?;
+    let err = |e: crate::error::ServiceError| anyhow::anyhow!("{e}");
+    let actor = audit::Actor::cli();
+    let print = |k: &db::SigningKeyRow, c: Option<&db::CertRow>| {
+        println!(
+            "{name}\n  team          {team}\n  key           {kt}, {place}\n  approval      {appr}\n  certificate   {cert}\n  status        {status}",
+            name = k.name,
+            team = k.team_name.as_deref().unwrap_or("(administrators only)"),
+            kt = k.key_type,
+            place = codesign::describe(k),
+            appr = if k.require_approval { "required (four-eyes)" } else { "not required" },
+            cert = c.map_or(k.cert_serial.clone(), |c| format!(
+                "{} \"{}\", expires {}",
+                c.serial,
+                c.subject,
+                db::fmt_date(c.not_after)
+            )),
+            status = match k.retired_at {
+                Some(t) => format!("retired {}", db::fmt_date(t)),
+                None => "active".into(),
+            },
+        );
+    };
+    match cmd {
+        SigningKeyCmd::Create {
+            name,
+            team,
+            cn,
+            org,
+            days,
+            key_type,
+            pkcs11,
+            pkcs11_module,
+            pkcs11_token,
+            pkcs11_pin_file,
+            key_label,
+            approval,
+        } => {
+            let team_id = match &team {
+                Some(t) => {
+                    Some(db::team_by_name(&s.db, t).await?.ok_or_else(|| anyhow::anyhow!("no team named '{t}'"))?.id)
+                }
+                None => None,
+            };
+            let backend = if let Some(module) = pkcs11_module {
+                codesign::Backend::Token(config::KeyConfig {
+                    backend: config::KeyBackend::Pkcs11,
+                    module: Some(module),
+                    token_label: pkcs11_token,
+                    key_label: key_label.clone(),
+                    pin_file: pkcs11_pin_file,
+                })
+            } else if pkcs11 {
+                anyhow::ensure!(
+                    s.cfg.keys.intermediate.backend == config::KeyBackend::Pkcs11,
+                    "--pkcs11 without --pkcs11-module uses the intermediate's token, and the intermediate is in a file"
+                );
+                codesign::Backend::Token(config::KeyConfig {
+                    key_label: key_label.clone(),
+                    ..s.cfg.keys.intermediate.clone()
+                })
+            } else {
+                anyhow::ensure!(key_label.is_none(), "--key-label is for keys on a token (--pkcs11)");
+                codesign::Backend::File
+            };
+            let p = codesign::CreateParams {
+                common_name: cn.unwrap_or_else(|| name.clone()),
+                organization: org.or_else(|| s.ca.info().organization.clone()),
+                name,
+                team_id,
+                days,
+                key_type,
+                backend,
+                require_approval: approval,
+            };
+            let origin =
+                signer::Origin { source: "cli", requested_by: "cli", acme_account_id: None, ip: None, policy: None };
+            let k = codesign::create(&s, p, origin).await.map_err(err)?;
+            let c = codesign::certificate(&s, &k).await.map_err(err)?;
+            print(&k, Some(&c));
+        }
+        SigningKeyCmd::List => {
+            let keys = db::list_signing_keys(&s.db, None).await?;
+            if keys.is_empty() {
+                println!("No signing keys. Create one with `notario-server signing-key create NAME`.");
+            }
+            for k in keys {
+                println!(
+                    "{:<24} {:<12} {:<10} {:<7} {:<8} {}",
+                    k.name,
+                    k.team_name.as_deref().unwrap_or("-"),
+                    k.key_type,
+                    k.backend,
+                    if k.require_approval { "approval" } else { "-" },
+                    if k.retired_at.is_some() { "retired" } else { "active" }
+                );
+            }
+        }
+        SigningKeyCmd::Show { name } => {
+            let k = codesign::get(&s, &name).await.map_err(err)?;
+            let c = codesign::certificate(&s, &k).await.map_err(err)?;
+            print(&k, Some(&c));
+            if k.retired_at.is_none() {
+                let (st, kk, cc) = (s.clone(), k.clone(), c.clone());
+                tokio::task::spawn_blocking(move || codesign::load_key(&st, &kk, &cc)).await??;
+                println!("  key check     the key opens and matches the certificate");
+            }
+        }
+        SigningKeyCmd::Update { name, approval } => {
+            let k = codesign::set_approval(&s, &name, approval, &actor).await.map_err(err)?;
+            print(&k, None);
+        }
+        SigningKeyCmd::Retire { name } => {
+            let k = codesign::retire(&s, &name, &actor).await.map_err(err)?;
+            print(&k, None);
+            if k.backend == "pkcs11" {
+                println!("The key pair is still on the token; delete it there if you no longer need it.");
+            }
+        }
+    }
     Ok(())
 }
 

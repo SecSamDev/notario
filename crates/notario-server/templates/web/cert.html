@@ -22,7 +22,7 @@
     <dt>Valid</dt><dd>{{ crate::db::fmt_ts(c.not_before) }} → {{ crate::db::fmt_ts(c.not_after) }}{% if c.revoked_at.is_none() && c.days_left() >= 0 %} ({{ c.days_left() }} days left){% endif %}</dd>
     <dt>Serial</dt><dd class="mono">{{ c.serial }}</dd>
     <dt>SHA-256</dt><dd class="mono">{{ c.sha256 }}</dd>
-    <dt>Key</dt><dd>{{ c.key_type }}{% if c.has_key() %} · stored on the server (encrypted){% else %} · not stored{% endif %}</dd>
+    <dt>Key</dt><dd>{{ c.key_type }}{% if !c.exportable %} · managed signing key{% if let Some(n) = signing_key %} <a href="/signing/{{ n }}">{{ n }}</a>{% endif %}: it never leaves the server{% else if c.has_key() %} · stored on the server (encrypted){% else %} · not stored{% endif %}</dd>
     <dt>Extended key usage</dt><dd>{{ eku }}</dd>
     <dt>Issued</dt><dd>{{ crate::db::fmt_ts(c.created_at) }} via {{ c.source }} by {{ c.requested_by }}</dd>
     {% if let Some(r) = c.renewed_from %}<dt>Renewal of</dt><dd><a class="mono" href="/certs/{{ r }}">{{ r }}</a></dd>{% endif %}

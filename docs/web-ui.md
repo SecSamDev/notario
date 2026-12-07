@@ -78,6 +78,13 @@ keys, the `known_hosts` line and the sshd snippet. See [SSH certificate authorit
   <img alt="One SSH certificate: principals, validity, key and CA fingerprints, download and revoke" src="images/ssh-cert-light.png">
 </picture>
 
+## Signing
+
+Managed code-signing keys: generated on the server (or its PKCS#11 token) and never
+downloadable. Administrators create keys, switch the approval requirement and retire keys;
+team admins and members see their teams' keys. The link shows for administrators and team
+admins. See [Managed signing keys](code-signing.md).
+
 ## ACME
 
 External Account Binding keys for ACME clients (global or limited to a team), and the

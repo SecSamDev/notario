@@ -11,6 +11,8 @@ cover installing and running Notario.
 - [The notario CLI](cli.md): logging in, certificates, endpoints, the audit log and SSH.
 - [SSH certificate authority](ssh.md): user and host certificates, setting up servers and
   clients, revocation.
+- [Managed signing keys](code-signing.md): code-signing keys that stay on the server (sealed or
+  on a PKCS#11 token), with certificates whose key can't be downloaded.
 - [Timestamp authority](timestamping.md): RFC 3161 timestamps at `/tsa` for code signing and
   `openssl ts`, setting it up and rotating it.
 

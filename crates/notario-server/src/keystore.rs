@@ -409,3 +409,31 @@ pub fn describe_tsa(data: &DataDir, tsa: Option<&notario_core::tsa::Tsa>) -> Str
         Err(_) => format!("policy {}, key {place}", tsa.policy()),
     }
 }
+
+/// Open a key pair on the token described by `k` (its `key_label` names it). `name` is the
+/// setting's name for errors, `what` the key's role for the PIN prompt.
+#[cfg(feature = "pkcs11")]
+pub fn open_token_key(k: &KeyConfig, name: &str, what: &str) -> Result<CaKey> {
+    let c = pkcs11_config(k, name, what)?;
+    let key = notario_core::pkcs11::Pkcs11Key::open(&c).with_context(|| format!("opening the {what} on the token"))?;
+    Ok(CaKey::Pkcs11(key))
+}
+
+#[cfg(not(feature = "pkcs11"))]
+pub fn open_token_key(_: &KeyConfig, _: &str, _: &str) -> Result<CaKey> {
+    bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)")
+}
+
+/// Generate a key pair on the token described by `k`, labelled with its `key_label`.
+#[cfg(feature = "pkcs11")]
+pub fn generate_token_key(k: &KeyConfig, name: &str, what: &str, alg: notario_core::KeyAlgorithm) -> Result<CaKey> {
+    let c = pkcs11_config(k, name, what)?;
+    let key = notario_core::pkcs11::Pkcs11Key::generate(&c, alg)
+        .with_context(|| format!("generating the {what} on the token"))?;
+    Ok(CaKey::Pkcs11(key))
+}
+
+#[cfg(not(feature = "pkcs11"))]
+pub fn generate_token_key(_: &KeyConfig, _: &str, _: &str, _: notario_core::KeyAlgorithm) -> Result<CaKey> {
+    bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)")
+}

@@ -596,6 +596,7 @@ mod tests {
             revoked_at: None,
             revocation_reason: None,
             created_at: 0,
+            exportable: true,
         };
         let p = policy(&["read"], Some(&["tls-server"]), Some(&["*.k8s.lan"]), None);
         assert!(p.allows_cert(&row("tls-server", "a.k8s.lan", &["a.k8s.lan"])));

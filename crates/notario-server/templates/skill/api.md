@@ -43,7 +43,7 @@ with `notario login --web` and uses that session's token.
   "subject": "CN=wiki.lan", "not_before": "2026-11-13T12:00:00Z",
   "not_after": "2027-11-13T12:00:00Z", "days_left": 365, "sha256": "AB:CD:…",
   "key_type": "ECDSA P-256", "source": "api", "requested_by": "token:laptop",
-  "has_key": true, "renewed_from": null, "revoked_at": null, "revocation_reason": null
+  "has_key": true, "exportable": true, "renewed_from": null, "revoked_at": null, "revocation_reason": null
 }
 ```
 

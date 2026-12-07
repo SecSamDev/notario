@@ -760,6 +760,10 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   "$SRV" --data-dir "$HD" tsa init --key-type ecdsa-p384 --key-label notario-tsa-e2e > "$W/tsa-hsm.txt"
   [ ! -e "$HD/tsa.key" ] && grep -q 'key_label = "notario-tsa-e2e"' "$HD/config.toml" && contains "token 'e2e-ca', key 'notario-tsa-e2e'" < "$W/tsa-hsm.txt" \
     && ok "pkcs11: tsa init puts the TSA key on the intermediate's token ([keys.tsa])" || fail "pkcs11: tsa init $(cat "$W/tsa-hsm.txt")"
+  "$SRV" --data-dir "$HD" signing-key create hsm-sign --pkcs11 --key-type ecdsa-p256 --cn "HSM Code Signing" > "$W/sk-hsm.txt"
+  "$SRV" --data-dir "$HD" signing-key show hsm-sign > "$W/sk-hsm-show.txt"
+  contains "PKCS#11, token 'e2e-ca', key 'notario-sign-hsm-sign'" < "$W/sk-hsm.txt" && contains 'the key opens and matches the certificate' < "$W/sk-hsm-show.txt" \
+    && ok "pkcs11: a managed signing key generated on the token, reopened and checked against its certificate" || fail "pkcs11: signing key $(cat "$W/sk-hsm.txt" "$W/sk-hsm-show.txt")"
   HTOKEN=$("$SRV" --data-dir "$HD" token e2e-hsm)
   printf '\n[metrics]\nenabled = true\nlisten = "127.0.0.1:19479"\n' >> "$HD/config.toml"
   "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
@@ -1318,6 +1322,85 @@ openssl ts -verify -data "$W/tsa.data" -in "$W/tsa4.tsr" -CAfile "$W/root/root.c
   && ok "after --replace: new ECDSA timestamps verify, and so does the one from the old key" || fail "timestamps after replace"
 [ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=tsa.create" | jq '[.[] | select(.actor == "cli")] | length')" = 2 ] \
   && ok "audit: tsa.create for the first TSA and its replacement" || fail "audit tsa.create"
+
+# 17. Managed signing keys: the key stays on the server; CLI, API refusals, renewal, web UI, retire
+"$SRV" --data-dir "$D" team create builds --names '*.build.lan' --profile code-signing >/dev/null
+echo "dora-password-123" | "$SRV" --data-dir "$D" user add dora --password-stdin >/dev/null
+echo "eve-password-1234" | "$SRV" --data-dir "$D" user add eve --password-stdin >/dev/null
+echo "finn-password-123" | "$SRV" --data-dir "$D" user add finn --password-stdin >/dev/null
+echo "skadm-password-12" | "$SRV" --data-dir "$D" user add skadm --admin --password-stdin >/dev/null
+"$SRV" --data-dir "$D" team add-member builds dora --role admin >/dev/null
+"$SRV" --data-dir "$D" team add-member builds eve --role viewer >/dev/null
+sk() { "$SRV" --data-dir "$D" signing-key "$@"; }
+sk create release --team builds --cn "Homelab Release Signing" > "$W/sk-create.txt"
+contains '^  team          builds$' < "$W/sk-create.txt" && contains '^  key           rsa3072, sealed in the database$' < "$W/sk-create.txt" \
+  && contains 'CN=Homelab Release Signing' < "$W/sk-create.txt" \
+  && ok "signing-key create: an RSA-3072 key sealed in the database and a code-signing certificate" || fail "signing-key create $(cat "$W/sk-create.txt")"
+SKS=$(awk '/^  certificate/ {print $2}' "$W/sk-create.txt")
+sk show release | contains 'the key opens and matches the certificate' && ok "signing-key show opens the key and checks it against the certificate" || fail "signing-key show"
+! sk create release >/dev/null 2>&1 && ! sk create Bad_Name >/dev/null 2>&1 && ! sk create x --key-label y >/dev/null 2>&1 \
+  && ok "signing-key create refuses a duplicate, a bad name, and a token label without a token" || fail "signing-key create refusals"
+sk list | contains -E '^release +builds +rsa3072 +file +- +active$' && ok "signing-key list" || fail "signing-key list $(sk list)"
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$SKS" | jq -e '.profile == "code-signing" and .exportable == false and .has_key == false' >/dev/null \
+  && ok "the certificate is code-signing, not exportable, no key" || fail "managed certificate JSON"
+openssl x509 -in <("${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$SKS" | jq -r .certificate_pem) -noout -ext extendedKeyUsage | contains 'Code Signing' \
+  && ok "the managed certificate has the codeSigning EKU" || fail "managed certificate EKU"
+[ "$(code "${AUTH[@]}" "$U/api/v1/certificates/$SKS/key.pem")" = 403 ] && contains 'never leaves the server' < "$W/last.json" \
+  && [ "$(code "${AUTH[@]}" -d '{"password":"pfx-password-1"}' "$U/api/v1/certificates/$SKS/pfx")" = 403 ] \
+  && ok "API: key.pem and PFX of a managed key are refused (403)" || fail "API managed key downloads $(cat "$W/last.json")"
+# Ordinary code-signing certificates keep their downloadable key.
+"${C[@]}" "${AUTH[@]}" -d '{"profile":"code-signing","common_name":"Plain Code Signing"}' "$U/api/v1/certificates" > "$W/cs-plain.json"
+CPS=$(jq -r .certificate.serial "$W/cs-plain.json")
+[ "$(code "${AUTH[@]}" "$U/api/v1/certificates/$CPS/key.pem")" = 200 ] && [ "$(code "${AUTH[@]}" -d '{"password":"pfx-password-1"}' "$U/api/v1/certificates/$CPS/pfx")" = 200 ] \
+  && ok "API: an ordinary code-signing certificate still downloads its key and PFX" || fail "ordinary code-signing downloads"
+# The web UI: admin, a team admin, a team viewer and an outsider.
+SA="$W/skadm.cookies" SD="$W/dora.cookies" SE="$W/eve.cookies" SF="$W/finn.cookies"
+pwlogin "$SA" skadm skadm-password-12 >/dev/null; pwlogin "$SD" dora dora-password-123 >/dev/null
+pwlogin "$SE" eve eve-password-1234 >/dev/null; pwlogin "$SF" finn finn-password-123 >/dev/null
+[ "$(code -b "$SA" "$U/certs/$SKS/key.pem")" = 403 ] && "${C[@]}" -b "$SA" "$U/certs/$SKS/bundle.zip" -o "$W/sk.zip" \
+  && ! unzip -l "$W/sk.zip" | grep -q '\.key$' && "${C[@]}" -b "$SA" "$U/certs/$SKS" | contains 'managed signing key <a href="/signing/release">release</a>' \
+  && ok "web: key.pem refused, the ZIP has no key, the certificate page names the managed key" || fail "web managed key downloads"
+SAX=$(csrf "$SA")
+BUILDS=$("${C[@]}" -b "$SA" "$U/signing" | grep -o '<option value="[0-9]*" >builds</option>' | grep -o '[0-9]\+')
+[ "$(code -b "$SA" --data-urlencode "csrf=$SAX" -d "name=web-key&team=$BUILDS&cn=Web+Signing&days=365&key_type=ecdsa-p256&store=file&approval=on" "$U/signing")" = 303 ] \
+  && "${C[@]}" -b "$SA" "$U/signing/web-key" | contains 'Every signature needs a second person' \
+  && sk show web-key | contains 'ecdsa-p256, sealed in the database' && ok "web: an admin creates an ECDSA key with approval required" || fail "web create signing key"
+"${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" -d "name=web-key&key_type=rsa3072" "$U/signing" | contains 'already exists' \
+  && "${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" -d "name=-x&key_type=rsa3072" "$U/signing" | contains 'invalid signing key name' \
+  && ok "web: duplicate and invalid names are shown on the form" || fail "web create refusals"
+"${C[@]}" -b "$SD" "$U/" | contains 'href="/signing"' && "${C[@]}" -b "$SD" "$U/signing" | contains 'href="/signing/release"' \
+  && ! "${C[@]}" -b "$SD" "$U/signing" | grep -q 'Create signing key' \
+  && [ "$(code -b "$SD" --data-urlencode "csrf=$(csrf "$SD")" -d "name=dora-key&key_type=rsa3072" "$U/signing")" = 403 ] \
+  && ok "web: a team admin sees the Signing page and the team's keys, but can't create keys" || fail "web team admin signing"
+[ "$(code -b "$SE" "$U/signing/release")" = 200 ] && ! "${C[@]}" -b "$SE" "$U/" | grep -q 'href="/signing"' \
+  && [ "$(code -b "$SF" "$U/signing/release")" = 404 ] && ! "${C[@]}" -b "$SF" "$U/signing" | grep -q 'release' \
+  && [ "$(code -b "$SE" --data-urlencode "csrf=$(csrf "$SE")" "$U/signing/release/retire")" = 403 ] \
+  && ok "web: a team viewer can look but not retire; an outsider doesn't see the key" || fail "web signing visibility"
+# Renewal keeps the key and moves it to the new certificate.
+"${C[@]}" "${AUTH[@]}" -d '{}' "$U/api/v1/certificates/$SKS/renew" > "$W/sk-renew.json"
+SKS2=$(jq -r .certificate.serial "$W/sk-renew.json")
+jq -e '.certificate.exportable == false and .private_key == null' "$W/sk-renew.json" >/dev/null && sk show release | contains "^  certificate   $SKS2 " \
+  && sk show release | contains 'the key opens and matches the certificate' \
+  && ok "renewal: the new certificate is not exportable either, and the key follows it" || fail "managed renewal $(cat "$W/sk-renew.json")"
+sk update release --approval on | contains 'required (four-eyes)' && sk update release --approval off | contains 'not required' \
+  && ok "signing-key update --approval on/off" || fail "signing-key update"
+"${C[@]}" -b "$SA" -o /dev/null --data-urlencode "csrf=$SAX" "$U/signing/web-key/approval"
+sk show web-key | contains 'not required' && ok "web: the approval switch" || fail "web approval switch"
+# Retiring revokes the certificate; the key can't be used any more.
+"${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" "$U/signing/web-key/retire" | contains 'Retired: the key can no longer sign' \
+  && sk retire release | contains 'status        retired' && ! sk retire release >/dev/null 2>&1 \
+  && ok "retire, from the web and the CLI (twice is refused)" || fail "retire signing keys"
+WKS=$(sk show web-key | awk '/^  certificate/ {print $2}')
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$SKS2" | jq -e '.status == "revoked" and .revocation_reason == "cessationOfOperation"' >/dev/null \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$WKS" | jq -e '.status == "revoked"' >/dev/null \
+  && ! sk show release | grep -q 'key check' && ! sk update release --approval on >/dev/null 2>&1 \
+  && ok "retired keys: certificates revoked (cessationOfOperation), no key check, no more changes" || fail "retired key state"
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=1000" > "$W/sk-audit.json"
+[ "$(jq '[.[] | select(.action == "signing_key.create")] | length' "$W/sk-audit.json")" = 2 ] \
+  && [ "$(jq '[.[] | select(.action == "signing_key.retire")] | length' "$W/sk-audit.json")" = 2 ] \
+  && jq -e 'any(.[]; .action == "signing_key.create" and .target == "signing-key:web-key" and .actor == "web:skadm")' "$W/sk-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "signing_key.update" and .detail.require_approval == true)' "$W/sk-audit.json" >/dev/null \
+  && ok "audit: signing_key.create, update and retire" || fail "signing key audit"
 
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

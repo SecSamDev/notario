@@ -3,6 +3,7 @@
 mod admin;
 mod device;
 pub(crate) mod mfa;
+mod signing;
 mod ssh;
 mod sso;
 mod teams;
@@ -52,6 +53,8 @@ pub struct Ctx {
     pub can_teams: bool,
     /// SSH certificates: some grant has `ssh-user` or `ssh-host`.
     pub can_ssh: bool,
+    /// Managed signing keys: administrators and team admins.
+    pub can_signing: bool,
     /// An administrator whose rights wait for a second factor (`auth.require_mfa_for_admins`).
     pub needs_mfa: bool,
 }
@@ -71,6 +74,7 @@ impl Ctx {
             can_audit: p.has(Scope::Audit),
             can_teams: p.admin || !user.memberships.is_empty(),
             can_ssh: p.has(Scope::SshUser) || p.has(Scope::SshHost),
+            can_signing: p.admin || !p.team_admin_of.is_empty(),
             needs_mfa: user.needs_mfa,
             flash: None,
         }
@@ -354,6 +358,7 @@ pub fn router() -> Router<AppState> {
         .merge(admin::router())
         .merge(device::router())
         .merge(ssh::router())
+        .merge(signing::router())
         .merge(mfa::router())
         .merge(teams::router())
         .merge(sso::router())
@@ -768,6 +773,8 @@ struct CertPage {
     can_keys: bool,
     can_revoke: bool,
     can_renew: bool,
+    /// The managed signing key this certificate belongs to.
+    signing_key: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -797,8 +804,11 @@ async fn cert_detail(
     if let Some((k, m)) = flash {
         ctx = ctx.flash(k, m);
     }
+    let signing_key =
+        if c.exportable { None } else { db::signing_key_by_cert(&s.db, &c.serial).await?.map(|k| k.name) };
     let p = &u.principal;
     Ok(render(CertPage {
+        signing_key,
         can_keys: p.allows_cert(Scope::Keys, &c),
         can_revoke: p.allows_cert(Scope::Revoke, &c),
         can_renew: p.allows_cert(Scope::Issue, &c),
