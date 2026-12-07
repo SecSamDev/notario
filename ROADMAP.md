@@ -406,8 +406,21 @@ Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-2
   2. the signing call;
   3. `signtool /di`;
   4. `signtool timestamp /tr https://ca/tsa /td sha256`.
-- The exact `.dig`/`.signed` encoding must be checked against real signtool on win11-vm before
-  building on it (first task of the release).
+- **The `.dig`/`.signed` format was checked on 2026-12-07** on the archolos win11 VM.
+  - **Setup:**
+    - signtool 10.0.28000 from the NuGet package `Microsoft.Windows.SDK.BuildTools`: only `signtool.exe` and `mssign32.dll`, in a temp dir, with nothing installed;
+    - a Notario `code-signing` certificate, RSA-3072.
+  - **`signtool sign /fd sha256 /f leaf.cer /dg DIR file…`** writes two files per input:
+    - `file.dig`: base64 with no newline (44 characters) of the 32-byte **SHA-256 of the CMS signed attributes**. These are the `[0]` authenticatedAttributes re-tagged as a SET (0x31), the standard CMS signing input. The attributes are SpcSpOpusInfo, contentType = SpcIndirectDataContext, SpcStatementType = individual, and messageDigest.
+    - `file.p7u`: the unsigned PKCS#7. It contains only the leaf certificate, and the same digest sits as a placeholder in the SignerInfo signature field.
+  - **The server signs** with RSA PKCS#1 v1.5 over the pre-hashed digest, which is `openssl pkeyutl -sign -pkeyopt digest:sha256` on the decoded `.dig`. That is `CaKey::sign` with a prehash; no CMS on the server.
+  - **`file.dig.signed`:** the raw signature, base64 with no newline, in the same directory.
+  - **`signtool sign /di DIR file…`** embeds it.
+  - **Verified:** `signtool verify /pa` gives "Successfully verified" for a `.exe` and a `.ps1`, and `Get-AuthenticodeSignature` says `Valid`. This needed the root in LocalMachine\Root and the intermediate in LocalMachine\CA, because `/dg` doesn't include the chain. A real deployment trusts the root through the installers anyway.
+  - **Gotchas:**
+    - CurrentUser\Root import pops a confirmation dialog, so it hangs over SSH;
+    - `signtool verify` has no `/ac` option.
+  - **Not tested yet:** `.msi`, ECDSA keys, and `signtool timestamp /tr` (needs the TSA, slice 1).
 - Integrate with signtool-rs and the battleguard xtask later (separate repositories).
 
 ### 4. RFC 3161 TSA
