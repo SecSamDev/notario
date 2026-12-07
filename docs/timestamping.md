@@ -2,8 +2,11 @@
 
 Notario 0.7 can act as an RFC 3161 timestamp authority (TSA). A timestamp proves that a hash
 existed at a given time. Code signing uses it so a signature stays valid after the signing
-certificate expires. `signtool /tr`, `Set-AuthenticodeSignature -TimestampServer`,
-`osslsigncode -ts`, `jarsigner -tsa` and `openssl ts` all speak it.
+certificate expires. `signtool /tr`, `osslsigncode -ts`, `jarsigner -tsa` and `openssl ts`
+all speak it. Windows PowerShell 5.1's `Set-AuthenticodeSignature -TimestampServer` does
+**not**: it sends the older Authenticode timestamp request (`signtool /t`), which Notario
+refuses with HTTP 415. Sign scripts with PowerShell, then timestamp them with `signtool
+timestamp /tr`.
 
 - **Endpoint:** `POST http://<ca>/tsa`, also over HTTPS. It takes a DER `TimeStampReq` with
   `Content-Type: application/timestamp-query` and answers with `application/timestamp-reply`.
@@ -36,8 +39,9 @@ Then restart the server. `tsa init` does the following:
 - **Nobody can request a `timestamping` certificate** through the web UI, the API or ACME. Only
   `tsa init` makes one.
 - **The default key is RSA-3072**, the same as code-signing certificates, because every
-  Authenticode verifier accepts it. ECDSA keys (`--key-type ecdsa-p256`) give smaller tokens and
-  verify with OpenSSL. Check your oldest Windows verifier before using them for Authenticode.
+  Authenticode verifier accepts it. ECDSA keys (`--key-type ecdsa-p256`) give smaller tokens.
+  They verify with OpenSSL and with signtool on Windows 11. Check older Windows versions before
+  relying on them.
 - `notario-server status` shows the TSA, and `backup` includes `tsa.key` and `tsa.crt`. A key on
   a token is not in the backup, and `backup` says so.
 
@@ -85,11 +89,22 @@ openssl ts -verify -data build.tar.gz -in build.tsr -CAfile root.crt
 ```
 
 ```powershell
-# Windows: Authenticode with signtool or PowerShell
+# Windows: Authenticode with signtool
 signtool sign /fd SHA256 /f codesign.pfx /p <password> /tr http://ca.lan/tsa /td SHA256 app.exe
 signtool timestamp /tr http://ca.lan/tsa /td SHA256 app.exe      # an already signed file
-Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -TimestampServer http://ca.lan/tsa -HashAlgorithm SHA256
+signtool verify /pa /tw app.exe                                    # /tw warns when there is no timestamp
+
+# PowerShell scripts: sign without -TimestampServer, then add the RFC 3161 timestamp with signtool
+Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -HashAlgorithm SHA256
+signtool timestamp /tr http://ca.lan/tsa /td SHA256 script.ps1
 ```
+
+Checked on Windows 11 (build 26200) with signtool 10.0.28000: `sign /tr` and `timestamp /tr` on
+EXEs and a `.ps1`, with RSA-3072 and ECDSA P-256 TSA keys. `signtool verify /pa /tw` reports
+the timestamp chain Root → Intermediate → TSA with no warnings, and timestamps made before a
+`--replace` still verify afterwards. As with code signing itself, the machine must trust the
+root (installers put it in `LocalMachine\Root`) and find the intermediate, which tokens carry
+when the client asks for certificates, as signtool does.
 
 ```sh
 # osslsigncode (cross-compiled Windows binaries): -ts is RFC 3161, -t is the older Authenticode protocol

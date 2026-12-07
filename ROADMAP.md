@@ -103,7 +103,12 @@ Later candidates, not scheduled:
       - **e2e section 16, plus a TSA on SoftHSM in section 10.**
       - **Fuzzing:** `cargo fuzz run tsa_request`: 8.4M runs in 15 min, clean after the fix.
       - **Full e2e:** 331 checks green, with Docker, SoftHSM and lego and nothing skipped (work dir in `/dev/shm`).
-    - **Not tested yet:** `signtool timestamp /tr` and `signtool verify /pa /tw` on the win11 VM (waiting for the go-ahead that the VM is free), RSA versus ECDSA TSA keys with Authenticode, and a timestamp on an MSI.
+    - **Checked on the win11 VM on 2026-12-07** (build 26200, signtool 10.0.28000 from the NuGet package; only `signtool.exe` + `mssign32.dll` in a temp dir, without the manifests or the package's `wintrust.dll`, which break side-by-side loading):
+      - **Results:** `signtool sign /tr`, and `signtool timestamp /tr` on an already signed EXE and a `.ps1`, with an RSA-3072 TSA and then an ECDSA P-256 one after `--replace`. `signtool verify /pa /tw` gives "Successfully verified", 0 warnings, and the timestamp chain Root → Intermediate → TSA. Files timestamped by the old RSA key still verify after the rotation (checked by the TSA certificate's SHA-1 in `/v` output).
+      - **Setup:** a throwaway server on archolos, reached from the guest through `ssh -R 18080`. The root went into `LocalMachine\Root` and the intermediate into `LocalMachine\CA`, and both were removed afterwards. The VM is stopped.
+      - **Finding:** Windows PowerShell 5.1's `Set-AuthenticodeSignature -TimestampServer` sends the legacy Authenticode request (base64 `SPC_TIME_STAMP_REQUEST`, 1.3.6.1.4.1.311.3.2.1, as `application/octet-stream`), not RFC 3161, so it gets a 415. The docs now say to sign the script, then run `signtool timestamp /tr`. Serving the legacy protocol is a candidate for later.
+      - **Gotcha:** `Get-AuthenticodeSignature` on a copy of a catalog-signed system binary (`whoami.exe`) reports the Microsoft catalog signature, not the embedded one. Test with unsigned binaries, or read `signtool verify /v`.
+    - **Not tested yet:** a timestamp on an MSI, and ECDSA TSA keys on Windows versions before 11.
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
 Notes for later slices:
