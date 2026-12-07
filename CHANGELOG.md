@@ -11,8 +11,8 @@ All notable changes to this project are documented here. The format follows
 - Hybrid post-quantum TLS key exchange (X25519MLKEM768) everywhere Notario uses TLS: the HTTPS
   listener, the `notario` CLI, the endpoint scanner, SMTP, webhooks, OIDC and audit forwarding.
   Classical-only clients still connect.
-- The endpoint scanner records each endpoint's TLS version and key-exchange group: a **Key
-  exchange** column (post-quantum or classical) on the Endpoints page, and `tls_version`,
+- The endpoint scanner records each endpoint's TLS version and key-exchange group: a post-quantum
+  or classical badge under **Serving** on the Endpoints page, and `tls_version`,
   `kx_group` and `post_quantum` in `GET /api/v1/endpoints`. Migration `0014_endpoint_kx`.
 - `docs/post-quantum.md`: what is covered, how to turn on the hybrid key exchange in nginx,
   Apache, HAProxy, Go servers and OpenSSH, and why certificates stay ECDSA for now.

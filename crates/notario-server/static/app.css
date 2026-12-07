@@ -47,6 +47,7 @@ tr:last-child td { border-bottom: none; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; border: 1px solid currentColor; white-space: nowrap; }
 .badge.valid { color: var(--ok); } .badge.expiring { color: var(--warn); } .badge.expired, .badge.revoked { color: var(--bad); }
 .badge.neutral { color: var(--muted); }
+.kx { margin-top: 4px; }
 form.stack { display: grid; gap: 14px; }
 label { display: grid; gap: 4px; font-weight: 600; font-size: 0.9rem; }
 label .hint { font-weight: 400; color: var(--muted); font-size: 0.82rem; }

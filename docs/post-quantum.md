@@ -37,7 +37,7 @@ negotiated with each endpoint:
 - **post-quantum:** a hybrid ML-KEM group such as `X25519MLKEM768`.
 - **classical:** anything else, for example `X25519` or `secp256r1`.
 
-The Endpoints page shows this in the **Key exchange** column. `GET /api/v1/endpoints` returns
+The Endpoints page shows it under **Serving**. `GET /api/v1/endpoints` returns
 `tls_version`, `kx_group` and `post_quantum` (null until the next successful scan). The scanner
 offers the hybrid group first, so `classical` means the server does not support it.
 

@@ -1,6 +1,6 @@
 <div class="card table-wrap" style="padding:0">
 <table>
-  <thead><tr><th>Endpoint</th><th>Status</th><th>Serving</th><th>Key exchange</th><th>Last scan</th>{% if manage %}<th></th>{% endif %}</tr></thead>
+  <thead><tr><th>Endpoint</th><th>Status</th><th>Serving</th><th>Last scan</th>{% if manage %}<th></th>{% endif %}</tr></thead>
   <tbody>
   {% for e in endpoints %}
   <tr{% if e.muted %} class="muted"{% endif %}>
@@ -11,9 +11,9 @@
       {% if let Some(d) = e.detail %}<div class="small muted">{{ d }}</div>{% endif %}</td>
     <td class="small">{% if let Some(serial) = e.observed_serial %}{% if e.is_ours() %}<a class="mono" href="/certs/{{ serial }}">{{ serial }}</a>{% else %}<span class="mono">{{ serial }}</span>{% endif %}
       {% if let Some(subj) = e.observed_subject %}<div class="muted">{{ subj }}</div>{% endif %}
-      {% if let Some(na) = e.observed_not_after %}<div class="muted">until {{ crate::db::fmt_date(*na) }}</div>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>
-    <td class="small nowrap">{% if let Some(g) = e.kx_group %}{% if e.is_post_quantum() %}<span class="badge valid" title="Hybrid post-quantum key exchange: recorded traffic stays safe from a future quantum computer.">post-quantum</span>{% else %}<span class="badge neutral" title="Classical key exchange only. See the post-quantum docs to turn on X25519MLKEM768.">classical</span>{% endif %}
-      <div class="mono muted">{{ g }}</div>{% if let Some(v) = e.tls_version %}<div class="muted">{{ v }}</div>{% endif %}{% else %}<span class="muted">–</span>{% endif %}</td>
+      {% if let Some(na) = e.observed_not_after %}<div class="muted">until {{ crate::db::fmt_date(*na) }}</div>{% endif %}{% else %}<span class="muted">–</span>{% endif %}
+      {% if let Some(g) = e.kx_group %}<div class="kx">{% if e.is_post_quantum() %}<span class="badge valid" title="Hybrid post-quantum key exchange: recorded traffic stays safe from a future quantum computer.">post-quantum</span>{% else %}<span class="badge neutral" title="Classical key exchange only. See the post-quantum docs to turn on X25519MLKEM768.">classical</span>{% endif %}
+        <span class="muted"><span class="mono">{{ g }}</span>{% if let Some(v) = e.tls_version %}, {{ v }}{% endif %}</span></div>{% endif %}</td>
     <td class="small nowrap">{% if let Some(t) = e.last_scan_at %}{{ crate::db::fmt_ts(*t) }}{% else %}<span class="muted">never</span>{% endif %}</td>
     {% if manage %}<td class="nowrap">{% if e.manageable %}
       <form method="post" action="/endpoints/{{ e.id }}/scan" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button class="secondary" type="submit">Scan</button></form>

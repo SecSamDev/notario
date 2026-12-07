@@ -11,7 +11,7 @@ FreeIPA/Dogtag and AD CS.
   - remote code signing and a timestamp authority;
   - metrics, SIEM export and MFA for local accounts.
 
-**Order:** 0.4.0 hardening and operations, then 0.5.0 SSH CA, then 0.6.0 code signing and TSA Added 2026-12-04: a post-quantum slice (PQ-1) between the 0.5.0 release and 0.6.0; see "Post-quantum" below.
+**Order:** 0.4.0 hardening and operations, then 0.5.0 SSH CA, then 0.6.0 post-quantum TLS (PQ-1, added 2026-12-04; see "Post-quantum" below), then 0.7.0 code signing and TSA (planned as 0.6.0 until 2026-12-07).
 
 **Decisions:**
 
@@ -43,7 +43,7 @@ Later candidates, not scheduled:
   - Served now: `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. The KRL route and `known_hosts` moved to slice 4 (they need `ssh_certs`).
 - [x] 0.5.0 slice 3: CLI login through the web UI (device flow hosted by Notario, §2 below). Done 2026-12-03 on `feat/0.5`; full e2e 248 checks green (section 12, plus SoftHSM and lego). Changes from §2:
   - **CLI sessions are rows in `sessions` with `kind = 'cli'`**, not `api_tokens.kind`. Disabling a user, password changes and resets, "log out everywhere" and turning 2FA off (`downgrade_sessions`) end or downgrade them with no extra code, and the token pages are unchanged. Cookies only match `kind = 'web'` and bearer tokens only `kind = 'cli'`. Tokens are `notario_cli_<random>`; `ApiCaller.credential` is `Token { spec, team }` or `Session { .. }`.
-  - **Pending device codes are in memory** (`device.rs`, like the pending 2FA step): 10 minutes, 5 per address, 1,000 in total, 10 wrong codes per web user then 15 minutes' pause. Migrations: `0012_cli_sessions`, then `0013_ssh` (slice 4), `0014_endpoint_kx` (PQ-1), `0015_signing` (0.6.0).
+  - **Pending device codes are in memory** (`device.rs`, like the pending 2FA step): 10 minutes, 5 per address, 1,000 in total, 10 wrong codes per web user then 15 minutes' pause. Migrations: `0012_cli_sessions`, then `0013_ssh` (slice 4), `0014_endpoint_kx` (PQ-1), `0015_signing` (0.7.0).
   - The session's principal comes from `web::user_principal`, shared with web sessions, so `require_mfa_for_admins` applies to CLI sessions approved from a password-only admin login.
   - `[auth] cli_session_hours` (default 12, max 720); `notario login --web [--hours]`, `notario logout`, `notario whoami` for sessions, Settings → Command-line sessions with **End**.
   - Not done: a manual look at `/device` in a real browser (the e2e drives the forms with curl).
@@ -77,9 +77,9 @@ Later candidates, not scheduled:
 - [x] PQ-1 (TLS part): hybrid post-quantum key exchange. Done 2026-12-07 on `feat/pq-1`. e2e 285 checks green with SoftHSM: `SKIP_ACME=1`, and no Docker on archolos, so lego, the installer containers and the pwsh parse were skipped. What was built:
   - **aws-lc-rs provider, X25519MLKEM768 first:** rustls, tokio-rustls, axum-server (`tls-rustls-no-provider`), reqwest (`rustls-tls-webpki-roots-no-provider`) and lettre (`aws-lc-rs`).
     - reqwest and axum-server have no provider of their own, so `tls::ensure_provider()` (server) and `client::ensure_provider()` (CLI) install it before every client is built. Without it, reqwest panics, as the unit tests did.
-    - No cmake was needed on Linux. The Dockerfile installs cmake and nasm anyway, for the Windows cross-build. **Not verified yet:** `docker build` and the Windows `notario.exe` cross-build (no Docker access here).
+    - No cmake was needed on Linux. The Dockerfile installs cmake and nasm anyway, for the Windows cross-build. Verified 2026-12-07: `docker build` works, including the Windows `notario.exe` cross-build, and the full e2e passes 305 checks with Docker and SoftHSM and nothing skipped.
   - **Scanner:** migration `0014_endpoint_kx` (`tls_version`, `kx_group`).
-    - It is shown in the Endpoints **Key exchange** column (post-quantum or classical) and in the API as `tls_version`, `kx_group` and `post_quantum`.
+    - It is shown under **Serving** on the Endpoints page (a post-quantum or classical badge) and in the API as `tls_version`, `kx_group` and `post_quantum`.
     - The unit test `probe_reports_the_key_exchange_group` runs a rustls server per group set.
   - **e2e section 6d2:**
     - `openssl s_client -groups X25519MLKEM768` negotiates the hybrid group.
@@ -88,7 +88,7 @@ Later candidates, not scheduled:
   - `docs/post-quantum.md`, linked from README, docs/README.md and web-ui.md.
   - archolos lacks `unzip`; for the e2e, put a stand-in on PATH or install it.
 - [x] PQ-1 (rest): our own `ring` use moved to aws-lc-rs; `ring` is no longer in the tree (`cargo tree -i ring` is empty). Done 2026-12-07. The API is ring-compatible apart from test helpers (`EcdsaKeyPair::from_pkcs8` without rng, `RsaKeyPair::public_key()`). That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
-- [ ] 0.6.0 code signing + TSA
+- [ ] 0.7.0 code signing + TSA
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
 Notes for later slices:
@@ -368,9 +368,9 @@ Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-2
   - Wait until Firefox, Windows and OpenSSL clients are confirmed.
 - **Out of scope for now:**
   - ML-DSA for SSH;
-  - ML-DSA for Authenticode: check Microsoft's support when 0.6.0 is planned.
+  - ML-DSA for Authenticode: check Microsoft's support when 0.7.0 is planned.
 
-## 0.6.0: code-signing service and timestamp authority
+## 0.7.0: code-signing service and timestamp authority
 
 ### 1. Managed signing keys
 

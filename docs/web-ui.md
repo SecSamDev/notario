@@ -105,7 +105,7 @@ team. The token is shown once.
 What each TLS endpoint really serves: `ok`, `outdated` (a renewed certificate was never
 deployed), `foreign` (another CA's certificate), expiring, revoked, a name mismatch, a missing
 intermediate or `unreachable`. Names come from the active TLS server certificates; add other
-`host:port` entries by hand and mute the ones you don't care about. The **Key exchange** column
+`host:port` entries by hand and mute the ones you don't care about. Under **Serving**, each endpoint
 shows whether the last handshake was [post-quantum](post-quantum.md) (a hybrid ML-KEM group such
 as X25519MLKEM768) or classical.
 
