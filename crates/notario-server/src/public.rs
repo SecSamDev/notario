@@ -31,6 +31,10 @@ pub struct DocVars {
     pub ssh_user_hours: u32,
     pub ssh_user_max_hours: u32,
     pub ssh_host_days: u32,
+    /// Whether this server answers timestamp requests, and the TSA URL the code-signing page
+    /// uses: this server's `/tsa`, or a public TSA when there is none.
+    pub tsa_local: bool,
+    pub tsa_url: String,
 }
 
 impl DocVars {
@@ -58,6 +62,12 @@ impl DocVars {
                 "system resolver".into()
             } else {
                 a.dns_resolvers.join(", ")
+            },
+            tsa_local: state.tsa.is_some(),
+            tsa_url: if state.tsa.is_some() {
+                format!("{}/tsa", state.cfg.http_base())
+            } else {
+                "http://timestamp.digicert.com".into()
             },
             ssh_user_fp: state.ssh.user.as_ref().map_or_else(|| "not set up".into(), |c| c.fingerprint()),
             ssh_host_fp: state.ssh.host.as_ref().map_or_else(|| "not set up".into(), |c| c.fingerprint()),
@@ -125,6 +135,11 @@ pub fn router() -> Router<AppState> {
         .route("/ca/intermediate.pem", get(int_pem))
         .route("/ca/intermediate.der", get(int_der))
         .route("/ca/chain.pem", get(chain_pem))
+        .route("/ca/tsa.crt", get(tsa_cert))
+        .route(
+            "/tsa",
+            axum::routing::post(timestamp).layer(axum::extract::DefaultBodyLimit::max(notario_core::tsa::MAX_REQUEST)),
+        )
         .route("/crl/intermediate.crl", get(crl_der))
         .route("/crl/intermediate.pem", get(crl_pem))
         .route("/ssh/user_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::User)))
@@ -185,6 +200,62 @@ async fn int_der(State(s): State<AppState>) -> Response {
 async fn chain_pem(State(s): State<AppState>) -> Response {
     file("application/x-pem-file", "notario-chain.pem", s.chain_pem())
 }
+/// The timestamp authority's certificate, for verifiers of tokens issued without `certReq`.
+async fn tsa_cert(State(s): State<AppState>) -> Response {
+    match &s.tsa {
+        Some(t) => file("application/x-pem-file", "notario-tsa.crt", notario_core::export::cert_pem(t.cert_der())),
+        None => (StatusCode::NOT_FOUND, "the timestamp authority is not set up\n").into_response(),
+    }
+}
+
+/// RFC 3161 over HTTP (section 3.4): a DER `TimeStampReq` in, a DER `TimeStampResp` out. Bad
+/// requests still get a 200 with a rejection inside, as the RFC asks; only transport
+/// problems (wrong content type, too large, no TSA) are HTTP errors.
+async fn timestamp(State(s): State<AppState>, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Response {
+    use notario_core::tsa::{Outcome, REQUEST_CONTENT_TYPE, RESPONSE_CONTENT_TYPE};
+    if s.tsa.is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "the timestamp authority is not set up\n").into_response();
+    }
+    let ct = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(REQUEST_CONTENT_TYPE) {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("send a DER TimeStampReq as {REQUEST_CONTENT_TYPE}\n"))
+            .into_response();
+    }
+    // A token key can be slow; don't let a flood of requests queue up on it unbounded.
+    let Ok(_slot) = s.tsa_slots.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let st = s.clone();
+    let answered = tokio::task::spawn_blocking(move || {
+        let tsa = st.tsa.as_ref().expect("checked above");
+        tsa.respond(&body, time::OffsetDateTime::now_utc())
+    })
+    .await;
+    let (der, outcome) = match answered {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("timestamp task failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let label = match &outcome {
+        Outcome::Granted { serial } => {
+            tracing::debug!("timestamp {serial} granted");
+            "granted"
+        }
+        Outcome::Rejected(r) => {
+            if r.failure == notario_core::tsa::Failure::SystemFailure {
+                tracing::error!("timestamp refused: {}", r.message);
+            } else {
+                tracing::debug!("timestamp refused ({}): {}", r.failure.as_str(), r.message);
+            }
+            r.failure.as_str()
+        }
+    };
+    crate::metrics::inc("notario_timestamps_total", &[("outcome", label)]);
+    ([(header::CONTENT_TYPE, RESPONSE_CONTENT_TYPE)], der).into_response()
+}
+
 async fn crl_der(State(s): State<AppState>) -> Result<Response, crate::error::ServiceError> {
     Ok(file("application/pkix-crl", "intermediate.crl", s.current_crl().await?))
 }

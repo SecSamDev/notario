@@ -8,6 +8,11 @@
   [PKCS#11 token](deployment.md#keys-on-a-hardware-token-pkcs11), a copy of the data dir no longer signs. An
   attacker on the running server still can, while the token is plugged in and the PIN is
   readable.
+- **Timestamp authority:** `/tsa` is public and signs any SHA-2 hash it is sent, which is
+  what a TSA does. Requests are at most 4 KiB, must be strict DER, and are parsed before
+  anything is signed (the parser is fuzzed). Signing runs at most `tsa.max_concurrent` at a
+  time. The TSA key can only sign timestamps: its certificate's only extended key usage is
+  `timeStamping`, marked critical.
 - **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
   `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
   `state` is single-use, expires after 10 minutes and is bound to the browser that started the
@@ -51,5 +56,4 @@
 - **Not implemented yet:**
   - OCSP (revocation is via CRL).
   - The tls-alpn-01 challenge.
-  - A built-in RFC 3161 timestamp server (use a public TSA when code signing).
   - Passkeys / WebAuthn (two-factor login is TOTP).

@@ -47,6 +47,10 @@ pub fn authority_info_access(ca_issuers: &[String]) -> Vec<u8> {
 }
 
 pub const OID_AIA: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
+/// extKeyUsage (RFC 5280, section 4.2.1.12).
+pub const OID_EKU: &[u64] = &[2, 5, 29, 37];
+/// id-kp-timeStamping.
+pub const OID_TIME_STAMPING: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 3, 8];
 
 #[cfg(test)]
 mod tests {

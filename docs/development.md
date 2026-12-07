@@ -6,7 +6,7 @@ cargo test --workspace                 # unit + chain tests (webpki, CRL, PFX, J
 #   NOTARIO_TEST_PKCS11_MODULE=…/libsofthsm2.so NOTARIO_TEST_PKCS11_TOKEN=… NOTARIO_TEST_PKCS11_PIN=… cargo test -p notario-core --features pkcs11
 scripts/e2e.sh /tmp/notario-e2e           # full bootstrap + API + CLI + web + installers + ACME (lego in docker)
 cargo deny check                       # licenses, RustSEC advisories, sources (deny.toml)
-(cd fuzz && cargo +nightly fuzz run ssh_pubkey -- -max_total_time=120)   # also: ssh_cert
+(cd fuzz && cargo +nightly fuzz run ssh_pubkey -- -max_total_time=120)   # also: ssh_cert, ssh_cert_parse, tsa_request
 ```
 
 The SSH tests compare against the real `ssh-keygen` (`-L` for certificates, `-Q` for KRLs)
@@ -44,6 +44,12 @@ when it is on `PATH`.
 - `notario login --web` approved and denied through the web forms: what a team operator's and a
   viewer's sessions may do, the polling errors, logout, ending a session in Settings,
   disabling the user, and `require_mfa_for_admins`.
+- The timestamp authority: `tsa init` and its refusals, the certificate's critical EKU,
+  `openssl ts -query | curl /tsa | openssl ts -verify` over HTTP and HTTPS (SHA-256/384/512,
+  with and without certReq, checked against the request), refusals (SHA-1, another policy, not
+  a request, content type, size), metrics, the inventory entry, the API refusing the
+  `timestamping` profile, the backup, `--replace`, and an ECDSA P-384 TSA key on the SoftHSM2
+  token.
 - `scripts/acme_probe.py`:
   - Negative ACME cases: missing or wrong EAB, bad nonce, forged signatures, disallowed names,
     cross-account access.

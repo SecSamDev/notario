@@ -20,6 +20,10 @@ pub struct Inner {
     pub vault: KeyVault,
     /// The SSH user and host CAs (each `None` until `ssh init` has created it).
     pub ssh: crate::keystore::SshCas,
+    /// The RFC 3161 timestamp authority (`None` until `tsa init` has created it).
+    pub tsa: Option<notario_core::tsa::Tsa>,
+    /// Timestamps signed at once (`tsa.max_concurrent`).
+    pub tsa_slots: tokio::sync::Semaphore,
     /// Serialises CRL generation.
     pub crl_lock: tokio::sync::Mutex<()>,
     /// Serialises KRL generation.

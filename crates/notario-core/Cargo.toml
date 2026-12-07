@@ -28,6 +28,12 @@ rand.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 rustls-pki-types = "1"
+# RFC 3161 timestamps: TSTInfo is declared here with `der`; the CMS SignedData around it comes
+# from `cms`, without its builder. cms 0.3 is a release candidate, so it is pinned exactly; all
+# three are already in the tree through p12-keystore.
+cms = { version = "=0.3.0-rc.2", default-features = false }
+der = { version = "0.8", features = ["derive", "oid", "alloc"] }
+x509-cert = { version = "0.3", default-features = false }
 cryptoki = { version = "0.12", optional = true }
 
 [dev-dependencies]

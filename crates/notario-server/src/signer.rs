@@ -169,6 +169,13 @@ impl AppState {
             .ok_or_else(|| ServiceError::Internal(anyhow::anyhow!("certificate vanished after insert")))
     }
 
+    /// Record the timestamp authority's certificate (made by `tsa init`) in the inventory, so
+    /// it shows on the certificates page, can be revoked, and gets expiry notifications.
+    pub async fn record_tsa_cert(&self, issued: &notario_core::Issued) -> ServiceResult<CertRow> {
+        let origin = Origin { source: "cli", requested_by: "cli", acme_account_id: None, ip: None, policy: None };
+        self.store(issued, Profile::Timestamping, None, &origin, None).await
+    }
+
     /// Generate a key pair on the server and issue a certificate for it.
     pub async fn issue_with_new_key(&self, p: &IssueParams, origin: Origin<'_>) -> ServiceResult<IssuedWithKey> {
         let mut req = p.leaf_request()?;

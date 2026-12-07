@@ -16,9 +16,14 @@ pub enum Profile {
     TlsClient,
     /// Authenticode / code signing (EXEs, MSIs, PowerShell scripts).
     CodeSigning,
+    /// The RFC 3161 timestamp authority's own certificate (critical EKU `timeStamping`).
+    /// Only `notario-server tsa init` issues it: it is not in [`Profile::ALL`], and
+    /// [`CertificateAuthority::issue_leaf`](crate::CertificateAuthority::issue_leaf) refuses it.
+    Timestamping,
 }
 
 impl Profile {
+    /// The profiles people and clients can request.
     pub const ALL: [Profile; 3] = [Profile::TlsServer, Profile::TlsClient, Profile::CodeSigning];
 
     pub fn as_str(self) -> &'static str {
@@ -26,6 +31,7 @@ impl Profile {
             Profile::TlsServer => "tls-server",
             Profile::TlsClient => "tls-client",
             Profile::CodeSigning => "code-signing",
+            Profile::Timestamping => "timestamping",
         }
     }
 
@@ -34,6 +40,7 @@ impl Profile {
             Profile::TlsServer => "TLS server (web / service)",
             Profile::TlsClient => "TLS client (mTLS)",
             Profile::CodeSigning => "Code signing (EXE / MSI / scripts)",
+            Profile::Timestamping => "Timestamp authority (RFC 3161)",
         }
     }
 
@@ -42,6 +49,7 @@ impl Profile {
         match self {
             Profile::TlsServer | Profile::TlsClient => 365,
             Profile::CodeSigning => 730,
+            Profile::Timestamping => 365 * 5,
         }
     }
 
@@ -51,6 +59,7 @@ impl Profile {
         match self {
             Profile::TlsServer | Profile::TlsClient => 825,
             Profile::CodeSigning => 1095,
+            Profile::Timestamping => 365 * 5,
         }
     }
 
@@ -72,6 +81,7 @@ impl FromStr for Profile {
             "tls-server" | "server" | "web" | "tls" => Ok(Profile::TlsServer),
             "tls-client" | "client" | "mtls" => Ok(Profile::TlsClient),
             "code-signing" | "codesigning" | "code" | "authenticode" => Ok(Profile::CodeSigning),
+            "timestamping" => Ok(Profile::Timestamping),
             other => Err(Error::Policy(format!("unknown profile '{other}'"))),
         }
     }

@@ -140,6 +140,10 @@ const COUNTER_HELP: &[(&str, &str)] = &[
     ),
     ("notario_acme_errors_total", "ACME error responses by RFC 8555 error type."),
     ("notario_ssh_certificates_issued_total", "SSH certificates signed since start, by kind (user, host)."),
+    (
+        "notario_timestamps_total",
+        "RFC 3161 timestamp requests answered, by outcome (granted, or the PKIFailureInfo name).",
+    ),
     ("notario_signing_errors_total", "Failed signing operations by operation (leaf, crl)."),
     ("notario_audit_forward_sent_total", "Audit events written to the SIEM connection ([audit.forward])."),
     ("notario_audit_forward_errors_total", "Audit forwarding failures by stage (connect, tls, write, db)."),

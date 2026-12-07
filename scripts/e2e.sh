@@ -756,6 +756,10 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   "$SRV" --data-dir "$HD" import-intermediate --cert "$W/intermediate-hsm.crt" --root "$W/root/root.crt" >/dev/null \
     && ok "import-intermediate matches the certificate against the token key" || fail "import-intermediate with the token key"
   "$SRV" --data-dir "$HD" status | contains "PKCS#11, token 'e2e-ca', key 'notario-intermediate'" && ok "status shows the token key" || fail "status shows the token key"
+  # The TSA follows the intermediate onto the token too.
+  "$SRV" --data-dir "$HD" tsa init --key-type ecdsa-p384 --key-label notario-tsa-e2e > "$W/tsa-hsm.txt"
+  [ ! -e "$HD/tsa.key" ] && grep -q 'key_label = "notario-tsa-e2e"' "$HD/config.toml" && contains "token 'e2e-ca', key 'notario-tsa-e2e'" < "$W/tsa-hsm.txt" \
+    && ok "pkcs11: tsa init puts the TSA key on the intermediate's token ([keys.tsa])" || fail "pkcs11: tsa init $(cat "$W/tsa-hsm.txt")"
   HTOKEN=$("$SRV" --data-dir "$HD" token e2e-hsm)
   printf '\n[metrics]\nenabled = true\nlisten = "127.0.0.1:19479"\n' >> "$HD/config.toml"
   "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
@@ -778,6 +782,12 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
     && ok "pkcs11: CRL signature verifies against the intermediate" || fail "pkcs11: CRL signature verifies"
   openssl crl -inform DER -in "$W/hsm.crl" -noout -text | tr 'a-f' 'A-F' | contains "$(echo "$HSERIAL" | tr 'a-f' 'A-F')" \
     && ok "pkcs11: revoked serial is in the CRL" || fail "pkcs11: revoked serial is in the CRL"
+  echo "timestamped on a token" > "$W/tsa-hsm.data"
+  openssl ts -query -data "$W/tsa-hsm.data" -sha256 -cert -out "$W/tsa-hsm.tsq" 2>/dev/null
+  curl -fsS -H 'Content-Type: application/timestamp-query' --data-binary @"$W/tsa-hsm.tsq" "http://127.0.0.1:$HHTTP/tsa" -o "$W/tsa-hsm.tsr"
+  openssl ts -verify -data "$W/tsa-hsm.data" -in "$W/tsa-hsm.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
+    && openssl ts -reply -in "$W/tsa-hsm.tsr" -token_out 2>/dev/null | openssl pkcs7 -inform DER -print 2>/dev/null | contains 'ecdsa-with-SHA384' \
+    && ok "pkcs11: an ECDSA P-384 timestamp signed on the token verifies (openssl ts -verify)" || fail "pkcs11: timestamp from the token"
   curl -fsS "http://127.0.0.1:19479/metrics" | contains 'key_backend="pkcs11"' && ok "pkcs11: metrics show the token key backend" || fail "pkcs11: metrics key backend"
   # The SSH CAs followed the intermediate onto the token: three keys, one token, one PIN.
   curl -fsS "http://127.0.0.1:$HHTTP/ssh/user_ca.pub" | contains '^ecdsa-sha2-nistp256 .* notario-ssh-user-ca@ca.lan$' \
@@ -788,7 +798,7 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
     && ok "pkcs11: status loads the intermediate and both SSH CAs from one token" || fail "pkcs11: status with SSH keys on the token"
   kill $HPID; wait $HPID 2>/dev/null || true
   "$SRV" --data-dir "$HD" backup --out "$W/hsm-backup.tar.gz" > "$W/hsm-backup.txt"
-  contains 'NOT in the backup: the intermediate key, the SSH user CA key, the SSH host CA key' < "$W/hsm-backup.txt" && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -qE '^(intermediate|ssh_user_ca|ssh_host_ca)\.key$' \
+  contains 'NOT in the backup: the intermediate key, the SSH user CA key, the SSH host CA key, the timestamp authority key' < "$W/hsm-backup.txt" && ! tar -tzf "$W/hsm-backup.tar.gz" | grep -qE '^(intermediate|ssh_user_ca|ssh_host_ca|tsa)\.key$' \
     && ok "pkcs11: backup warns that the token keys are not included" || fail "pkcs11: backup warning"
 else
   echo "SKIP PKCS#11 checks (no softhsm2-util / libsofthsm2.so)"
@@ -1204,6 +1214,110 @@ if command -v ssh-keygen >/dev/null; then
     echo "SKIP SSH installer container test (needs docker and ubuntu:26.04)"
   fi
 fi
+
+# 16. RFC 3161 timestamp authority: tsa init, POST /tsa on HTTP and HTTPS, openssl ts -verify
+TQ() { openssl ts -query "$@" 2>/dev/null; }
+tsa_post() { curl -sS -H 'Content-Type: application/timestamp-query' --data-binary @"$2" "$1/tsa" -o "$3" -w '%{http_code}'; }
+TH="http://127.0.0.1:$HTTP"
+echo "the build artefact to timestamp" > "$W/tsa.data"
+TQ -data "$W/tsa.data" -sha256 -cert -out "$W/tsa1.tsq"
+[ "$(tsa_post "$TH" "$W/tsa1.tsq" /dev/null)" = 503 ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "$TH/ca/tsa.crt")" = 404 ] \
+  && ok "/tsa answers 503 until tsa init has run" || fail "/tsa before tsa init"
+"$SRV" --data-dir "$D" tsa init > "$W/tsa-init.txt"
+[ -e "$D/tsa.key" ] && grep -q 'NOTARIO SEALED KEY' "$D/tsa.key" && contains 'Restart the server' < "$W/tsa-init.txt" \
+  && ok "tsa init: a sealed key file and a certificate" || fail "tsa init $(cat "$W/tsa-init.txt")"
+openssl x509 -in "$D/tsa.crt" -noout -text > "$W/tsa-crt.txt"
+contains -A1 'X509v3 Extended Key Usage: critical' < "$W/tsa-crt.txt" && grep -A1 'Extended Key Usage' "$W/tsa-crt.txt" | contains -x ' *Time Stamping' \
+  && contains 'Public-Key: (3072 bit)' < "$W/tsa-crt.txt" && contains -A1 'Key Usage: critical' < "$W/tsa-crt.txt" \
+  && openssl verify -CAfile "$W/root/root.crt" -untrusted "$W/intermediate.crt" -purpose timestampsign "$D/tsa.crt" >/dev/null \
+  && ok "TSA certificate: RSA-3072, critical EKU timeStamping only, verifies for the timestampsign purpose" || fail "TSA certificate $(cat "$W/tsa-crt.txt")"
+"$SRV" --data-dir "$D" tsa init > "$W/tsa-init2.txt" 2>&1 && fail "a second tsa init without --replace was accepted" || true
+contains 'already set up' < "$W/tsa-init2.txt" && ok "a second tsa init without --replace is refused" || fail "tsa init twice $(cat "$W/tsa-init2.txt")"
+"$SRV" --data-dir "$D" status | contains '^TSA: .*Timestamp Authority.*policy 1.3.6.1.4.1.32473.1, key file tsa.key, sealed' \
+  && ok "status shows the TSA" || fail "status TSA line"
+
+tsa_restart() {
+  kill $SPID; wait $SPID 2>/dev/null || true
+  "$SRV" --data-dir "$D" serve >> "$W/server.log" 2>&1 &
+  SPID=$!
+  trap 'kill $SPID 2>/dev/null || true' EXIT
+  for _ in $(seq 300); do curl -fsS "$TH/health" >/dev/null 2>&1 && break; sleep 0.2; done
+}
+tsa_restart
+curl -fsS "$TH/ca/tsa.crt" | cmp - "$D/tsa.crt" && ok "/ca/tsa.crt serves the TSA certificate" || fail "/ca/tsa.crt"
+curl -fsS "$TH/docs/code-signing" | contains "/tr http://ca.lan:$HTTP/tsa /td SHA256" && ok "the code-signing docs page uses this server's TSA" || fail "docs code-signing TSA URL"
+
+# SHA-256 with certReq over HTTP: the token carries the TSA certificate and the intermediate.
+[ "$(tsa_post "$TH" "$W/tsa1.tsq" "$W/tsa1.tsr")" = 200 ] \
+  && openssl ts -verify -data "$W/tsa.data" -in "$W/tsa1.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
+  && ok "openssl ts -query | curl http /tsa | openssl ts -verify (SHA-256, certReq, chain in the token)" || fail "timestamp over HTTP"
+openssl ts -reply -in "$W/tsa1.tsr" -text 2>/dev/null > "$W/tsa1.txt"
+contains 'Status: Granted' < "$W/tsa1.txt" && contains 'Policy OID: 1.3.6.1.4.1.32473.1' < "$W/tsa1.txt" \
+  && contains 'Accuracy: 0x01 seconds' < "$W/tsa1.txt" && contains -i 'Nonce: 0x' < "$W/tsa1.txt" \
+  && ok "the token: granted, policy, 1 s accuracy, nonce echoed" || fail "token fields $(cat "$W/tsa1.txt")"
+# SHA-384 without certReq over HTTPS: the verifier brings the TSA certificate.
+TQ -data "$W/tsa.data" -sha384 -out "$W/tsa2.tsq"
+"${C[@]}" -H 'Content-Type: application/timestamp-query' --data-binary @"$W/tsa2.tsq" "$U/tsa" -o "$W/tsa2.tsr"
+cat "$D/tsa.crt" "$W/intermediate.crt" > "$W/tsa-chain.pem"
+openssl ts -verify -data "$W/tsa.data" -in "$W/tsa2.tsr" -CAfile "$W/root/root.crt" -untrusted "$W/tsa-chain.pem" 2>/dev/null | contains 'Verification: OK' \
+  && ! openssl ts -verify -data "$W/tsa.data" -in "$W/tsa2.tsr" -CAfile "$W/root/root.crt" >/dev/null 2>&1 \
+  && ok "over HTTPS, SHA-384 without certReq: no certificates in the token, verifies with them supplied" || fail "timestamp over HTTPS"
+# SHA-512, checked against the request (imprint and nonce), and against other data.
+TQ -data "$W/tsa.data" -sha512 -cert -out "$W/tsa3.tsq"
+tsa_post "$TH" "$W/tsa3.tsq" "$W/tsa3.tsr" >/dev/null
+echo "something else" > "$W/tsa.other"
+openssl ts -verify -queryfile "$W/tsa3.tsq" -in "$W/tsa3.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
+  && ! openssl ts -verify -data "$W/tsa.other" -in "$W/tsa3.tsr" -CAfile "$W/root/root.crt" >/dev/null 2>&1 \
+  && ok "SHA-512: verifies against its request, not against other data" || fail "SHA-512 timestamp"
+
+# Refusals: a 200 with a rejection inside (RFC 3161), or an HTTP error for transport problems.
+tsa_reject() {  # name, request file, expected failure text
+  tsa_post "$TH" "$2" "$W/tsa-rej.tsr" >/dev/null
+  openssl ts -reply -in "$W/tsa-rej.tsr" -text 2>/dev/null | contains 'Status: Rejected' \
+    && openssl ts -reply -in "$W/tsa-rej.tsr" -text 2>/dev/null | contains -i "$3" \
+    && ok "refused: $1" || fail "refusal $1: $(openssl ts -reply -in "$W/tsa-rej.tsr" -text 2>&1)"
+}
+TQ -data "$W/tsa.data" -sha1 -out "$W/tsa-sha1.tsq"
+tsa_reject "a SHA-1 imprint (badAlg)" "$W/tsa-sha1.tsq" 'unrecognized or unsupported Algorithm'
+TQ -data "$W/tsa.data" -sha256 -tspolicy 1.2.3.4 -out "$W/tsa-pol.tsq"
+tsa_reject "another policy (unacceptedPolicy)" "$W/tsa-pol.tsq" 'requested TSA policy is not supported'
+printf 'not a request' > "$W/tsa-junk.tsq"
+tsa_reject "a body that is not a TimeStampReq (badDataFormat)" "$W/tsa-junk.tsq" 'wrong format'
+TQ -data "$W/tsa.data" -sha256 -tspolicy 1.3.6.1.4.1.32473.1 -out "$W/tsa-ownpol.tsq"
+tsa_post "$TH" "$W/tsa-ownpol.tsq" "$W/tsa-ownpol.tsr" >/dev/null
+openssl ts -reply -in "$W/tsa-ownpol.tsr" -text 2>/dev/null | contains 'Status: Granted' && ok "a request naming this TSA's policy is granted" || fail "own policy"
+[ "$(curl -s -o /dev/null -w '%{http_code}' --data-binary @"$W/tsa1.tsq" -H 'Content-Type: application/octet-stream' "$TH/tsa")" = 415 ] \
+  && ok "/tsa refuses other content types (415)" || fail "/tsa content type"
+head -c 5000 /dev/zero > "$W/tsa-big.tsq"
+[ "$(tsa_post "$TH" "$W/tsa-big.tsq" /dev/null)" = 413 ] && ok "/tsa refuses bodies over 4 KiB (413)" || fail "/tsa size limit"
+curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" > "$W/tsa-metrics.txt"
+contains 'notario_timestamps_total{outcome="granted"} 4' < "$W/tsa-metrics.txt" && contains 'notario_timestamps_total{outcome="badAlg"} 1' < "$W/tsa-metrics.txt" \
+  && ok "metrics count timestamps by outcome" || fail "timestamp metrics $(grep timestamps "$W/tsa-metrics.txt")"
+
+# The TSA certificate is in the inventory, and nobody can request another one.
+TSERIAL=$(openssl x509 -in "$D/tsa.crt" -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f')
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$TSERIAL" | jq -e '.profile == "timestamping"' >/dev/null \
+  && ok "the TSA certificate is in the inventory (profile timestamping)" || fail "TSA certificate in the inventory"
+[ "$(curl -s -o "$W/tsa-api.json" -w '%{http_code}' --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1" "${AUTH[@]}" \
+    -d '{"common_name":"rogue tsa","profile":"timestamping","days":30}' "$U/api/v1/certificates")" != 200 ] \
+  && contains 'tsa init' < "$W/tsa-api.json" && ok "the API refuses the timestamping profile" || fail "API timestamping profile $(cat "$W/tsa-api.json")"
+"$SRV" --data-dir "$D" backup --out "$W/tsa-backup.tar.gz" >/dev/null
+tar -tzf "$W/tsa-backup.tar.gz" | contains -x 'tsa.key' && tar -tzf "$W/tsa-backup.tar.gz" | contains -x 'tsa.crt' \
+  && ok "backup includes tsa.key and tsa.crt" || fail "backup TSA files"
+
+# Rotation: a new key and certificate; old timestamps still verify (the old certificate is not revoked).
+"$SRV" --data-dir "$D" tsa init --replace --key-type ecdsa-p256 > "$W/tsa-replace.txt"
+[ -e "$D/tsa.key.old-$TSERIAL" ] && [ -e "$D/tsa.crt.old-$TSERIAL" ] && contains "Replaced the TSA certificate $TSERIAL" < "$W/tsa-replace.txt" \
+  && ok "tsa init --replace keeps the old files as *.old-<serial>" || fail "tsa replace $(cat "$W/tsa-replace.txt")"
+tsa_restart
+TQ -data "$W/tsa.data" -sha256 -cert -out "$W/tsa4.tsq"
+tsa_post "$TH" "$W/tsa4.tsq" "$W/tsa4.tsr" >/dev/null
+openssl ts -verify -data "$W/tsa.data" -in "$W/tsa4.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
+  && openssl ts -reply -in "$W/tsa4.tsr" -token_out 2>/dev/null | openssl pkcs7 -inform DER -print 2>/dev/null | contains 'ecdsa-with-SHA256' \
+  && openssl ts -verify -data "$W/tsa.data" -in "$W/tsa1.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
+  && ok "after --replace: new ECDSA timestamps verify, and so does the one from the old key" || fail "timestamps after replace"
+[ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=tsa.create" | jq '[.[] | select(.actor == "cli")] | length')" = 2 ] \
+  && ok "audit: tsa.create for the first TSA and its replacement" || fail "audit tsa.create"
 
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

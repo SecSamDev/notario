@@ -2076,7 +2076,9 @@ version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
+ "cms",
  "cryptoki",
+ "der 0.8.3",
  "getrandom 0.4.3",
  "hex",
  "p12-keystore",
@@ -2091,6 +2093,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "time",
+ "x509-cert",
  "x509-parser",
 ]
 

@@ -38,6 +38,14 @@ impl DataDir {
     pub fn ssh_host_ca_key(&self) -> PathBuf {
         self.0.join("ssh_host_ca.key")
     }
+    /// Timestamp authority key, sealed with `master.key` (when it is not on a token).
+    pub fn tsa_key(&self) -> PathBuf {
+        self.0.join("tsa.key")
+    }
+    /// Timestamp authority certificate (PEM), issued by the intermediate.
+    pub fn tsa_cert(&self) -> PathBuf {
+        self.0.join("tsa.crt")
+    }
     pub fn tls_dir(&self) -> PathBuf {
         self.0.join("tls")
     }

@@ -22,14 +22,22 @@ Keep the PFX and its password secret (CI secret store, not the repo).
 
 ## Always timestamp
 
-A timestamp keeps the signature valid after the certificate expires. Any public RFC 3161 TSA
-works with a private CA, for example `http://timestamp.digicert.com` or
-`http://timestamp.sectigo.com`.
+A timestamp keeps the signature valid after the certificate expires.
+{% if v.tsa_local %}
+This server is an RFC 3161 timestamp authority: `{{ v.tsa_url }}` (also over HTTPS). Its
+timestamps verify on machines that trust the homelab root, which are the machines that trust
+these code-signing certificates anyway. For software shipped outside the homelab, use a public
+TSA such as `http://timestamp.digicert.com` instead.
+{% else %}
+Any public RFC 3161 TSA works with a private CA, for example `http://timestamp.digicert.com` or
+`http://timestamp.sectigo.com`. (This server can be its own TSA once an administrator runs
+`notario-server tsa init`.)
+{% endif %}
 
 ## Windows: signtool (Windows SDK)
 
 ```powershell
-signtool sign /fd SHA256 /f codesign.pfx /p <password> /tr http://timestamp.digicert.com /td SHA256 /d "My App" app.exe
+signtool sign /fd SHA256 /f codesign.pfx /p <password> /tr {{ v.tsa_url }} /td SHA256 /d "My App" app.exe
 signtool verify /pa /v app.exe
 ```
 
@@ -37,7 +45,7 @@ signtool verify /pa /v app.exe
 
 ```powershell
 $pfx = Get-PfxCertificate -FilePath codesign.pfx
-Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -TimestampServer http://timestamp.digicert.com -HashAlgorithm SHA256
+Set-AuthenticodeSignature -FilePath script.ps1 -Certificate $pfx -TimestampServer {{ v.tsa_url }} -HashAlgorithm SHA256
 Get-AuthenticodeSignature script.ps1
 ```
 
@@ -48,7 +56,7 @@ With the `AllSigned` execution policy, also add the code-signing certificate to
 
 ```sh
 osslsigncode sign -pkcs12 codesign.pfx -pass '<password>' -n "My App" \
-  -t http://timestamp.digicert.com -h sha256 -in app.exe -out app-signed.exe
+  -ts {{ v.tsa_url }} -h sha256 -in app.exe -out app-signed.exe
 curl -fsSLO {{ v.http_base }}/ca/root.crt
 osslsigncode verify -CAfile root.crt -in app-signed.exe
 ```
@@ -61,10 +69,20 @@ base64-encoded in a CI secret:
 
 ```sh
 echo "$CODESIGN_PFX_B64" | base64 -d > /tmp/cs.pfx
-osslsigncode sign -pkcs12 /tmp/cs.pfx -pass "$CODESIGN_PASS" -t http://timestamp.digicert.com -h sha256 -in app.exe -out app-signed.exe
+osslsigncode sign -pkcs12 /tmp/cs.pfx -pass "$CODESIGN_PASS" -ts {{ v.tsa_url }} -h sha256 -in app.exe -out app-signed.exe
 rm -f /tmp/cs.pfx
 ```
 
+{% if v.tsa_local %}
+## Timestamp a file without signing it
+
+```sh
+curl -fsSLO {{ v.http_base }}/ca/root.crt
+openssl ts -query -data build.tar.gz -sha256 -cert -out build.tsq
+curl -fsS -H 'Content-Type: application/timestamp-query' --data-binary @build.tsq {{ v.tsa_url }} -o build.tsr
+openssl ts -verify -data build.tar.gz -in build.tsr -CAfile root.crt
+```
+{% endif %}
 ## Notes
 
 - SmartScreen reputation is a separate system: a private CA does not give SmartScreen

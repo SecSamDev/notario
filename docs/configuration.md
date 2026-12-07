@@ -19,6 +19,9 @@
 | `acme.dns_resolvers` | system | DNS servers for dns-01, e.g. `["10.0.0.1"]` or `["10.0.0.1:5353"]` |
 | `keys.intermediate.backend` | `file` | `file` (`intermediate.key`) or `pkcs11`, with `module`, `token_label`, `key_label`, `pin_file`. See [Keys on a hardware token](deployment.md#keys-on-a-hardware-token-pkcs11) |
 | `keys.ssh_user.backend`, `keys.ssh_host.backend` | `file` | `file` (sealed `ssh_user_ca.key` / `ssh_host_ca.key`) or `pkcs11`, same fields. Written by `init` and `ssh init`. See [SSH certificate authority](ssh.md) |
+| `keys.tsa.backend` | `file` | `file` (sealed `tsa.key`) or `pkcs11`, same fields. Written by `tsa init`. See [Timestamp authority](timestamping.md) |
+| `tsa.policy_oid` | `1.3.6.1.4.1.32473.1` | Policy OID in every timestamp (the default is an example OID: set your own). Requests naming another policy are refused |
+| `tsa.max_concurrent` | 8 | Timestamp requests signed at the same time (1 to 256); more wait |
 | `metrics.enabled` / `listen` / `bearer_token_file` | `false` / `127.0.0.1:9469` / none | Prometheus metrics on a separate listener. See [Monitoring](monitoring.md) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
@@ -54,5 +57,6 @@
 | `tls-server` | P-256 | 365 / 825 | serverAuth (+ clientAuth), SANs required, CDP + AIA |
 | `tls-client` | P-256 | 365 / 825 | clientAuth |
 | `code-signing` | RSA-3072 | 730 / 1095 | codeSigning |
+| `timestamping` | RSA-3072 | 1825 / 1825 | timeStamping only, critical. Only `notario-server tsa init` issues it (see [Timestamp authority](timestamping.md)) |
 
 825 days is Apple's limit for TLS certificates that chain to a user-installed root.
