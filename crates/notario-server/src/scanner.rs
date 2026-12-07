@@ -64,6 +64,9 @@ pub struct Classification {
     pub not_after: Option<i64>,
     /// Whether the server sends our intermediate (None when the certificate isn't ours).
     pub chain_complete: Option<bool>,
+    /// Negotiated TLS version and key-exchange group (None when the handshake failed).
+    pub tls_version: Option<String>,
+    pub kx_group: Option<String>,
 }
 
 impl Classification {
@@ -77,6 +80,8 @@ impl Classification {
             issuer: None,
             not_after: None,
             chain_complete: None,
+            tls_version: None,
+            kx_group: None,
         }
     }
 }
@@ -124,6 +129,8 @@ pub fn classify(
         issuer: Some(info.issuer.clone()),
         not_after: Some(info.not_after.unix_timestamp()),
         chain_complete: None,
+        tls_version: None,
+        kx_group: None,
     };
     if inspect::verify_signed_by(leaf, ca_der).is_err() {
         c.status = Status::Foreign;
@@ -205,10 +212,10 @@ impl ServerCertVerifier for ObserveOnly {
 fn connector() -> tokio_rustls::TlsConnector {
     static C: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
     C.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default protocol versions")
+            .expect("aws-lc-rs supports the default protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ObserveOnly(provider)))
             .with_no_client_auth();
@@ -217,8 +224,32 @@ fn connector() -> tokio_rustls::TlsConnector {
     .clone()
 }
 
-/// Connect and return the certificate chain the server sends (leaf first).
-pub async fn probe(host: &str, port: u16, sni: &str, timeout: Duration) -> Result<Vec<Vec<u8>>, String> {
+/// What a successful handshake showed.
+#[derive(Debug, Default)]
+pub struct Probed {
+    /// The certificates the server sent, leaf first.
+    pub chain: Vec<Vec<u8>>,
+    /// "TLS 1.3" or "TLS 1.2".
+    pub tls_version: Option<String>,
+    /// The key-exchange group, e.g. "X25519MLKEM768" (hybrid post-quantum) or "X25519".
+    pub kx_group: Option<String>,
+}
+
+/// Is this key-exchange group post-quantum (ML-KEM, alone or in a hybrid)?
+pub fn is_post_quantum(group: &str) -> bool {
+    group.to_ascii_uppercase().contains("MLKEM")
+}
+
+fn version_name(v: rustls::ProtocolVersion) -> String {
+    match v {
+        rustls::ProtocolVersion::TLSv1_3 => "TLS 1.3".into(),
+        rustls::ProtocolVersion::TLSv1_2 => "TLS 1.2".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Connect and return what the server sends and what was negotiated.
+pub async fn probe(host: &str, port: u16, sni: &str, timeout: Duration) -> Result<Probed, String> {
     let host_ip = host.trim_matches(|c| c == '[' || c == ']');
     let addrs: Vec<std::net::SocketAddr> = match host_ip.parse::<IpAddr>() {
         Ok(ip) => vec![(ip, port).into()],
@@ -248,8 +279,13 @@ pub async fn probe(host: &str, port: u16, sni: &str, timeout: Duration) -> Resul
         .await
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
-    let certs = tls.get_ref().1.peer_certificates().unwrap_or_default();
-    Ok(certs.iter().map(|c| c.as_ref().to_vec()).collect())
+    let conn = tls.get_ref().1;
+    let certs = conn.peer_certificates().unwrap_or_default();
+    Ok(Probed {
+        chain: certs.iter().map(|c| c.as_ref().to_vec()).collect(),
+        tls_version: conn.protocol_version().map(version_name),
+        kx_group: conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name())),
+    })
 }
 
 // ------------------------------------------------------------------ storage
@@ -270,6 +306,8 @@ pub struct Endpoint {
     pub observed_issuer: Option<String>,
     pub observed_not_after: Option<i64>,
     pub chain_complete: Option<bool>,
+    pub tls_version: Option<String>,
+    pub kx_group: Option<String>,
     pub last_scan_at: Option<i64>,
     pub last_change_at: Option<i64>,
     pub created_at: i64,
@@ -287,6 +325,10 @@ impl Endpoint {
     /// Needs attention: a bad status, or our certificate without its intermediate.
     pub fn is_problem(&self) -> bool {
         matches!(self.status.as_deref(), Some(s) if s != "ok") || self.chain_complete == Some(false)
+    }
+    /// The last handshake used a post-quantum (hybrid) key exchange.
+    pub fn is_post_quantum(&self) -> bool {
+        self.kx_group.as_deref().is_some_and(is_post_quantum)
     }
     /// The observed certificate is in our database (link it).
     pub fn is_ours(&self) -> bool {
@@ -311,7 +353,8 @@ impl Endpoint {
 }
 
 const COLS: &str = "id, host, port, sni, source, muted, status, detail, observed_sha256, observed_serial, \
-    observed_subject, observed_issuer, observed_not_after, chain_complete, last_scan_at, last_change_at, created_at";
+    observed_subject, observed_issuer, observed_not_after, chain_complete, tls_version, kx_group, last_scan_at, \
+    last_change_at, created_at";
 
 pub async fn list(db: &Db) -> Result<Vec<Endpoint>> {
     Ok(sqlx::query_as::<_, Endpoint>(sqlx::AssertSqlSafe(format!(
@@ -458,9 +501,9 @@ async fn successor(db: &Db, row: &CertRow) -> Result<Option<String>> {
 
 // ------------------------------------------------------------------ running scans
 
-async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Vec<Vec<u8>>, String>) -> Classification {
-    let chain = match result {
-        Ok(c) => c,
+async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Probed, String>) -> Classification {
+    let Probed { chain, tls_version, kx_group } = match result {
+        Ok(p) => p,
         Err(msg) => return Classification::unreachable(msg),
     };
     let lookup = async {
@@ -480,7 +523,10 @@ async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Vec<Vec<u8>>, S
             (None, None)
         }
     };
-    classify(&chain, &e.host, state.ca.cert_der(), row.as_ref(), next.as_deref(), now())
+    let mut c = classify(&chain, &e.host, state.ca.cert_der(), row.as_ref(), next.as_deref(), now());
+    c.tls_version = tls_version;
+    c.kx_group = kx_group;
+    c
 }
 
 async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()> {
@@ -488,7 +534,8 @@ async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()>
     let changed = e.status.as_deref() != Some(c.status.as_str());
     sqlx::query(
         "UPDATE endpoints SET status = ?, detail = ?, observed_sha256 = ?, observed_serial = ?, observed_subject = ?,
-           observed_issuer = ?, observed_not_after = ?, chain_complete = ?, last_scan_at = ?,
+           observed_issuer = ?, observed_not_after = ?, chain_complete = ?, tls_version = ?, kx_group = ?,
+           last_scan_at = ?,
            last_change_at = CASE WHEN ? THEN ? ELSE last_change_at END
          WHERE id = ?",
     )
@@ -500,6 +547,8 @@ async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()>
     .bind(&c.issuer)
     .bind(c.not_after)
     .bind(c.chain_complete)
+    .bind(&c.tls_version)
+    .bind(&c.kx_group)
     .bind(t)
     .bind(changed)
     .bind(t)
@@ -671,6 +720,56 @@ mod tests {
         assert!(c.detail.contains("Someone else"));
 
         assert_eq!(classify(&[], "nas.lan", &ca_der, None, None, now).status, Status::Unreachable);
+    }
+
+    /// A one-connection TLS server on localhost that offers only `groups`; returns its port.
+    async fn tls_server(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> u16 {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let ca = ca("Scanner Test CA");
+        let key = KeyAlgorithm::EcdsaP256.generate().unwrap();
+        let req = LeafRequest {
+            profile: Profile::TlsServer,
+            subject: Subject::cn("localhost"),
+            sans: parse_sans(["localhost"]).unwrap(),
+            days: 30,
+            client_auth: false,
+        };
+        let der = ca.issue_leaf_with_key(&req, &key, &CaUrls::default()).unwrap().der;
+        let provider =
+            rustls::crypto::CryptoProvider { kx_groups: groups, ..rustls::crypto::aws_lc_rs::default_provider() };
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(tcp).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn probe_reports_the_key_exchange_group() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let pq = tls_server(vec![kx_group::X25519MLKEM768, kx_group::X25519]).await;
+        let p = probe("127.0.0.1", pq, "localhost", Duration::from_secs(5)).await.unwrap();
+        assert_eq!(p.chain.len(), 1);
+        assert_eq!(p.tls_version.as_deref(), Some("TLS 1.3"));
+        assert_eq!(p.kx_group.as_deref(), Some("X25519MLKEM768"));
+        assert!(is_post_quantum(p.kx_group.as_deref().unwrap()));
+
+        let classical = tls_server(vec![kx_group::SECP256R1]).await;
+        let p = probe("127.0.0.1", classical, "localhost", Duration::from_secs(5)).await.unwrap();
+        assert_eq!(p.kx_group.as_deref(), Some("secp256r1"));
+        assert!(!is_post_quantum("secp256r1") && !is_post_quantum("X25519"));
     }
 
     #[tokio::test]

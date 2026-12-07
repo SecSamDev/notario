@@ -116,9 +116,16 @@ fn save_config(c: &ClientConfig) -> Result<()> {
     Ok(())
 }
 
+/// Make aws-lc-rs the process-wide rustls provider, once: it offers the hybrid post-quantum key
+/// exchange X25519MLKEM768 first. reqwest is built without a provider and panics without one.
+pub fn ensure_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Download the root certificate from the server for bootstrapping, without trusting the
 /// connection: the caller must check the fingerprint.
 pub fn fetch_root_unverified(server: &str) -> Result<String> {
+    ensure_provider();
     let client = reqwest::blocking::Client::builder().danger_accept_invalid_certs(true).build()?;
     let url = format!("{}/ca/root.crt", server.trim_end_matches('/'));
     let pem = client
@@ -182,6 +189,7 @@ impl Api {
     }
 
     pub fn new(server: &str, token: &str) -> Result<Api> {
+        ensure_provider();
         let mut b = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(120));
         // NOTARIO_CA_FILE (e.g. /etc/notario/root.crt for system jobs) wins over the root
         // pinned at login. reqwest trusts only its built-in roots otherwise.

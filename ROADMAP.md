@@ -43,7 +43,7 @@ Later candidates, not scheduled:
   - Served now: `/ssh/user_ca.pub` and `/ssh/host_ca.pub`. The KRL route and `known_hosts` moved to slice 4 (they need `ssh_certs`).
 - [x] 0.5.0 slice 3: CLI login through the web UI (device flow hosted by Notario, §2 below). Done 2026-12-03 on `feat/0.5`; full e2e 248 checks green (section 12, plus SoftHSM and lego). Changes from §2:
   - **CLI sessions are rows in `sessions` with `kind = 'cli'`**, not `api_tokens.kind`. Disabling a user, password changes and resets, "log out everywhere" and turning 2FA off (`downgrade_sessions`) end or downgrade them with no extra code, and the token pages are unchanged. Cookies only match `kind = 'web'` and bearer tokens only `kind = 'cli'`. Tokens are `notario_cli_<random>`; `ApiCaller.credential` is `Token { spec, team }` or `Session { .. }`.
-  - **Pending device codes are in memory** (`device.rs`, like the pending 2FA step): 10 minutes, 5 per address, 1,000 in total, 10 wrong codes per web user then 15 minutes' pause. Migrations: `0012_cli_sessions`, then `0013_ssh` (slice 4), `0014_signing` (0.6.0).
+  - **Pending device codes are in memory** (`device.rs`, like the pending 2FA step): 10 minutes, 5 per address, 1,000 in total, 10 wrong codes per web user then 15 minutes' pause. Migrations: `0012_cli_sessions`, then `0013_ssh` (slice 4), `0014_endpoint_kx` (PQ-1), `0015_signing` (0.6.0).
   - The session's principal comes from `web::user_principal`, shared with web sessions, so `require_mfa_for_admins` applies to CLI sessions approved from a password-only admin login.
   - `[auth] cli_session_hours` (default 12, max 720); `notario login --web [--hours]`, `notario logout`, `notario whoami` for sessions, Settings → Command-line sessions with **End**.
   - Not done: a manual look at `/device` in a real browser (the e2e drives the forms with curl).
@@ -74,7 +74,20 @@ Later candidates, not scheduled:
   - **`scripts/check-docs.py`:** relative links, images and GitHub heading anchors in `*.md` and `docs/`; run by e2e section 7.
   - UI items seen in the screenshots: at 1280 px the nav wraps "Docs" onto a second line; the footer shows 0.4.0 until the version bump (re-run `scripts/screenshots.sh` after bumping to 0.5.0, so the images show it).
 - [x] **0.5.0 released 2026-12-04** (tag `v0.5.0` on `main`): TOTP, CLI login through the browser, the SSH CA, the installers' CLI and SSH setup, and the `docs/` guides with screenshots regenerated at 0.5.0. The nav wrap at 1280 px is still open (a small CSS fix).
-- [ ] PQ-1: hybrid post-quantum TLS key exchange (rustls `ring` → `aws-lc-rs`, X25519MLKEM768), the scanner reports each endpoint's key-exchange group, and `docs/post-quantum.md`. See "Post-quantum" below.
+- [x] PQ-1 (TLS part): hybrid post-quantum key exchange. Done 2026-12-07 on `feat/pq-1`. e2e 285 checks green with SoftHSM: `SKIP_ACME=1`, and no Docker on archolos, so lego, the installer containers and the pwsh parse were skipped. What was built:
+  - **aws-lc-rs provider, X25519MLKEM768 first:** rustls, tokio-rustls, axum-server (`tls-rustls-no-provider`), reqwest (`rustls-tls-webpki-roots-no-provider`) and lettre (`aws-lc-rs`).
+    - reqwest and axum-server have no provider of their own, so `tls::ensure_provider()` (server) and `client::ensure_provider()` (CLI) install it before every client is built. Without it, reqwest panics, as the unit tests did.
+    - No cmake was needed on Linux. The Dockerfile installs cmake and nasm anyway, for the Windows cross-build. **Not verified yet:** `docker build` and the Windows `notario.exe` cross-build (no Docker access here).
+  - **Scanner:** migration `0014_endpoint_kx` (`tls_version`, `kx_group`).
+    - It is shown in the Endpoints **Key exchange** column (post-quantum or classical) and in the API as `tls_version`, `kx_group` and `post_quantum`.
+    - The unit test `probe_reports_the_key_exchange_group` runs a rustls server per group set.
+  - **e2e section 6d2:**
+    - `openssl s_client -groups X25519MLKEM768` negotiates the hybrid group.
+    - X25519, and TLS 1.2 with P-256, still work. TLS 1.2 with only P-384 fails against a P-256 certificate, which is correct: in TLS 1.2 the groups also limit the certificate curve.
+    - The scanner check runs against `openssl s_server -groups`.
+  - `docs/post-quantum.md`, linked from README, docs/README.md and web-ui.md.
+  - archolos lacks `unzip`; for the e2e, put a stand-in on PATH or install it.
+- [ ] PQ-1 (rest): move our own `ring` use to aws-lc-rs, then drop `ring`. That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
 - [ ] 0.6.0 code signing + TSA
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
@@ -361,7 +374,7 @@ Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-2
 
 ### 1. Managed signing keys
 
-- Migration `0014_signing.sql` adds `signing_keys`:
+- Migration `0015_signing.sql` adds `signing_keys`:
   - `id, name, team_id, cert_serial, key_ref, backend, require_approval, created_by`;
   - `key_ref` is a vault-sealed PKCS#8 or a PKCS#11 label.
 - Created with `notario-server signing-key create NAME --team T [--pkcs11] [--approval]` or in
@@ -430,7 +443,7 @@ Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-2
   - `api/mod.rs` and `web/mod.rs`;
   - new `metrics.rs`, `forward.rs`, `totp.rs`, `ssh.rs`, `device.rs`, `codesign.rs`,
     `tsa.rs`.
-- Migrations `0010_audit_forward`, `0011_mfa`, `0012_cli_sessions`, `0013_ssh`, `0014_signing`.
+- Migrations `0010_audit_forward`, `0011_mfa`, `0012_cli_sessions`, `0013_ssh`, `0014_endpoint_kx`, `0015_signing`.
 - `crates/notario/src/{main.rs,client.rs}`, plus the new `ssh.rs` and `sign.rs`.
 - `templates/install/{linux.sh,windows.ps1}`, `templates/skill/*.md` and `templates/web/*`.
 - `scripts/e2e.sh`, `deny.toml` (only if a new license appears), `Dockerfile` (SoftHSM for

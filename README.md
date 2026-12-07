@@ -41,7 +41,8 @@ It has not been independently audited: read the [security notes](docs/security.m
 - **Endpoint scanner.** Connects to every name of the active TLS server certificates (plus
   `host:port` entries you add) and reports what each one really serves: `outdated` when a renewed
   certificate was never deployed, `foreign` for another CA's certificate, expiring, revoked,
-  name mismatches, unreachable hosts and missing intermediates.
+  name mismatches, unreachable hosts and missing intermediates. It also records each endpoint's
+  key exchange, so you can see which services are [post-quantum](docs/post-quantum.md).
 - **ACME server** (RFC 8555, http-01 + dns-01, External Account Binding). Caddy, Traefik,
   certbot, acme.sh, lego, cert-manager and OPNsense renew on their own.
 - **Trust installers** for Linux and Windows, served by the server with the root fingerprint

@@ -17,6 +17,7 @@ pub struct Validator {
 
 impl Validator {
     pub fn new(cfg: &AcmeConfig) -> anyhow::Result<Self> {
+        crate::tls::ensure_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::limited(10))

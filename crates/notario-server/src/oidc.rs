@@ -134,6 +134,7 @@ impl Provider {
             (_, None) => anyhow::bail!("oidc is enabled but has no client_secret_file (or NOTARIO_OIDC_CLIENT_SECRET)"),
         };
         anyhow::ensure!(!secret.is_empty(), "the OIDC client secret is empty");
+        crate::tls::ensure_provider();
         let mut b = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
@@ -774,6 +775,7 @@ mod tests {
 
     fn provider_for(f: &Fake) -> Provider {
         let cfg = OidcConfig { enabled: true, issuer: f.issuer.clone(), ..OidcConfig::default() };
+        crate::tls::ensure_provider();
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
         // '+' must reach the provider form-encoded inside the Basic credentials.
         Provider::with_client(&cfg, "https://notario.example.lan/auth/callback".into(), "s+cret".into(), http)
@@ -850,6 +852,7 @@ mod tests {
     async fn discovery_issuer_must_match() {
         let f = fake().await;
         let cfg = OidcConfig { enabled: true, issuer: format!("{}/", f.issuer), ..OidcConfig::default() };
+        crate::tls::ensure_provider();
         let p = Provider::with_client(&cfg, "https://x/cb".into(), "s".into(), reqwest::Client::new());
         let e = p.start("/".into()).await.err().unwrap().to_string();
         assert!(e.contains("issuer"), "{e}");
@@ -858,6 +861,7 @@ mod tests {
     #[tokio::test]
     async fn unreachable_provider_is_a_provider_error() {
         let cfg = OidcConfig { enabled: true, issuer: "http://127.0.0.1:9".into(), ..OidcConfig::default() };
+        crate::tls::ensure_provider();
         let p = Provider::with_client(&cfg, "https://x/cb".into(), "s".into(), reqwest::Client::new());
         assert!(matches!(p.start("/".into()).await, Err(Error::Provider(_))));
     }

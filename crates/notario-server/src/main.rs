@@ -368,7 +368,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info,sqlx=warn,hickory=warn".into()),
         )
         .init();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    tls::ensure_provider();
     let cli = Cli::parse();
     let data = DataDir(cli.data_dir.clone());
     let rt = tokio::runtime::Runtime::new()?;

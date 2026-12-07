@@ -235,6 +235,31 @@ jq -e 'any(.[]; .host=="nas.lan" and .source=="auto" and .port==443) and all(.[]
 [ "$(code "${KA[@]}" "$U/api/v1/endpoints")" = 200 ] && jq -e 'all(.[]; .host | endswith(".k8s.lan"))' "$W/last.json" >/dev/null \
   && ok "scanner: constrained tokens only see their own hosts" || fail "scanner: token filter"
 
+# 6d2. post-quantum key exchange (needs OpenSSL >= 3.5 for ML-KEM)
+if openssl list -kem-algorithms 2>/dev/null | grep -qi mlkem768; then
+  # -brief prints "Negotiated TLS1.3 group: X" for hybrid groups and "Peer Temp Key: X, N bits" otherwise.
+  tlsgroup() { echo | openssl s_client -connect "127.0.0.1:$HTTPS" -servername ca.lan -brief "$@" 2>&1 | grep -iE 'group|temp key' || true; }
+  tlsgroup -groups X25519MLKEM768 | contains 'X25519MLKEM768' \
+    && ok "HTTPS listener negotiates the hybrid post-quantum group X25519MLKEM768" || fail "PQ key exchange: $(tlsgroup -groups X25519MLKEM768)"
+  tlsgroup -groups X25519 | contains 'Temp Key: X25519,' && tlsgroup -groups P-256 -tls1_2 | contains -E 'prime256v1|P-256' \
+    && ok "HTTPS listener still serves classical-only clients (X25519; TLS 1.2 with P-256, the curve TLS 1.2 also needs for the P-256 certificate)" \
+    || fail "classical key exchange: $(tlsgroup -groups X25519) / $(tlsgroup -groups P-256 -tls1_2)"
+  serve_tls -cert "$W/scan2.pem" -cert_chain "$W/intermediate.crt" -key "$W/scan.key" -groups X25519MLKEM768:X25519
+  rescan
+  [ "$(ep | jq -r '[.tls_version, .kx_group, .post_quantum] | join(" ")')" = "TLS 1.3 X25519MLKEM768 true" ] \
+    && "${C[@]}" -b "$CJ" "$U/endpoints" | contains '>post-quantum<' \
+    && ok "scanner: records a hybrid post-quantum key exchange (API and Endpoints page)" || fail "scanner: PQ group ($(ep))"
+  kill $TPID; wait $TPID 2>/dev/null || true
+  serve_tls -cert "$W/scan2.pem" -cert_chain "$W/intermediate.crt" -key "$W/scan.key" -groups secp384r1
+  rescan
+  [ "$(ep | jq -r '[.kx_group, .post_quantum] | join(" ")')" = "secp384r1 false" ] \
+    && ok "scanner: records a classical-only key exchange" || fail "scanner: classical group ($(ep))"
+  kill $TPID; wait $TPID 2>/dev/null || true
+  rescan   # back to unreachable, as the checks above left it
+else
+  echo "SKIP post-quantum checks (OpenSSL without ML-KEM)"
+fi
+
 # 6e. users, teams and roles
 "$SRV" --data-dir "$D" team create payments --names '*.payments.lan' --profile tls-server --max-days 90 >/dev/null
 echo "alice-password-123" | "$SRV" --data-dir "$D" user add alice --password-stdin >/dev/null

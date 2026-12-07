@@ -27,4 +27,6 @@ cover installing and running Notario.
   logs.
 - [Security notes](security.md): how keys, logins, tokens and the other parts are protected,
   and what is not implemented yet.
+- [Post-quantum cryptography](post-quantum.md): the hybrid key exchange Notario uses, how to
+  find and fix classical-only services, and why certificates stay ECDSA for now.
 - [Development](development.md): tests, the end-to-end script, fuzzing and the screenshots.

@@ -292,6 +292,7 @@ enum TrustCmd {
 }
 
 fn main() -> Result<()> {
+    client::ensure_provider();
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Root { cmd } => match cmd {

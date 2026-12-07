@@ -7,6 +7,13 @@ use anyhow::{Context, Result};
 use notario_core::names::parse_sans;
 use notario_core::{KeyAlgorithm, LeafRequest, Profile, Subject, inspect};
 
+/// Make aws-lc-rs the process-wide rustls provider, once. It offers the hybrid post-quantum key
+/// exchange X25519MLKEM768 first. reqwest and axum-server are built without a provider of their
+/// own, so this must run before any client or listener is built (they panic otherwise).
+pub fn ensure_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 const SELF_CERT_DAYS: u32 = 90;
 const RENEW_BEFORE_DAYS: i64 = 30;
 

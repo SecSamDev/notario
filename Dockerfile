@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Builds notario-server plus notario client binaries for Linux and Windows (offered at /downloads).
 FROM rust:1.99-bookworm AS build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 \
+# cmake and nasm: aws-lc-sys (the rustls crypto provider) may need them, mostly for Windows.
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nasm \
  && rm -rf /var/lib/apt/lists/* && rustup target add x86_64-pc-windows-gnu
 WORKDIR /src
 ENV CARGO_TARGET_DIR=/src/target

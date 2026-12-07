@@ -324,6 +324,7 @@ async fn send_email(s: &AppState, to: &[String], d: &Digest) -> Result<()> {
 }
 
 async fn post_webhook(s: &AppState, url: &str, body: &Value) -> Result<()> {
+    crate::tls::ensure_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
