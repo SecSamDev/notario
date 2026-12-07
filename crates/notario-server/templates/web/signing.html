@@ -56,7 +56,7 @@
     <td class="small">{{ k.team }}</td>
     <td class="small"><a href="/certs/{{ k.cert_serial }}">{{ k.cert_subject }}</a><div class="muted">expires {{ k.cert_expires }}</div></td>
     <td class="small">{{ k.key_type }}<div class="muted">{{ k.place }}</div></td>
-    <td class="small">{% if k.approval %}required{% else %}<span class="muted">no</span>{% endif %}</td>
+    <td class="small">{% if k.approval %}required{% if k.pending > 0 %} <span class="badge expiring">{{ k.pending }} waiting</span>{% endif %}{% else %}<span class="muted">no</span>{% endif %}</td>
     <td>{% if k.retired.is_some() %}<span class="badge revoked">retired</span>{% else %}<span class="badge valid">active</span>{% endif %}</td>
   </tr>
   {% endfor %}

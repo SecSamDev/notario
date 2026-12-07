@@ -7,12 +7,9 @@ inventory, except that its key can't be downloaded: `key.pem`, the PFX and the k
 ZIP bundle are refused (HTTP 403), in the web UI and the API alike.
 
 This is the alternative to a code-signing PFX in a CI secret store. A leaked PFX signs anything
-until someone notices. A managed key can only be used through Notario. Once signing is enabled
-(below), each signature is audited and can need a second person's approval.
-
-> **Signing with the keys comes in the next part of 0.7:** `POST /api/v1/sign` (a digest in, a
-> signature out), the `sign` scope, the approval flow, and `notario sign` for signtool's
-> `/dg` and `/di` steps. This part creates and manages the keys and their certificates.
+until someone notices. A managed key can only be used through Notario's signing API: the client hashes the file,
+Notario signs the digest, and every signature is audited. A key can require a second person's
+approval for each signature.
 
 Ordinary code-signing certificates (the `code-signing` profile on the **Issue** page, the API and
 `notario issue`) are unchanged: their key is generated or uploaded as before and stays
@@ -31,7 +28,8 @@ notario-server signing-key create hsm-release --pkcs11-module … --pkcs11-token
 
 - **Name:** 1 to 64 lowercase letters, digits and dashes. It is how the API, the CLI and the
   audit log refer to the key (`signing-key:<name>`).
-- **Team (`--team`):** the team whose admins may sign with the key once signing is enabled.
+- **Team (`--team`):** the team whose admins (and team tokens with the `sign` scope) may sign
+  with the key.
   Without one, the key is for administrators only. If the team is deleted, the key becomes
   administrator-only.
 - **Certificate:** the `code-signing` profile.
@@ -78,7 +76,93 @@ notario-server signing-key retire release
 - **Audit:** `signing_key.create`, `signing_key.update` and `signing_key.retire`, with target
   `signing-key:<name>`. Team audit views include their team's keys.
 
-## Signing in the meantime
+## Signing with a key
 
-Until the signing API arrives, sign with an ordinary code-signing certificate and timestamp
-with Notario's [timestamp authority](timestamping.md).
+The file never goes to Notario. signtool computes the digest of what it is about to sign
+(`/dg`), Notario signs that digest, and signtool embeds the signature (`/di`):
+
+```powershell
+$ca = "https://ca.lan"
+$h  = @{ Authorization = "Bearer $env:NOTARIO_TOKEN" }
+Invoke-WebRequest "$ca/api/v1/sign/keys/release/cert?format=der" -Headers $h -OutFile release.cer
+signtool sign /fd sha256 /f release.cer /dg . setup.exe          # writes setup.exe.dig
+$body = @{ key = "release"; digest_alg = "sha256"; file_name = "setup.exe"; reason = "release 1.2"
+           digest = (Get-Content -Raw setup.exe.dig).Trim() } | ConvertTo-Json
+$r = Invoke-RestMethod "$ca/api/v1/sign" -Method Post -Headers $h -ContentType application/json -Body $body
+Set-Content -NoNewline -Encoding ascii setup.exe.dig.signed $r.signature
+signtool sign /di . setup.exe                                     # embeds the signature
+signtool timestamp /tr "$ca/tsa" /td sha256 setup.exe
+```
+
+`notario sign` (coming in the next part of 0.7) wraps these steps.
+
+### The API
+
+| Call | What it does |
+|---|---|
+| `GET /api/v1/sign/keys` | The keys the caller may sign with: name, team, key type, `digest_algs`, `require_approval`, certificate. |
+| `GET /api/v1/sign/keys/{name}/cert` | The key's current certificate: PEM, `?format=der`, or `?chain=true` for PEM with the intermediate. |
+| `POST /api/v1/sign` | `{"key", "digest_alg": "sha256" \| "sha384", "digest": "<base64>", "file_name", "reason"}`. Returns `{"status": "signed", "signature": "<base64>"}`, or 202 with a `request_id` when the key needs approval. |
+| `GET /api/v1/sign/{id}` | A request's status: `pending`, `signed` (with `signature`), `denied`, `expired` or `failed`. |
+| `GET /api/v1/sign/requests` | Requests the caller may decide (`?all=true` for every status, `?key=`). |
+| `POST /api/v1/sign/{id}/approve`, `/deny` | Decide a request, with an optional `{"note"}`. |
+
+- **The signature** is what signtool expects in `.dig.signed`: RSA PKCS#1 v1.5 over the digest
+  (a DigestInfo), or a DER `ECDSA-Sig-Value`.
+- **Digest algorithms:** an RSA key signs SHA-256 and SHA-384 digests. An ECDSA key signs the
+  hash that matches its curve: P-256 with SHA-256, P-384 with SHA-384 (`signtool /fd sha384`).
+- **Limits:** the digest must have the algorithm's exact length. `file_name` (required, up to 260
+  characters) and `reason` (optional, up to 500) are for the audit log and the approver; control
+  characters are refused. A request body is at most 8 KiB.
+- **A retired key, or one whose certificate is revoked or expired, signs nothing.** Renew the
+  certificate first.
+
+### Who may sign
+
+Signing needs the `sign` scope. Like `ssh-host`, it is not part of `*`, so no existing token
+gains it.
+
+- **Administrators** may sign with every key.
+- **Team admins** may sign with their team's keys, from a command-line session
+  (`notario login --web`). Operators and viewers can't.
+- **API tokens** get `sign` only when it is named, with the keys they may use:
+  - a team token signs with its team's keys, or only with those listed in `--signing-key`;
+  - a global token must list its keys.
+
+  ```sh
+  notario-server token ci-release --team builds --scope sign --signing-key release
+  notario-server token nightly --scope sign --signing-key nightly
+  ```
+
+  The **API tokens** page has a **Signing keys** field for the same.
+- Keys of other teams look like they don't exist (404).
+
+### Approval (four-eyes)
+
+When a key requires approval, `POST /api/v1/sign` answers 202 with a `request_id`. The request
+waits an hour for a decision. The client polls `GET /api/v1/sign/{id}` until it is `signed` and
+takes the signature from there.
+
+- **Who decides:** an administrator, or an admin of the key's team, on the key's page under
+  **Signing** (Approve, with an optional note, or Deny), or through the API from a command-line
+  session. Tokens never decide.
+- **Not the requester:** nobody can decide their own request, and the user who made a token
+  can't decide that token's requests.
+- **Expiry and housekeeping:** an undecided request expires after an hour. Retiring a key denies
+  its pending requests. A key holds at most 50 pending requests. Finished requests are deleted
+  after 90 days; the audit log keeps them.
+- The approver signs: the signature is made when the request is approved.
+
+### Audit and metrics
+
+- **`sign.request`:** a request waiting for approval, or a refused request (outcome `denied`,
+  with the reason).
+- **`sign.approve`** and **`sign.deny`:** decisions, including refused ones (four-eyes).
+- **`sign.issue`:** a signature, recorded under the requester's name, with the key, digest,
+  file name, reason and certificate (and `approved_by` after an approval).
+- Every event has target `signing-key:<name>`, so team audit views include them.
+- The metric `notario_signatures_total{outcome}` counts `signed`, `pending`, `denied`, `refused`,
+  `expired` and `failed`.
+
+Timestamp the signed files with Notario's [timestamp authority](timestamping.md), so they keep
+validating after the certificate expires or the key is retired.

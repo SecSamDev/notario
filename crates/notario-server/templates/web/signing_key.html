@@ -15,6 +15,48 @@
     {% if let Some(t) = k.retired %}<dt>Retired</dt><dd>{{ t }}</dd>{% endif %}
   </dl>
 </div>
+<h2>Signing</h2>
+<div class="card small">
+  <p>Clients send the digest that <code>signtool sign /dg</code> wrote, and get the signature back for <code>signtool sign /di</code>:</p>
+  <pre>POST /api/v1/sign  {"key": "{{ k.name }}", "digest_alg": "sha256", "digest": "&lt;base64&gt;", "file_name": "setup.exe", "reason": "release 1.2"}</pre>
+  <p class="muted">The caller needs the <code>sign</code> scope: team admins of the key's team and administrators have it; a token gets it when it is created. See the code-signing docs for <code>notario sign</code>.</p>
+</div>
+{% if can_decide %}
+<h2>Requests</h2>
+{% if requests.is_empty() %}<p class="muted">No signing requests{% if k.approval %} yet{% else %}: this key signs at once, and every signature is in the audit log{% endif %}.</p>{% else %}
+<div class="card table-wrap" style="padding:0">
+<table>
+  <thead><tr><th>File</th><th>Requested by</th><th>Digest</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for r in requests %}
+  <tr>
+    <td>{{ r.file_name }}{% if !r.reason.is_empty() %}<div class="small muted">{{ r.reason }}</div>{% endif %}</td>
+    <td class="small">{{ r.requested_by }}<div class="muted">{{ r.created }}</div></td>
+    <td class="small mono" title="{{ r.digest }}">{{ r.digest_alg }}:{{ r.digest|truncate(16) }}</td>
+    <td class="small"><span class="badge {% if r.status == "signed" %}valid{% else if r.status == "pending" %}expiring{% else %}revoked{% endif %}">{{ r.status }}</span>
+      {% if r.status == "pending" %}<div class="muted">until {{ r.expires }}</div>{% endif %}
+      {% if !r.decided_by.is_empty() %}<div class="muted">by {{ r.decided_by }}</div>{% endif %}
+      {% if !r.note.is_empty() %}<div class="muted">{{ r.note }}</div>{% endif %}</td>
+    <td>
+      {% if r.decidable %}
+      <form method="post" action="/signing/{{ k.name }}/requests/{{ r.id }}/approve" class="actions" data-confirm="Sign {{ r.file_name }} for {{ r.requested_by }} with {{ k.name }}?">
+        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+        <input name="note" placeholder="note (optional)" style="max-width: 160px">
+        <button type="submit">Approve</button>
+      </form>
+      <form method="post" action="/signing/{{ k.name }}/requests/{{ r.id }}/deny" class="actions">
+        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+        <button type="submit" class="secondary">Deny</button>
+      </form>
+      {% else if r.own %}<span class="small muted">your request: someone else decides</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
+{% endif %}
 {% if ctx.is_admin && k.retired.is_none() %}
 <h2>Settings</h2>
 <form method="post" action="/signing/{{ k.name }}/approval" class="card stack">

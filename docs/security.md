@@ -17,6 +17,12 @@
   under its own name (the name is the AES-GCM associated data). The certificate row is marked
   not exportable, and every download path (`key.pem`, PFX, the ZIP bundle, API and web) checks
   it. Only administrators create, change or retire keys.
+- **Signing API:** the `sign` scope is never part of `*`; a token must also be granted the key
+  (its team's keys, or a list). The server only ever sees a digest, never the file. With
+  approval on, a second person signs off each digest, and nobody decides their own request
+  (nor the requests of a token they made). Every signature, request and decision is audited
+  with the digest and file name. Request bodies are capped at 8 KiB, digests must have the
+  exact length, and text fields are bounded and refuse control characters.
 - **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
   `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
   `state` is single-use, expires after 10 minutes and is bound to the browser that started the

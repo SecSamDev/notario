@@ -287,8 +287,8 @@ enum Cmd {
     /// Create an API token and print it.
     Token {
         name: String,
-        /// Scopes: read, issue, revoke, keys, audit, ssh-host (comma-separated). Default: `*`, which
-        /// is everything except ssh-host.
+        /// Scopes: read, issue, revoke, keys, audit, ssh-host, sign (comma-separated). Default: `*`,
+        /// which is everything except ssh-host and sign.
         #[arg(long, value_delimiter = ',', default_value = "*")]
         scope: Vec<String>,
         /// Allowed names, e.g. '*.k8s.lan', nas.lan, 10.0.5.0/24 (comma-separated or repeated).
@@ -306,6 +306,10 @@ enum Cmd {
         /// Make it a team token: limited to the team's names, profiles and validity too.
         #[arg(long)]
         team: Option<String>,
+        /// Signing keys a token with the `sign` scope may use (comma-separated or repeated).
+        /// Required for a global token; a team token defaults to its team's keys.
+        #[arg(long = "signing-key", value_delimiter = ',')]
+        signing_keys: Vec<String>,
     },
     /// Create an ACME External Account Binding key and print it.
     Eab {
@@ -567,13 +571,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }),
-        Cmd::Token { name, scope, names, profile, max_days, expires, team } => rt.block_on(async {
+        Cmd::Token { name, scope, names, profile, max_days, expires, team, signing_keys } => rt.block_on(async {
             let spec = scope::TokenSpec {
                 scopes: scope,
                 profiles: Some(profile),
                 name_patterns: Some(names),
                 max_days,
                 expires_at: scope::parse_expiry(&expires, db::now()).map_err(anyhow::Error::msg)?,
+                signing_keys: Some(signing_keys),
             }
             .validate()
             .map_err(anyhow::Error::msg)?;
@@ -585,6 +590,7 @@ fn main() -> Result<()> {
             if let Some(t) = &team {
                 web::check_team_token(&spec, t).map_err(anyhow::Error::msg)?;
             }
+            codesign::check_token_keys(&s, &spec, team.as_ref()).await.map_err(anyhow::Error::msg)?;
             let token = web::new_api_token(&s, &name, &spec, team.as_ref().map(|t| t.id), "cli").await?;
             let shown = team.as_ref().map(|t| format!("{}/{name}", t.name)).unwrap_or(name);
             audit::record(
@@ -1130,6 +1136,7 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         vault,
         ssh,
         tsa_slots,
+        sign_slots: tokio::sync::Semaphore::new(codesign::MAX_CONCURRENT),
         tsa,
         crl_lock: tokio::sync::Mutex::new(()),
         krl_lock: tokio::sync::Mutex::new(()),
@@ -1339,6 +1346,7 @@ async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
                 name_patterns: Some(names),
                 max_days,
                 expires_at: None,
+                signing_keys: None,
             }
             .validate_team()
             .map_err(anyhow::Error::msg)?;
@@ -1373,6 +1381,7 @@ async fn team_cmd(data: &DataDir, cmd: TeamCmd) -> Result<()> {
                     None => old.max_days,
                 },
                 expires_at: None,
+                signing_keys: None,
             }
             .validate_team()
             .map_err(anyhow::Error::msg)?;

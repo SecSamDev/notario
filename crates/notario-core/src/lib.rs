@@ -30,4 +30,4 @@ pub use keys::KeyAlgorithm;
 pub use names::San;
 pub use profiles::Profile;
 pub use rcgen::{KeyPair, PublicKeyData, RevocationReason};
-pub use signing::CaKey;
+pub use signing::{CaKey, DigestAlg};

@@ -7,6 +7,9 @@
 //! The SSH scopes (`ssh-user`, `ssh-host`) are *explicit*: `*` never includes them, so tokens
 //! made before they existed don't gain SSH powers. `ssh-user` is for people only (web and
 //! command-line sessions get it from their roles); tokens can have `ssh-host`.
+//!
+//! `sign` (managed code-signing keys) is explicit too. A token with it may sign with its
+//! team's keys, or with the keys listed in its `signing_keys`; a global token must list them.
 
 use crate::clientip::Cidr;
 use crate::db::CertRow;
@@ -27,17 +30,20 @@ pub enum Scope {
     SshUser,
     /// Get SSH host certificates for allowed names.
     SshHost,
+    /// Sign digests with managed code-signing keys.
+    Sign,
 }
 
 impl Scope {
     /// The scopes `*` stands for.
     pub const ALL: [Scope; 5] = [Scope::Read, Scope::Issue, Scope::Revoke, Scope::Keys, Scope::Audit];
     /// Scopes that must be named; `*` doesn't include them.
-    pub const EXPLICIT: [Scope; 2] = [Scope::SshUser, Scope::SshHost];
+    pub const EXPLICIT: [Scope; 3] = [Scope::SshUser, Scope::SshHost, Scope::Sign];
     /// Explicit scopes an API token may be given.
-    pub const TOKEN_EXPLICIT: [Scope; 1] = [Scope::SshHost];
+    pub const TOKEN_EXPLICIT: [Scope; 2] = [Scope::SshHost, Scope::Sign];
     /// Everything a token may be given.
-    pub const TOKEN: [Scope; 6] = [Scope::Read, Scope::Issue, Scope::Revoke, Scope::Keys, Scope::Audit, Scope::SshHost];
+    pub const TOKEN: [Scope; 7] =
+        [Scope::Read, Scope::Issue, Scope::Revoke, Scope::Keys, Scope::Audit, Scope::SshHost, Scope::Sign];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -48,6 +54,7 @@ impl Scope {
             Scope::Audit => "audit",
             Scope::SshUser => "ssh-user",
             Scope::SshHost => "ssh-host",
+            Scope::Sign => "sign",
         }
     }
 
@@ -65,6 +72,7 @@ impl Scope {
             Scope::Audit => "read the audit log",
             Scope::SshUser => "get an SSH user certificate for yourself",
             Scope::SshHost => "get SSH host certificates for the allowed names (not part of everything)",
+            Scope::Sign => "sign with managed code-signing keys (not part of everything)",
         }
     }
 }
@@ -76,7 +84,7 @@ impl FromStr for Scope {
             .into_iter()
             .chain(Scope::EXPLICIT)
             .find(|x| x.as_str() == s.trim())
-            .ok_or_else(|| format!("unknown scope '{s}' (read, issue, revoke, keys, audit, ssh-host, *)"))
+            .ok_or_else(|| format!("unknown scope '{s}' (read, issue, revoke, keys, audit, ssh-host, sign, *)"))
     }
 }
 
@@ -146,6 +154,9 @@ pub struct TokenSpec {
     pub name_patterns: Option<Vec<String>>,
     pub max_days: Option<u32>,
     pub expires_at: Option<i64>,
+    /// Signing keys a token with `sign` may use; `None` = its team's keys (none for a global
+    /// token).
+    pub signing_keys: Option<Vec<String>>,
 }
 
 impl TokenSpec {
@@ -188,7 +199,28 @@ impl TokenSpec {
         if self.max_days == Some(0) {
             self.max_days = None;
         }
+        self.signing_keys = clean(self.signing_keys).map(|mut v| {
+            v.sort();
+            v.dedup();
+            v
+        });
+        if let Some(keys) = &self.signing_keys {
+            for k in keys {
+                crate::codesign::validate_name(k)?;
+            }
+            if !self.scopes.iter().any(|s| s == "sign") {
+                return Err("signing keys only make sense with the 'sign' scope".into());
+            }
+        }
         Ok(self)
+    }
+
+    /// A token that may sign must say with which keys, unless its team's keys are meant.
+    pub fn check_signing(&self, team_token: bool) -> Result<(), String> {
+        if !team_token && self.scopes.iter().any(|s| s == "sign") && self.signing_keys.is_none() {
+            return Err("a global token with the 'sign' scope must list its signing keys".into());
+        }
+        Ok(())
     }
 
     /// Validate a team's policy: like a token spec, but names are required (a team owns the
@@ -268,6 +300,9 @@ impl TokenSpec {
         if let Some(d) = self.max_days {
             parts.push(format!("≤ {d} days"));
         }
+        if let Some(k) = &self.signing_keys {
+            parts.push(format!("signing keys: {}", k.join(", ")));
+        }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 }
@@ -315,6 +350,11 @@ impl TokenPolicy {
 
     pub fn profile_allowed(&self, p: Profile) -> bool {
         self.profiles.as_ref().is_none_or(|ps| ps.contains(&p))
+    }
+
+    /// The signing-key list allows this key (no list: every key the grant otherwise reaches).
+    pub fn signing_key_allowed(&self, name: &str) -> bool {
+        self.spec.signing_keys.as_ref().is_none_or(|v| v.iter().any(|k| k == name))
     }
 
     /// The names a certificate is "for": its SANs, plus the CN where it matters. For TLS
@@ -429,6 +469,7 @@ mod tests {
             name_patterns: names.map(|v| v.iter().map(|s| s.to_string()).collect()),
             max_days,
             expires_at: None,
+            signing_keys: None,
         }
         .validate()
         .unwrap();
@@ -507,6 +548,7 @@ mod tests {
                 name_patterns: names.map(|v| v.iter().map(|s| s.to_string()).collect()),
                 max_days: max,
                 expires_at: None,
+                signing_keys: None,
             }
             .validate()
             .unwrap()

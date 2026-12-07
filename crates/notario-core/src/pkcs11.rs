@@ -29,6 +29,9 @@ const P384_PARAMS: &[u8] = &[0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
 /// DigestInfo prefix for SHA-256 (RFC 8017, section 9.2, note 1).
 const SHA256_DIGEST_INFO: &[u8] =
     &[0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+/// DigestInfo prefix for SHA-384.
+const SHA384_DIGEST_INFO: &[u8] =
+    &[0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30];
 
 /// Where a key lives on a token.
 #[derive(Debug, Clone)]
@@ -335,10 +338,20 @@ impl Pkcs11Key {
 
     /// Hash `msg` and sign it on the token. Returns an X.509-ready signature.
     pub fn sign_message(&self, msg: &[u8]) -> Result<Vec<u8>> {
-        let (mechanism, input) = match self.kind {
-            Kind::P256 => (Mechanism::Ecdsa, Sha256::digest(msg).to_vec()),
-            Kind::P384 => (Mechanism::Ecdsa, Sha384::digest(msg).to_vec()),
-            Kind::Rsa => (Mechanism::RsaPkcs, [SHA256_DIGEST_INFO, Sha256::digest(msg).as_slice()].concat()),
+        match self.kind {
+            Kind::P256 | Kind::Rsa => self.sign_digest(crate::signing::DigestAlg::Sha256, &Sha256::digest(msg)),
+            Kind::P384 => self.sign_digest(crate::signing::DigestAlg::Sha384, &Sha384::digest(msg)),
+        }
+    }
+
+    /// Sign a digest computed elsewhere. The caller has checked that `digest` has the
+    /// algorithm's length and that an ECDSA curve matches it (see [`crate::CaKey::sign_digest`]).
+    pub fn sign_digest(&self, alg: crate::signing::DigestAlg, digest: &[u8]) -> Result<Vec<u8>> {
+        use crate::signing::DigestAlg;
+        let (mechanism, input) = match (self.kind, alg) {
+            (Kind::Rsa, DigestAlg::Sha256) => (Mechanism::RsaPkcs, [SHA256_DIGEST_INFO, digest].concat()),
+            (Kind::Rsa, DigestAlg::Sha384) => (Mechanism::RsaPkcs, [SHA384_DIGEST_INFO, digest].concat()),
+            _ => (Mechanism::Ecdsa, digest.to_vec()),
         };
         let mut guard = self.session.lock().unwrap_or_else(|p| p.into_inner());
         // One retry with a fresh session covers an unplugged-and-replugged token or a
@@ -383,6 +396,7 @@ impl Pkcs11Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::PublicKeyData;
 
     #[test]
     fn ecdsa_signature_conversion() {
@@ -460,6 +474,24 @@ mod tests {
             aws_lc_rs::signature::UnparsedPublicKey::new(verify, reopened.der_bytes())
                 .verify(b"after drop", &sig)
                 .unwrap();
+            // A digest computed elsewhere (code signing) gives a signature over the message.
+            let ca = crate::CaKey::Pkcs11(reopened);
+            let (dalg, d) = match alg {
+                KeyAlgorithm::EcdsaP384 => (crate::DigestAlg::Sha384, Sha384::digest(b"digest").to_vec()),
+                _ => (crate::DigestAlg::Sha256, Sha256::digest(b"digest").to_vec()),
+            };
+            let sig = ca.sign_digest(dalg, &d).unwrap();
+            aws_lc_rs::signature::UnparsedPublicKey::new(verify, ca.der_bytes()).verify(b"digest", &sig).unwrap();
+            if alg == KeyAlgorithm::Rsa2048 {
+                let sig = ca.sign_digest(crate::DigestAlg::Sha384, &Sha384::digest(b"digest")).unwrap();
+                aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA384,
+                    ca.der_bytes(),
+                )
+                .verify(b"digest", &sig)
+                .unwrap();
+            }
+            let crate::CaKey::Pkcs11(reopened) = ca else { unreachable!() };
             if alg == KeyAlgorithm::EcdsaP256 {
                 ssh_certificate_from_token(reopened);
             }

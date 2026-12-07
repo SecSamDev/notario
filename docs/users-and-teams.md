@@ -17,7 +17,7 @@ everything. Everyone else sees and acts only on the certificates of their teams.
 |---|---|---|
 | `viewer` | see certificates and download them (no keys) | – |
 | `operator` | + issue, renew, revoke; read the team's audit log | gets the private key once, at issuance |
-| `admin` (team admin) | + download stored keys and PFX files | manage members, team API tokens, team EAB keys, team notifications |
+| `admin` (team admin) | + download stored keys and PFX files; sign with the team's [managed signing keys](code-signing.md) and approve their signing requests | manage members, team API tokens, team EAB keys, team notifications |
 | administrator (`user set-admin`) | everything | users, teams and their names, global tokens and EAB keys, the full audit log, scanning all endpoints |
 
 - **No self-escalation:** only administrators change a team's names, profiles and validity.

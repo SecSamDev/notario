@@ -22,6 +22,7 @@ pub fn router() -> Router<AppState> {
         .route("/signing/{name}", get(key_page))
         .route("/signing/{name}/approval", post(approval))
         .route("/signing/{name}/retire", post(retire))
+        .route("/signing/{name}/requests/{id}/{decision}", post(decide))
 }
 
 /// A key as the list and the detail page show it.
@@ -38,6 +39,27 @@ pub struct KeyView {
     pub created: String,
     pub created_by: String,
     pub retired: Option<String>,
+    /// Requests waiting for approval.
+    pub pending: i64,
+}
+
+/// A signing request on the key page.
+pub struct RequestView {
+    pub id: String,
+    pub status: String,
+    pub digest_alg: String,
+    pub digest: String,
+    pub file_name: String,
+    pub reason: String,
+    pub requested_by: String,
+    pub created: String,
+    pub expires: String,
+    pub decided_by: String,
+    pub note: String,
+    /// Pending, and this user may decide it (not their own).
+    pub decidable: bool,
+    /// Pending, but it is this user's own request.
+    pub own: bool,
 }
 
 async fn view(s: &AppState, k: &SigningKeyRow) -> KeyView {
@@ -55,6 +77,7 @@ async fn view(s: &AppState, k: &SigningKeyRow) -> KeyView {
         created: db::fmt_ts(k.created_at),
         created_by: k.created_by.clone(),
         retired: k.retired_at.map(db::fmt_ts),
+        pending: db::count_pending_sign_requests(&s.db, k.id).await.unwrap_or(0),
     }
 }
 
@@ -190,6 +213,37 @@ async fn create(State(s): State<AppState>, u: WebUser, Form(f): Form<CreateForm>
 struct KeyPage {
     ctx: Ctx,
     k: KeyView,
+    /// Pending and recent requests, for those who may decide them.
+    requests: Vec<RequestView>,
+    can_decide: bool,
+}
+
+async fn key_render(s: &AppState, u: &WebUser, ctx: Ctx, k: &SigningKeyRow) -> WebResult {
+    let can_decide = u.principal.may_approve(k.team_id);
+    let mut requests = Vec::new();
+    if can_decide {
+        let me = u.actor().who;
+        for r in codesign::requests_for(s, &u.principal, Some(k), false, 30).await.map_err(|e| u.err(e))? {
+            let pending = r.effective_status() == "pending";
+            let own = pending && (r.requested_by == me || r.requester.as_deref() == Some(u.principal.name.as_str()));
+            requests.push(RequestView {
+                id: r.id.clone(),
+                status: r.effective_status().to_string(),
+                digest_alg: r.digest_alg.clone(),
+                digest: hex::encode(&r.digest),
+                file_name: r.file_name.clone(),
+                reason: r.reason.clone(),
+                requested_by: r.requested_by.clone(),
+                created: db::fmt_ts(r.created_at),
+                expires: db::fmt_ts(r.expires_at),
+                decided_by: r.decided_by.clone().unwrap_or_default(),
+                note: r.note.clone().unwrap_or_default(),
+                decidable: pending && !own && k.retired_at.is_none(),
+                own,
+            });
+        }
+    }
+    Ok(render(KeyPage { ctx, k: view(s, k).await, requests, can_decide }))
 }
 
 async fn load(s: &AppState, u: &WebUser, name: &str) -> Result<SigningKeyRow, super::WebError> {
@@ -202,7 +256,7 @@ async fn load(s: &AppState, u: &WebUser, name: &str) -> Result<SigningKeyRow, su
 
 async fn key_page(State(s): State<AppState>, u: WebUser, Path(name): Path<String>) -> WebResult {
     let k = load(&s, &u, &name).await?;
-    Ok(render(KeyPage { ctx: Ctx::new(&u, "signing"), k: view(&s, &k).await }))
+    key_render(&s, &u, Ctx::new(&u, "signing"), &k).await
 }
 
 #[derive(Deserialize)]
@@ -226,7 +280,7 @@ async fn approval(
     } else {
         "Approval is no longer required."
     };
-    Ok(render(KeyPage { ctx: Ctx::new(&u, "signing").flash("ok", msg), k: view(&s, &k).await }))
+    key_render(&s, &u, Ctx::new(&u, "signing").flash("ok", msg), &k).await
 }
 
 #[derive(Deserialize)]
@@ -240,5 +294,37 @@ async fn retire(State(s): State<AppState>, u: WebUser, Path(name): Path<String>,
     u.require_admin(&s, "retire a signing key").await?;
     let k = codesign::retire(&s, &name, &u.actor()).await.map_err(|e| u.err(e))?;
     let msg = "Retired: the key can no longer sign and its certificate is revoked.";
-    Ok(render(KeyPage { ctx: Ctx::new(&u, "signing").flash("ok", msg), k: view(&s, &k).await }))
+    key_render(&s, &u, Ctx::new(&u, "signing").flash("ok", msg), &k).await
+}
+
+#[derive(Deserialize)]
+struct DecideForm {
+    csrf: String,
+    #[serde(default)]
+    note: String,
+}
+
+/// Approve (sign) or deny a pending request.
+async fn decide(
+    State(s): State<AppState>,
+    u: WebUser,
+    Path((name, id, decision)): Path<(String, String, String)>,
+    Form(f): Form<DecideForm>,
+) -> WebResult {
+    u.check_csrf(&f.csrf)?;
+    let k = load(&s, &u, &name).await?;
+    let approve = match decision.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => return Err(u.err(ServiceError::not_found("unknown decision"))),
+    };
+    let ctx = Ctx::new(&u, "signing");
+    let ctx = match codesign::decide(&s, &u.principal, &u.actor(), &id, approve, &f.note).await {
+        Ok(r) if r.key_name != k.name => return Err(u.err(ServiceError::not_found("no such request for this key"))),
+        Ok(r) if approve => ctx.flash("ok", format!("Approved and signed {} for {}.", r.file_name, r.requested_by)),
+        Ok(r) => ctx.flash("ok", format!("Denied {} for {}.", r.file_name, r.requested_by)),
+        Err(e @ (ServiceError::BadRequest(_) | ServiceError::Forbidden(_))) => ctx.flash("err", e.to_string()),
+        Err(e) => return Err(u.err(e)),
+    };
+    key_render(&s, &u, ctx, &k).await
 }

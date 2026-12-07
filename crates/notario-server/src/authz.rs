@@ -44,7 +44,9 @@ impl Role {
             Role::Operator => {
                 "issue, renew and revoke them; read the team's audit log; SSH logins as the team's principals; SSH host certificates"
             }
-            Role::Admin => "operator, plus stored keys / PFX, members, team tokens and EAB keys",
+            Role::Admin => {
+                "operator, plus stored keys / PFX, members, team tokens and EAB keys; signs with and approves for the team's signing keys"
+            }
         }
     }
 
@@ -53,7 +55,7 @@ impl Role {
         match self {
             Role::Viewer => &["read", "ssh-user"],
             Role::Operator => &["read", "issue", "revoke", "audit", "ssh-user", "ssh-host"],
-            Role::Admin => &["read", "issue", "revoke", "audit", "keys", "ssh-user", "ssh-host"],
+            Role::Admin => &["read", "issue", "revoke", "audit", "keys", "ssh-user", "ssh-host", "sign"],
         }
     }
 }
@@ -118,6 +120,20 @@ impl Grant {
 
     pub fn profile_allowed(&self, p: Profile) -> bool {
         self.layers.iter().all(|l| l.profile_allowed(p))
+    }
+
+    /// May sign with this managed key: the grant has `sign` and reaches the key. A team grant
+    /// reaches its own team's keys; a global grant reaches every key when unrestricted (an
+    /// administrator), or the keys its token lists.
+    pub fn allows_signing_key(&self, key_name: &str, key_team: Option<i64>) -> bool {
+        if !self.has(Scope::Sign) {
+            return false;
+        }
+        let listed = self.layers.iter().all(|l| l.signing_key_allowed(key_name));
+        match &self.team {
+            Some((id, _)) => key_team == Some(*id) && listed,
+            None => self.layers.is_empty() || (listed && self.layers.iter().any(|l| l.spec.signing_keys.is_some())),
+        }
     }
 
     /// Names, profiles and validity of every layer, e.g. for the issue form.
@@ -192,8 +208,9 @@ impl Principal {
     pub fn from_token(name: &str, spec: TokenSpec, team: Option<&Team>) -> Self {
         let mut layers = vec![TokenPolicy::new(name, spec)];
         if let Some(t) = team {
-            // The team limits names, not scopes: `ssh-host` is named because `*` excludes it.
-            layers.push(TokenPolicy::new(&t.name, t.spec(&["*", "ssh-host"])));
+            // The team limits names, not scopes: the explicit scopes are named because `*`
+            // excludes them.
+            layers.push(TokenPolicy::new(&t.name, t.spec(&["*", "ssh-host", "sign"])));
         }
         Principal {
             name: name.to_string(),
@@ -214,6 +231,17 @@ impl Principal {
             grants: vec![Grant::team(team, Role::Operator)],
             team_admin_of: Vec::new(),
         }
+    }
+
+    /// May sign with this managed key (some single grant allows it).
+    pub fn may_sign(&self, key_name: &str, key_team: Option<i64>) -> bool {
+        self.grants.iter().any(|g| g.allows_signing_key(key_name, key_team))
+    }
+
+    /// May approve signing requests for a key of this team: a person (web or command-line
+    /// session) who is an administrator or an admin of the key's team. Tokens never approve.
+    pub fn may_approve(&self, key_team: Option<i64>) -> bool {
+        self.kind == Kind::Web && (self.admin || key_team.is_some_and(|t| self.team_admin_of.contains(&t)))
     }
 
     /// The longest validity some issuing grant allows; `None` when one has no limit. ACME
@@ -347,9 +375,68 @@ pub(crate) mod tests {
             name_patterns: names.map(|v| v.iter().map(|s| s.to_string()).collect()),
             max_days: max,
             expires_at: None,
+            signing_keys: None,
         }
         .validate()
         .unwrap()
+    }
+
+    fn sign_spec(scopes: &[&str], keys: Option<&[&str]>) -> TokenSpec {
+        TokenSpec {
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            signing_keys: keys.map(|v| v.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap()
+    }
+
+    #[test]
+    fn signing_keys() {
+        let a = team(1, "a", None, &["*.a.lan"], None);
+        let b = team(2, "b", None, &["*.b.lan"], None);
+        // Team admins sign with their team's keys and approve them; operators and viewers don't.
+        let p = Principal::from_memberships("ada", false, &[member(&a, "admin"), member(&b, "operator")]);
+        assert!(p.may_sign("rel", Some(1)) && !p.may_sign("rel", Some(2)) && !p.may_sign("rel", None));
+        assert!(p.may_approve(Some(1)) && !p.may_approve(Some(2)) && !p.may_approve(None));
+        let v = Principal::from_memberships("vic", false, &[member(&a, "viewer")]);
+        assert!(!v.may_sign("rel", Some(1)) && !v.may_approve(Some(1)));
+        // Administrators: every key, including keys without a team.
+        let adm = Principal::admin("root", Kind::Web);
+        assert!(adm.may_sign("x", None) && adm.may_sign("x", Some(2)) && adm.may_approve(None));
+
+        // `*` does not include `sign`.
+        let star = Principal::from_token("t", sign_spec(&["*"], None), Some(&a));
+        assert!(!star.has(Scope::Sign) && !star.may_sign("rel", Some(1)));
+        // A team token with `sign`: its team's keys, narrowed by its own list.
+        let tt = Principal::from_token("ci", sign_spec(&["sign"], None), Some(&a));
+        assert!(tt.may_sign("rel", Some(1)) && tt.may_sign("other", Some(1)) && !tt.may_sign("rel", Some(2)));
+        let tl = Principal::from_token("ci", sign_spec(&["sign"], Some(&["rel"])), Some(&a));
+        assert!(tl.may_sign("rel", Some(1)) && !tl.may_sign("other", Some(1)));
+        // Tokens never approve.
+        assert!(!tt.may_approve(Some(1)));
+        // A global token signs only with the keys it lists.
+        let g = Principal::from_token("g", sign_spec(&["sign"], Some(&["rel"])), None);
+        assert!(g.may_sign("rel", Some(2)) && g.may_sign("rel", None) && !g.may_sign("other", None));
+        let unlisted = Principal::from_token("g", sign_spec(&["sign"], None), None);
+        assert!(!unlisted.may_sign("rel", None));
+        assert!(sign_spec(&["sign"], None).check_signing(false).is_err());
+        assert!(sign_spec(&["sign"], None).check_signing(true).is_ok());
+        // Keys without the scope, or bad names, are refused.
+        assert!(
+            TokenSpec { scopes: vec!["read".into()], signing_keys: Some(vec!["rel".into()]), ..Default::default() }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            TokenSpec {
+                scopes: vec!["sign".into()],
+                signing_keys: Some(vec!["Bad Name".into()]),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     pub fn req(profile: Profile, cn: &str, sans: &[&str], days: u32) -> LeafRequest {
