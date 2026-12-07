@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
 ### Added
 
 - Hybrid post-quantum TLS key exchange (X25519MLKEM768) everywhere Notario uses TLS: the HTTPS

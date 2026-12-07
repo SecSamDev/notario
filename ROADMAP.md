@@ -88,6 +88,7 @@ Later candidates, not scheduled:
   - `docs/post-quantum.md`, linked from README, docs/README.md and web-ui.md.
   - archolos lacks `unzip`; for the e2e, put a stand-in on PATH or install it.
 - [x] PQ-1 (rest): our own `ring` use moved to aws-lc-rs; `ring` is no longer in the tree (`cargo tree -i ring` is empty). Done 2026-12-07. The API is ring-compatible apart from test helpers (`EcdsaKeyPair::from_pkcs8` without rng, `RsaKeyPair::public_key()`). That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
+- [x] **0.6.0 released 2026-12-07** (tag `v0.6.0` on `main`): hybrid post-quantum TLS (X25519MLKEM768), the scanner's key-exchange inventory, aws-lc-rs instead of ring, and serde_json 1.0.157. The roadmap's 0.6.0 (code signing and TSA) became 0.7.0.
 - [ ] 0.7.0 code signing + TSA
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
