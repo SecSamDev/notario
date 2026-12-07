@@ -3,7 +3,9 @@
 //! - the intermediate: a PEM file in the data directory (optionally passphrase-protected) or a
 //!   key on a PKCS#11 token (`[keys.intermediate]`);
 //! - the SSH user and host CAs: a PKCS#8 key sealed with `master.key` in the data directory,
-//!   or a key on a token (`[keys.ssh_user]`, `[keys.ssh_host]`).
+//!   or a key on a token (`[keys.ssh_user]`, `[keys.ssh_host]`);
+//! - the timestamp authority: the same, as `tsa.key` or `[keys.tsa]`, with its certificate in
+//!   `tsa.crt`.
 
 use crate::config::{Config, KeyBackend, KeyConfig};
 use crate::crypto::KeyVault;
@@ -225,18 +227,35 @@ impl SshCas {
 
 const SEALED_TAG: &str = "NOTARIO SEALED KEY";
 
-/// Write a software SSH CA key sealed with the master key. Refuses to overwrite.
-pub fn write_sealed_ssh_key(data: &DataDir, vault: &KeyVault, kind: SshCaKind, key: &KeyPair) -> Result<()> {
-    let path = kind.file(data);
+/// Write a software key sealed with the master key and bound to its role. Refuses to overwrite.
+fn write_sealed(path: &std::path::Path, vault: &KeyVault, aad: &[u8], key: &KeyPair) -> Result<()> {
     if path.exists() {
         bail!("{} already exists; refusing to overwrite it", path.display());
     }
-    let sealed = vault.seal_aad(&key.serialize_der(), kind.aad())?;
+    let sealed = vault.seal_aad(&key.serialize_der(), aad)?;
     let pem = pem::encode_config(
         &pem::Pem::new(SEALED_TAG, sealed),
         pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
     );
-    write_private(&path, pem.as_bytes()).with_context(|| format!("writing {}", path.display()))
+    write_private(path, pem.as_bytes()).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Read a key written by [`write_sealed`].
+fn read_sealed(path: &std::path::Path, vault: &KeyVault, aad: &[u8], what: &str) -> Result<KeyPair> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let p = pem::parse(&text).with_context(|| format!("{} is not a sealed key", path.display()))?;
+    if p.tag() != SEALED_TAG {
+        bail!("{} is not a sealed key", path.display());
+    }
+    let der = vault
+        .open_aad(p.contents(), aad)
+        .with_context(|| format!("unsealing {} (wrong master.key, or not the {what} file?)", path.display()))?;
+    Ok(keys::load_pkcs8_der(&der)?)
+}
+
+/// Write a software SSH CA key sealed with the master key. Refuses to overwrite.
+pub fn write_sealed_ssh_key(data: &DataDir, vault: &KeyVault, kind: SshCaKind, key: &KeyPair) -> Result<()> {
+    write_sealed(&kind.file(data), vault, kind.aad(), key)
 }
 
 /// Load one SSH CA. `Ok(None)` when it has not been set up (an install from before 0.5 that
@@ -249,15 +268,7 @@ pub fn load_ssh(data: &DataDir, cfg: &Config, vault: &KeyVault, kind: SshCaKind)
             if !path.exists() {
                 return Ok(None);
             }
-            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            let p = pem::parse(&text).with_context(|| format!("{} is not a sealed key", path.display()))?;
-            if p.tag() != SEALED_TAG {
-                bail!("{} is not a sealed key", path.display());
-            }
-            let der = vault
-                .open_aad(p.contents(), kind.aad())
-                .with_context(|| format!("unsealing {} (wrong master.key, or another CA's file?)", path.display()))?;
-            keys::load_pkcs8_der(&der)?.into()
+            read_sealed(&path, vault, kind.aad(), kind.what())?.into()
         }
         #[cfg(feature = "pkcs11")]
         KeyBackend::Pkcs11 => {
@@ -307,4 +318,94 @@ pub fn describe_ssh(kind: SshCaKind, ca: Option<&SshCaKey>) -> String {
         key => describe(key),
     };
     format!("{} {} ({place})", ca.type_name(), ca.fingerprint())
+}
+
+/// Binds `tsa.key` to its role, like the SSH CA files.
+const TSA_AAD: &[u8] = b"notario:tsa";
+
+/// Write the timestamp authority's software key, sealed with the master key.
+pub fn write_sealed_tsa_key(data: &DataDir, vault: &KeyVault, key: &KeyPair) -> Result<()> {
+    write_sealed(&data.tsa_key(), vault, TSA_AAD, key)
+}
+
+/// Load the timestamp authority's key. Called only when `tsa.crt` exists.
+pub fn load_tsa_key(data: &DataDir, cfg: &Config, vault: &KeyVault) -> Result<CaKey> {
+    let k = &cfg.keys.tsa;
+    match k.backend {
+        KeyBackend::File => Ok(read_sealed(&data.tsa_key(), vault, TSA_AAD, "timestamp authority")?.into()),
+        #[cfg(feature = "pkcs11")]
+        KeyBackend::Pkcs11 => {
+            let c = pkcs11_config(k, "keys.tsa", "timestamp authority")?;
+            let key = notario_core::pkcs11::Pkcs11Key::open(&c)
+                .context("opening the timestamp authority key on the token")?;
+            Ok(CaKey::Pkcs11(key))
+        }
+        #[cfg(not(feature = "pkcs11"))]
+        KeyBackend::Pkcs11 => bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)"),
+    }
+}
+
+/// Load the timestamp authority: `Ok(None)` until `notario-server tsa init` has run.
+/// `intermediate_der` is sent with tokens when clients ask for certificates, and must have
+/// issued `tsa.crt`.
+pub fn load_tsa(
+    data: &DataDir,
+    cfg: &Config,
+    vault: &KeyVault,
+    intermediate_der: &[u8],
+) -> Result<Option<notario_core::tsa::Tsa>> {
+    let path = data.tsa_cert();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let pem = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let der = notario_core::inspect::pem_bundle_to_ders(&pem)?
+        .into_iter()
+        .next()
+        .with_context(|| format!("{} holds no certificate", path.display()))?;
+    notario_core::inspect::verify_signed_by(&der, intermediate_der).with_context(|| {
+        format!("{} was not issued by this intermediate; run `notario-server tsa init --replace`", path.display())
+    })?;
+    let key = load_tsa_key(data, cfg, vault)?;
+    let tsa = notario_core::tsa::Tsa::new(key, &der, &[intermediate_der.to_vec()], &cfg.tsa.policy_oid)
+        .with_context(|| format!("the timestamp authority in {}", path.display()))?;
+    Ok(Some(tsa))
+}
+
+/// Generate the timestamp authority's key on the token described by `k`.
+#[cfg(feature = "pkcs11")]
+pub fn generate_tsa_on_token(k: &KeyConfig, alg: notario_core::KeyAlgorithm) -> Result<CaKey> {
+    let c = pkcs11_config(k, "keys.tsa", "timestamp authority")?;
+    let key = notario_core::pkcs11::Pkcs11Key::generate(&c, alg)
+        .context("generating the timestamp authority key on the token")?;
+    Ok(CaKey::Pkcs11(key))
+}
+
+#[cfg(not(feature = "pkcs11"))]
+pub fn generate_tsa_on_token(_: &KeyConfig, _: notario_core::KeyAlgorithm) -> Result<CaKey> {
+    bail!("this build has no PKCS#11 support (rebuild with the `pkcs11` feature)")
+}
+
+/// One line for `status`.
+pub fn describe_tsa(data: &DataDir, tsa: Option<&notario_core::tsa::Tsa>) -> String {
+    let Some(tsa) = tsa else {
+        return "not set up (run `notario-server tsa init`)".into();
+    };
+    let place = match tsa.key() {
+        CaKey::Software(_) => {
+            format!("file {}, sealed", data.tsa_key().file_name().unwrap_or_default().to_string_lossy())
+        }
+        #[cfg(feature = "pkcs11")]
+        key => describe(key),
+    };
+    match notario_core::inspect::parse_der(tsa.cert_der()) {
+        Ok(info) => format!(
+            "{} (serial {}, expires {}, policy {}, key {place})",
+            info.subject,
+            info.serial,
+            crate::db::fmt_date(info.not_after.unix_timestamp()),
+            tsa.policy()
+        ),
+        Err(_) => format!("policy {}, key {place}", tsa.policy()),
+    }
 }

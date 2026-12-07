@@ -6,6 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- An RFC 3161 timestamp authority at `POST /tsa` (`application/timestamp-query`) on HTTP and
+  HTTPS, for `signtool /tr`, `Set-AuthenticodeSignature -TimestampServer`, `osslsigncode -ts`
+  and `openssl ts`. It accepts SHA-256, SHA-384 and SHA-512 imprints, echoes the nonce, includes
+  the TSA certificate and the intermediate on `certReq`, and has 1 s accuracy. The token is a
+  CMS `SignedData` with signingCertificateV2. Bad requests get a rejection with the right
+  `PKIFailureInfo`. The TSA certificate is served at `/ca/tsa.crt`. See
+  `docs/timestamping.md`.
+- `notario-server tsa init [--key-type] [--file | --pkcs11-*] [--name] [--days] [--replace]`:
+  - The key is RSA-3072 by default. It is sealed with `master.key` in `tsa.key`, or kept on the
+    intermediate's PKCS#11 token as `[keys.tsa]`.
+  - The certificate comes from the intermediate, with the new `timestamping` profile (the
+    critical EKU `timeStamping` only). It is recorded in the certificate inventory.
+  - `--replace` rotates the TSA and keeps the old files. The old certificate is not revoked.
+- `[tsa]` settings `policy_oid` (default `1.3.6.1.4.1.32473.1`, an example OID: set your own)
+  and `max_concurrent`.
+- `status` shows the TSA, `backup` includes `tsa.key` and `tsa.crt`, and the server warns daily
+  when the TSA certificate has less than 180 days left.
+- Metric `notario_timestamps_total{outcome}` and audit event `tsa.create`.
+- The code-signing docs page (`/docs/code-signing`) uses this server's TSA when it has one.
+  `osslsigncode` examples use `-ts` (RFC 3161) instead of `-t`.
+
+### Security
+
+- Timestamp requests are limited to 4 KiB and strict DER, and are fully checked before anything
+  is signed. The parser has a cargo-fuzz target (`tsa_request`). Only `tsa init` can issue a
+  `timestamping` certificate: the API, the web UI and ACME refuse the profile.
+
 ## [0.6.0] - 2026-12-07
 
 ### Added

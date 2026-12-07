@@ -59,6 +59,42 @@ pub struct Config {
     /// SSH certificate issuance.
     #[serde(default, skip_serializing_if = "SshConfig::is_default")]
     pub ssh: SshConfig,
+    /// The RFC 3161 timestamp authority (`POST /tsa`).
+    #[serde(default, skip_serializing_if = "TsaConfig::is_default")]
+    pub tsa: TsaConfig,
+}
+
+/// The timestamp authority (`[tsa]`, tsa.rs). It answers once `notario-server tsa init` has
+/// created its key and certificate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TsaConfig {
+    /// The policy OID written into every timestamp. Requests naming another policy are
+    /// refused. The default is an example OID (IANA enterprise number 32473, reserved for
+    /// documentation): set one under your own arc if you have one.
+    pub policy_oid: String,
+    /// Requests signed at the same time; more wait. Protects a slow token from a flood.
+    pub max_concurrent: u32,
+}
+
+impl Default for TsaConfig {
+    fn default() -> Self {
+        TsaConfig { policy_oid: notario_core::tsa::DEFAULT_POLICY.into(), max_concurrent: 8 }
+    }
+}
+
+impl TsaConfig {
+    fn is_default(&self) -> bool {
+        *self == TsaConfig::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        notario_core::tsa::check_policy(&self.policy_oid).map_err(|e| anyhow::anyhow!("tsa.policy_oid: {e}"))?;
+        if !(1..=256).contains(&self.max_concurrent) {
+            anyhow::bail!("tsa.max_concurrent must be between 1 and 256");
+        }
+        Ok(())
+    }
 }
 
 /// SSH certificates (`[ssh]`, ssh.rs).
@@ -199,10 +235,10 @@ impl MetricsConfig {
     }
 }
 
-/// Signing keys (`[keys.intermediate]`, `[keys.ssh_user]`, `[keys.ssh_host]`). By default the
-/// intermediate key is the file `intermediate.key` and the SSH CA keys are the sealed files
-/// `ssh_user_ca.key` and `ssh_host_ca.key` in the data directory; any of them can live on a
-/// PKCS#11 token instead.
+/// Signing keys (`[keys.intermediate]`, `[keys.ssh_user]`, `[keys.ssh_host]`, `[keys.tsa]`). By
+/// default the intermediate key is the file `intermediate.key`, and the SSH CA and timestamp
+/// authority keys are the sealed files `ssh_user_ca.key`, `ssh_host_ca.key` and `tsa.key` in
+/// the data directory; any of them can live on a PKCS#11 token instead.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KeysConfig {
@@ -214,6 +250,9 @@ pub struct KeysConfig {
     /// The CA that signs SSH host certificates.
     #[serde(skip_serializing_if = "KeyConfig::is_default")]
     pub ssh_host: KeyConfig,
+    /// The RFC 3161 timestamp authority (`notario-server tsa init`).
+    #[serde(skip_serializing_if = "KeyConfig::is_default")]
+    pub tsa: KeyConfig,
 }
 
 impl KeysConfig {
@@ -650,6 +689,7 @@ impl Config {
             metrics: MetricsConfig::default(),
             auth: AuthConfig::default(),
             ssh: SshConfig::default(),
+            tsa: TsaConfig::default(),
         }
     }
 
@@ -661,6 +701,8 @@ impl Config {
         cfg.keys.intermediate.validate("intermediate").with_context(|| format!("in {}", path.display()))?;
         cfg.keys.ssh_user.validate("ssh_user").with_context(|| format!("in {}", path.display()))?;
         cfg.keys.ssh_host.validate("ssh_host").with_context(|| format!("in {}", path.display()))?;
+        cfg.keys.tsa.validate("tsa").with_context(|| format!("in {}", path.display()))?;
+        cfg.tsa.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.auth.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.ssh.validate().with_context(|| format!("in {}", path.display()))?;
@@ -680,11 +722,42 @@ impl Config {
     /// Add `[keys.<name>]` tables to an existing config.toml without rewriting the rest, so
     /// the operator's comments and layout stay. The result must load, or nothing is written.
     pub fn append_key_configs(path: &Path, sections: &[(&str, &KeyConfig)]) -> Result<()> {
+        Self::write_key_configs(path, sections, false)
+    }
+
+    /// Like [`Config::append_key_configs`], but an existing `[keys.<name>]` table is replaced
+    /// (dropped up to the next table header, comments in it included) instead of refused.
+    pub fn set_key_configs(path: &Path, sections: &[(&str, &KeyConfig)]) -> Result<()> {
+        Self::write_key_configs(path, sections, true)
+    }
+
+    fn write_key_configs(path: &Path, sections: &[(&str, &KeyConfig)], replace: bool) -> Result<()> {
         let mut text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         for (name, k) in sections {
             let header = format!("[keys.{name}]");
             if text.lines().any(|l| l.trim() == header) {
-                anyhow::bail!("{} already has {header}; edit it by hand", path.display());
+                if !replace {
+                    anyhow::bail!("{} already has {header}; edit it by hand", path.display());
+                }
+                let mut kept = String::with_capacity(text.len());
+                let mut skipping = false;
+                for line in text.split_inclusive('\n') {
+                    let t = line.trim();
+                    if t == header {
+                        skipping = true;
+                        continue;
+                    }
+                    if skipping && t.starts_with('[') {
+                        skipping = false;
+                    }
+                    if !skipping {
+                        kept.push_str(line);
+                    }
+                }
+                text = kept;
+            }
+            if k.is_default() {
+                continue;
             }
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -731,5 +804,57 @@ impl Config {
             issuer_cert_url: Some(format!("{}/ca/intermediate.der", self.http_base())),
             crl_url: Some(format!("{}/crl/intermediate.crl", self.http_base())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_config() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("notario-config-{}", crate::crypto::random_token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        Config::new("ca.lan").save(&path).unwrap();
+        path
+    }
+
+    fn token(label: &str) -> KeyConfig {
+        KeyConfig {
+            backend: KeyBackend::Pkcs11,
+            module: Some("/usr/lib/softhsm/libsofthsm2.so".into()),
+            token_label: Some("t".into()),
+            key_label: Some(label.into()),
+            pin_file: None,
+        }
+    }
+
+    #[test]
+    fn key_tables_are_appended_replaced_and_removed() {
+        let path = temp_config();
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + "# keep me\n").unwrap();
+        Config::append_key_configs(&path, &[("tsa", &token("a"))]).unwrap();
+        assert!(Config::append_key_configs(&path, &[("tsa", &token("b"))]).is_err(), "append never replaces");
+        Config::set_key_configs(&path, &[("tsa", &token("b"))]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("[keys.tsa]").count(), 1);
+        assert!(text.contains("# keep me"));
+        assert_eq!(Config::load(&path).unwrap().keys.tsa.key_label.as_deref(), Some("b"));
+        // Back to a file: the table goes away.
+        Config::set_key_configs(&path, &[("tsa", &KeyConfig::default())]).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.keys.tsa, KeyConfig::default());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("[keys.tsa]"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tsa_settings_are_checked() {
+        assert!(TsaConfig::default().validate().is_ok());
+        let bad = |oid: &str, n| TsaConfig { policy_oid: oid.into(), max_concurrent: n }.validate().is_err();
+        assert!(bad("not an oid", 8));
+        assert!(bad("2.25.329800735698586629295641978511506172918", 8), "arcs over 32 bits");
+        assert!(bad("1.2.3", 0));
+        assert!(!bad("1.3.6.1.4.1.99999.1.2", 256));
     }
 }

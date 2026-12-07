@@ -1,7 +1,8 @@
 # Operations
 
 - **Backup:** `notario-server backup --out ca-backup.tar.gz` writes the config, the
-  intermediate key, `master.key`, the sealed SSH CA keys and a consistent database snapshot.
+  intermediate key, `master.key`, the sealed SSH CA and TSA keys, `tsa.crt` and a consistent
+  database snapshot.
   Treat the file like the key. Keep the offline `root/` directory backed up separately. Keys
   on a PKCS#11 token are not in the backup, and `backup` lists them.
 - **Reset the admin password:** `notario-server user set-password admin` (it ends that user's

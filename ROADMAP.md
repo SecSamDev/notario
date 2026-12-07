@@ -90,6 +90,20 @@ Later candidates, not scheduled:
 - [x] PQ-1 (rest): our own `ring` use moved to aws-lc-rs; `ring` is no longer in the tree (`cargo tree -i ring` is empty). Done 2026-12-07. The API is ring-compatible apart from test helpers (`EcdsaKeyPair::from_pkcs8` without rng, `RsaKeyPair::public_key()`). That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
 - [x] **0.6.0 released 2026-12-07** (tag `v0.6.0` on `main`): hybrid post-quantum TLS (X25519MLKEM768), the scanner's key-exchange inventory, aws-lc-rs instead of ring, and serde_json 1.0.157. The roadmap's 0.6.0 (code signing and TSA) became 0.7.0.
 - [ ] 0.7.0 code signing + TSA
+  - [x] Slice 1: RFC 3161 TSA (§4 below). Done 2026-12-07 on `feat/0.7`. Decisions and changes from §4:
+    - **Crates:** `cms = "=0.3.0-rc.2"` without its builder; `der` 0.8 derive for TSTInfo, TimeStampReq and the ESS structures; `x509-cert` 0.3. Nothing new in the lockfile. No fallback to hand-built DER was needed.
+    - **Strict DER:** the fuzzer found within seconds that `der` accepts an explicit `certReq FALSE`, a DEFAULT value DER forbids. `parse_request` now requires the request to re-encode to the exact input bytes.
+    - **The default key is RSA-3072** (like code signing), with `--key-type ecdsa-p256|ecdsa-p384|rsa4096`. It follows the intermediate: a file sealed with AAD `notario:tsa`, or the token. Token labels are `notario-tsa-<date>`, so `--replace` never collides.
+    - **The default policy OID is `1.3.6.1.4.1.32473.1`**, the IANA documentation PEN (RFC 5612). `2.25.<uuid>` was ruled out: const-oid only takes 32-bit arcs, and Windows probably doesn't either. Set your own PEN in `[tsa] policy_oid`.
+    - **The certificate:** `Profile::Timestamping` is not in `Profile::ALL`, and `issue_leaf` refuses it. `CertificateAuthority::issue_timestamping` adds the EKU as a critical custom extension, because rcgen writes EKU non-critical. The TSA certificate goes into `certificates`, so it gets expiry mails and can be revoked; renewing it from the UI fails on purpose.
+    - **Signed attributes:** contentType, messageDigest and signingCertificateV2, with an ESSCertIDv2 (SHA-256 default, so DER leaves the algorithm out) that includes issuerSerial. There is no signingTime and no `tsa` name. The token's certificates are the TSA certificate plus the intermediate.
+    - **HTTP:** 415 for a wrong content type, 413 over 4 KiB, 503 before `tsa init`. Refusals are 200 with a rejection inside. Signing runs in `spawn_blocking` behind `tsa.max_concurrent` (8).
+    - **Tests:**
+      - **Unit:** every key type, imprint, refusal and failInfo bit, plus `openssl ts -verify` (incl. `-queryfile`) when openssl is on PATH.
+      - **e2e section 16, plus a TSA on SoftHSM in section 10.**
+      - **Fuzzing:** `cargo fuzz run tsa_request`: 8.4M runs in 15 min, clean after the fix.
+      - **Full e2e:** 331 checks green, with Docker, SoftHSM and lego and nothing skipped (work dir in `/dev/shm`).
+    - **Not tested yet:** `signtool timestamp /tr` and `signtool verify /pa /tw` on the win11 VM (waiting for the go-ahead that the VM is free), RSA versus ECDSA TSA keys with Authenticode, and a timestamp on an MSI.
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 
 Notes for later slices:

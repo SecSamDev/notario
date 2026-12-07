@@ -242,6 +242,9 @@ impl CertificateAuthority {
     /// Issue a leaf certificate for the given public key (SubjectPublicKeyInfo DER).
     pub fn issue_leaf(&self, req: &LeafRequest, spki_der: &[u8], urls: &CaUrls) -> Result<Issued> {
         let profile = req.profile;
+        if profile == Profile::Timestamping {
+            return Err(Error::Policy("timestamping certificates are issued only by `notario-server tsa init`".into()));
+        }
         if req.days == 0 || req.days > profile.max_days() {
             return Err(Error::Policy(format!(
                 "validity must be between 1 and {} days for {profile}",
@@ -299,6 +302,7 @@ impl CertificateAuthority {
             Profile::CodeSigning => {
                 params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
             }
+            Profile::Timestamping => unreachable!("refused above"),
         }
         if let Some(crl) = &urls.crl_url {
             params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
@@ -310,6 +314,44 @@ impl CertificateAuthority {
             ));
         }
         validity(&mut params, self.clamp_days(req.days));
+        let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
+        let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
+        Issued::from_cert(cert)
+    }
+
+    /// Issue the timestamp authority's certificate (RFC 3161, section 2.3): digitalSignature,
+    /// and `timeStamping` as the only extended key usage, marked critical. rcgen writes the
+    /// EKU extension non-critical, so it is added here as a custom extension.
+    pub fn issue_timestamping(&self, subject: &Subject, spki_der: &[u8], days: u32, urls: &CaUrls) -> Result<Issued> {
+        let profile = Profile::Timestamping;
+        if days == 0 || days > profile.max_days() {
+            return Err(Error::Policy(format!(
+                "validity must be between 1 and {} days for {profile}",
+                profile.max_days()
+            )));
+        }
+        if subject.common_name.trim().is_empty() {
+            return Err(Error::Policy("common name is required".into()));
+        }
+        let mut params = CertificateParams::default();
+        params.distinguished_name = subject.to_dn();
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(random_serial());
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let mut eku = CustomExtension::from_oid_content(der::OID_EKU, der::seq(&[der::oid(der::OID_TIME_STAMPING)]));
+        eku.set_criticality(true);
+        params.custom_extensions.push(eku);
+        if let Some(crl) = &urls.crl_url {
+            params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
+        }
+        if let Some(aia) = &urls.issuer_cert_url {
+            params.custom_extensions.push(CustomExtension::from_oid_content(
+                der::OID_AIA,
+                der::authority_info_access(std::slice::from_ref(aia)),
+            ));
+        }
+        validity(&mut params, self.clamp_days(days));
         let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
         let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
         Issued::from_cert(cert)

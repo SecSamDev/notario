@@ -54,6 +54,16 @@ pub fn spawn(state: AppState) {
                     Err(e) => tracing::error!("audit purge failed: {e:#}"),
                 }
                 let int_days = (state.ca.info().not_after - time::OffsetDateTime::now_utc()).whole_days();
+                if let Some(tsa) = &state.tsa
+                    && let Ok(info) = notario_core::inspect::parse_der(tsa.cert_der())
+                {
+                    let days = (info.not_after - time::OffsetDateTime::now_utc()).whole_days();
+                    if days < 180 {
+                        tracing::warn!(
+                            "the timestamp authority certificate expires in {days} days: rotate it with `notario-server tsa init --replace` and restart"
+                        );
+                    }
+                }
                 if int_days < 180 {
                     tracing::warn!(
                         "the intermediate CA expires in {int_days} days: create a new one with `notario-server init` on a new data dir and the offline root"

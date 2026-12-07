@@ -145,6 +145,49 @@ enum SshCmd {
     Init(SshInitArgs),
 }
 
+#[derive(clap::Args)]
+struct TsaInitArgs {
+    /// Key type: rsa3072 (default: what Authenticode verifiers everywhere accept), rsa4096,
+    /// ecdsa-p256, ecdsa-p384.
+    #[arg(long, default_value = "rsa3072")]
+    key_type: KeyAlgorithm,
+    /// Common name of the TSA certificate.
+    #[arg(long, default_value = "Timestamp Authority")]
+    name: String,
+    /// Certificate validity in days (at most 5 years, and never past the intermediate).
+    #[arg(long, default_value_t = 1825)]
+    days: u32,
+    /// Keep the key in a file sealed with master.key, even when the intermediate is on a token.
+    #[arg(long, conflicts_with = "pkcs11_module")]
+    file: bool,
+    /// Generate the key on this PKCS#11 module's token. Default: the intermediate's token when
+    /// it is on one, otherwise a file.
+    #[arg(long, requires = "pkcs11_token")]
+    pkcs11_module: Option<PathBuf>,
+    /// Label of the PKCS#11 token.
+    #[arg(long)]
+    pkcs11_token: Option<String>,
+    /// File with the token PIN, written to config.toml.
+    #[arg(long)]
+    pkcs11_pin_file: Option<PathBuf>,
+    /// Label of the key pair on the token. Default: notario-tsa-<date>, so a replacement
+    /// never collides with the key it replaces.
+    #[arg(long)]
+    key_label: Option<String>,
+    /// Replace an existing TSA: a new key and certificate. The old files are kept as
+    /// tsa.key.old-<serial> and tsa.crt.old-<serial>, and the old certificate is not revoked,
+    /// so timestamps it signed still verify.
+    #[arg(long)]
+    replace: bool,
+}
+
+#[derive(Subcommand)]
+enum TsaCmd {
+    /// Create the timestamp authority: a key (file or PKCS#11) and a certificate from the
+    /// intermediate with the critical timeStamping EKU. Restart the server after.
+    Init(TsaInitArgs),
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Create the data directory, the intermediate key and its CSR (step 1 of the bootstrap).
@@ -221,6 +264,11 @@ enum Cmd {
     Ssh {
         #[command(subcommand)]
         cmd: SshCmd,
+    },
+    /// The RFC 3161 timestamp authority (POST /tsa).
+    Tsa {
+        #[command(subcommand)]
+        cmd: TsaCmd,
     },
 }
 
@@ -500,6 +548,7 @@ fn main() -> Result<()> {
         Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
         Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
         Cmd::Ssh { cmd: SshCmd::Init(a) } => rt.block_on(ssh_init(&data, a)),
+        Cmd::Tsa { cmd: TsaCmd::Init(a) } => rt.block_on(tsa_init(&data, a)),
     }
 }
 
@@ -732,6 +781,99 @@ async fn ssh_init(data: &DataDir, a: SshInitArgs) -> Result<()> {
     Ok(())
 }
 
+async fn tsa_init(data: &DataDir, a: TsaInitArgs) -> Result<()> {
+    let s = load_state(data).await?;
+    if let Some(old) = &s.tsa
+        && !a.replace
+    {
+        bail!(
+            "the timestamp authority is already set up; use --replace to make a new one\nTSA: {}",
+            keystore::describe_tsa(data, Some(old))
+        );
+    }
+    let old_cfg = s.cfg.keys.tsa.clone();
+    let mut new_cfg = if a.file {
+        config::KeyConfig::default()
+    } else if let Some(module) = a.pkcs11_module {
+        config::KeyConfig {
+            backend: config::KeyBackend::Pkcs11,
+            module: Some(module),
+            token_label: a.pkcs11_token,
+            key_label: None,
+            pin_file: a.pkcs11_pin_file,
+        }
+    } else if s.cfg.keys.intermediate.backend == config::KeyBackend::Pkcs11 {
+        config::KeyConfig { key_label: None, ..s.cfg.keys.intermediate.clone() }
+    } else {
+        config::KeyConfig::default()
+    };
+    // Generate the key, but write nothing until the certificate is issued and checked.
+    let (key, software) = if new_cfg.backend == config::KeyBackend::Pkcs11 {
+        let today = time::OffsetDateTime::now_utc().date();
+        new_cfg.key_label = Some(a.key_label.clone().unwrap_or_else(|| {
+            format!("notario-tsa-{}{:02}{:02}", today.year(), u8::from(today.month()), today.day())
+        }));
+        (keystore::generate_tsa_on_token(&new_cfg, a.key_type)?, None)
+    } else {
+        let kp = a.key_type.generate()?;
+        let copy = keys::load_pkcs8_der(&kp.serialize_der())?;
+        (notario_core::CaKey::from(kp), Some(copy))
+    };
+    let subject =
+        Subject { common_name: a.name.clone(), organization: s.ca.info().organization.clone(), ..Default::default() };
+    let issued = s.ca.issue_timestamping(
+        &subject,
+        &notario_core::PublicKeyData::subject_public_key_info(&key),
+        a.days,
+        &s.cfg.ca_urls(),
+    )?;
+    let tsa = notario_core::tsa::Tsa::new(key, &issued.der, &[s.ca.cert_der().to_vec()], &s.cfg.tsa.policy_oid)
+        .context("checking the new TSA certificate")?;
+
+    let mut replaced = None;
+    if let Some(old) = &s.tsa {
+        let serial = inspect::parse_der(old.cert_der())?.serial;
+        for p in [data.tsa_cert(), data.tsa_key()] {
+            if p.exists() {
+                let to =
+                    p.with_file_name(format!("{}.old-{serial}", p.file_name().unwrap_or_default().to_string_lossy()));
+                std::fs::rename(&p, &to).with_context(|| format!("moving {} aside", p.display()))?;
+            }
+        }
+        replaced = Some(serial);
+    }
+    if let Some(kp) = &software {
+        keystore::write_sealed_tsa_key(data, &s.vault, kp)?;
+    }
+    if new_cfg != old_cfg {
+        Config::set_key_configs(&data.config(), &[("tsa", &new_cfg)])?;
+    }
+    std::fs::write(data.tsa_cert(), &issued.pem)?;
+    s.record_tsa_cert(&issued).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    cli_audit(
+        &s.db,
+        "tsa.create",
+        &issued.info.serial,
+        serde_json::json!({
+            "subject": issued.info.subject,
+            "backend": tsa.key().backend(),
+            "key_type": a.key_type.as_str(),
+            "policy": tsa.policy(),
+            "replaced": replaced,
+        }),
+    )
+    .await;
+    if let Some(old) = &replaced {
+        println!("Replaced the TSA certificate {old} (its files are kept as *.old-{old}; it is not revoked).");
+    }
+    println!(
+        "TSA:            {}\nURL:            {}/tsa (also over HTTPS)\nRestart the server to start answering.",
+        keystore::describe_tsa(data, Some(&tsa)),
+        s.cfg.http_base()
+    );
+    Ok(())
+}
+
 fn import_intermediate(data: &DataDir, cert: &std::path::Path, root: &std::path::Path) -> Result<()> {
     let cert_pem = std::fs::read_to_string(cert)?;
     let root_pem = std::fs::read_to_string(root)?;
@@ -773,6 +915,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
     inspect::verify_signed_by(ca.cert_der(), &root_der).context("intermediate is not signed by root.crt")?;
     let vault = crypto::KeyVault::new(&read_master(data)?);
     let ssh = keystore::load_ssh_cas(data, &cfg, &vault)?;
+    let tsa = keystore::load_tsa(data, &cfg, &vault, ca.cert_der())?;
+    let tsa_slots = tokio::sync::Semaphore::new(cfg.tsa.max_concurrent as usize);
     let db = db::open(&data.db()).await?;
     let acme = acme::AcmeState::new(&cfg.acme)?;
     let oidc =
@@ -786,6 +930,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         root_der,
         vault,
         ssh,
+        tsa_slots,
+        tsa,
         crl_lock: tokio::sync::Mutex::new(()),
         krl_lock: tokio::sync::Mutex::new(()),
         scan_lock: tokio::sync::Mutex::new(()),
@@ -820,6 +966,7 @@ async fn status(data: &DataDir) -> Result<()> {
     for kind in SshCaKind::ALL {
         println!("SSH {} CA:    {}", kind.as_str(), keystore::describe_ssh(kind, s.ssh.get(kind)));
     }
+    println!("TSA:            {}", keystore::describe_tsa(&s.data, s.tsa.as_ref()));
     println!(
         "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
         st.active, st.expiring, st.expired, st.revoked
@@ -1146,6 +1293,8 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
         data.root_cert(),
         data.ssh_user_ca_key(),
         data.ssh_host_ca_key(),
+        data.tsa_key(),
+        data.tsa_cert(),
     ] {
         if p.exists() {
             tar.append_path_with_name(&p, p.file_name().unwrap())?;
@@ -1168,6 +1317,7 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
                 ("the intermediate key", &c.keys.intermediate),
                 ("the SSH user CA key", &c.keys.ssh_user),
                 ("the SSH host CA key", &c.keys.ssh_host),
+                ("the timestamp authority key", &c.keys.tsa),
             ]
             .into_iter()
             .filter(|(_, k)| on_token(k))
@@ -1183,7 +1333,7 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
     if !token_keys.is_empty() {
         println!(
             "On a PKCS#11 token and NOT in the backup: {}.\n\
-             Losing the token means a new intermediate (signed by the offline root) and new SSH CAs.",
+             Losing the token means a new intermediate (signed by the offline root), new SSH CAs and a new TSA.",
             token_keys.join(", ")
         );
     }

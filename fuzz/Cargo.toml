@@ -11,6 +11,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 notario-core = { path = "../crates/notario-core" }
+der = "0.8"
+time = "0.3"
 
 # Not part of the main workspace: it needs nightly (cargo +nightly fuzz run …).
 [workspace]
@@ -32,6 +34,13 @@ bench = false
 [[bin]]
 name = "ssh_cert_parse"
 path = "fuzz_targets/ssh_cert_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tsa_request"
+path = "fuzz_targets/tsa_request.rs"
 test = false
 doc = false
 bench = false
