@@ -291,6 +291,8 @@ async fn ca_info(State(s): State<AppState>, _c: ApiCaller) -> ServiceResult<Json
             "intermediate": format!("{}/ca/intermediate.crt", s.cfg.http_base()),
             "crl": format!("{}/crl/intermediate.crl", s.cfg.http_base()),
             "acme_directory": format!("{}/acme/directory", s.cfg.https_base()),
+            // Plain HTTP: signtool refuses https:// timestamp URLs.
+            "tsa": s.tsa.as_ref().map(|_| format!("{}/tsa", s.cfg.http_base())),
         },
     })))
 }

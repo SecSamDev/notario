@@ -204,7 +204,25 @@ impl Api {
         Ok(Api { base: format!("{}/api/v1", server.trim_end_matches('/')), token: token.to_string(), http: b.build()? })
     }
 
-    fn check(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
+    /// The server's base URL (`https://ca.lan`).
+    pub fn server(&self) -> &str {
+        self.base.trim_end_matches("/api/v1")
+    }
+
+    /// The API from `--token-file` when given, else from the saved login and environment.
+    pub fn with_token_file(token_file: Option<&Path>) -> Result<Api> {
+        match token_file {
+            Some(f) => {
+                let server = load_config()
+                    .server
+                    .context("no server configured: set NOTARIO_URL or run `notario login --server …`")?;
+                Api::new(&server, &read_token_file(f)?)
+            }
+            None => Api::from_config(),
+        }
+    }
+
+    pub(crate) fn check(resp: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
         if resp.status().is_success() {
             return Ok(resp);
         }

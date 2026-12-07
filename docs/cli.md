@@ -71,6 +71,16 @@ sudo notario ssh host-cert --name web1.lan        # host certificates for /etc/s
 
 See [SSH certificate authority](ssh.md).
 
+## Code signing
+
+```sh
+notario sign file --key release setup.exe app.msi script.ps1   # Windows: signtool /dg, sign, /di, timestamp
+notario sign digest --key release out/setup.exe.dig            # writes out/setup.exe.dig.signed
+```
+
+Needs a token or session with the `sign` scope for the key. See
+[Managed signing keys](code-signing.md).
+
 ## Logging in from the command line
 
 `notario login --web` gives the CLI a short-lived session that acts as you, approved in the

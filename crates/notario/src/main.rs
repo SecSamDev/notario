@@ -2,6 +2,7 @@
 
 mod client;
 mod root;
+mod sign;
 mod ssh;
 mod trust;
 
@@ -154,6 +155,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SshCmd,
     },
+    /// Code signing with a managed key that never leaves the server (signtool /dg and /di).
+    Sign {
+        #[command(subcommand)]
+        cmd: SignCmd,
+    },
     /// Install the root CA into this machine's trust store (needs root / Administrator).
     Trust {
         #[command(subcommand)]
@@ -215,6 +221,65 @@ enum RootCmd {
         #[arg(long, default_value = "./root")]
         dir: PathBuf,
     },
+}
+
+#[derive(clap::Args)]
+struct SignCommon {
+    /// The managed signing key.
+    #[arg(long)]
+    key: String,
+    /// Digest algorithm: sha256 or sha384 (default: what the key signs; ECDSA P-384 keys need sha384).
+    #[arg(long = "digest-alg")]
+    alg: Option<String>,
+    /// Why, for the audit log and the approver.
+    #[arg(long, default_value = "")]
+    reason: String,
+    /// Seconds to wait for an approval (requests expire after an hour).
+    #[arg(long, default_value_t = 3600)]
+    wait: u64,
+    /// Read the API token from this file instead of the saved login.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum SignCmd {
+    /// Sign signtool digest files (`signtool sign /dg DIR`): writes <file>.dig.signed next to
+    /// each, for `signtool sign /di DIR`.
+    Digest {
+        #[command(flatten)]
+        common: SignCommon,
+        /// Name recorded in the audit log (default: the .dig file name without .dig).
+        #[arg(long)]
+        file_name: Option<String>,
+        /// The .dig files.
+        #[arg(required = true)]
+        digs: Vec<PathBuf>,
+    },
+    /// Sign files with signtool (Windows): /dg, the signing call, /di, then an RFC 3161
+    /// timestamp from the server's TSA.
+    File {
+        #[command(flatten)]
+        common: SignCommon,
+        /// signtool.exe (default: NOTARIO_SIGNTOOL, else signtool on PATH).
+        #[arg(long)]
+        signtool: Option<PathBuf>,
+        /// Timestamp URL, http:// only (default: the server's own TSA, from `GET /api/v1/ca`).
+        #[arg(long)]
+        tsa: Option<String>,
+        /// Don't timestamp.
+        #[arg(long)]
+        no_timestamp: bool,
+        /// Files to sign (.exe, .dll, .msi, .ps1, …).
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+}
+
+impl From<SignCommon> for sign::Common {
+    fn from(c: SignCommon) -> Self {
+        sign::Common { key: c.key, alg: c.alg, reason: c.reason, wait: c.wait, token_file: c.token_file }
+    }
 }
 
 #[derive(Subcommand)]
@@ -343,6 +408,12 @@ fn main() -> Result<()> {
             SshCmd::Revoke { serial } => ssh::revoke(&serial),
             SshCmd::HostCert { keys, names, days, renew, token_file } => {
                 ssh::host_cert(ssh::HostCertArgs { keys, names, days, renew, token_file })
+            }
+        },
+        Cmd::Sign { cmd } => match cmd {
+            SignCmd::Digest { common, file_name, digs } => sign::digest(common.into(), digs, file_name),
+            SignCmd::File { common, signtool, tsa, no_timestamp, files } => {
+                sign::file(sign::FileArgs { common: common.into(), files, signtool, tsa, no_timestamp })
             }
         },
         Cmd::Trust { cmd } => match cmd {

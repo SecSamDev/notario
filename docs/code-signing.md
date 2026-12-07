@@ -79,7 +79,40 @@ notario-server signing-key retire release
 ## Signing with a key
 
 The file never goes to Notario. signtool computes the digest of what it is about to sign
-(`/dg`), Notario signs that digest, and signtool embeds the signature (`/di`):
+(`/dg`), Notario signs that digest, and signtool embeds the signature (`/di`). `notario sign`
+does all of it:
+
+```powershell
+$env:NOTARIO_TOKEN = "notario_…"          # or `notario login --web` as a team admin
+notario sign file --key release --reason "release 1.2" setup.exe app.msi script.ps1
+```
+
+- **What it runs:** it fetches the key's certificate (DER), then runs
+  `signtool sign /fd <alg> /f <cert> /dg <tmp> files…`. It sends each `<file>.dig` to
+  `POST /api/v1/sign` and writes `<file>.dig.signed`. Then it runs `signtool sign /di <tmp>
+  files…` and `signtool timestamp /tr <tsa> /td <alg> files…`, and deletes the temporary
+  directory.
+- **Options:**
+  - `--digest-alg`: by default the key's own (SHA-384 for a P-384 key);
+  - `--signtool PATH` (or `NOTARIO_SIGNTOOL`; default `signtool` on `PATH`);
+  - `--tsa URL`: by default the server's own TSA, over plain HTTP, because signtool refuses
+    `https://` timestamp URLs;
+  - `--no-timestamp`;
+  - `--token-file`;
+  - `--wait SECONDS`: how long it waits for an approval (default an hour).
+- **Files** in one run must have different names; signtool names the digests after them.
+- **Approval:** when the key requires it, the command prints the request id and the key's page,
+  waits, and continues once someone approves. A denial stops it with the approver's note.
+- **`notario sign digest --key K FILE.dig…`** does only the middle step, for `.dig` files made
+  elsewhere (another machine, or a build that runs signtool itself). It works on any OS.
+
+**Checked on Windows 11** (signtool 10.0.28000) on 2026-12-07:
+- what was signed: EXEs, a PowerShell script and an MSI, with RSA-3072, ECDSA P-256 and ECDSA
+  P-384 keys;
+- `signtool verify /pa /tw` reports success with 0 warnings and a timestamp;
+- `Get-AuthenticodeSignature` says `Valid` for the script.
+
+The same steps without `notario`, in PowerShell:
 
 ```powershell
 $ca = "https://ca.lan"
@@ -91,10 +124,8 @@ $body = @{ key = "release"; digest_alg = "sha256"; file_name = "setup.exe"; reas
 $r = Invoke-RestMethod "$ca/api/v1/sign" -Method Post -Headers $h -ContentType application/json -Body $body
 Set-Content -NoNewline -Encoding ascii setup.exe.dig.signed $r.signature
 signtool sign /di . setup.exe                                     # embeds the signature
-signtool timestamp /tr "$ca/tsa" /td sha256 setup.exe
+signtool timestamp /tr "http://ca.lan/tsa" /td sha256 setup.exe   # http: signtool refuses https
 ```
-
-`notario sign` (coming in the next part of 0.7) wraps these steps.
 
 ### The API
 

@@ -60,6 +60,13 @@ All notable changes to this project are documented here. The format follows
     hour; retiring a key denies its pending ones.
   - Audit `sign.request`, `sign.approve`, `sign.deny` and `sign.issue` (with digest, file name
     and reason), and the metric `notario_signatures_total{outcome}`.
+- `notario sign file --key K FILES…` signs EXEs, DLLs, MSIs and scripts on Windows with a managed
+  key: signtool `/dg`, the signing API, `/di`, then an RFC 3161 timestamp from the server's TSA.
+  It waits for an approval when the key needs one. `notario sign digest --key K FILE.dig…`
+  signs signtool digest files on any OS. Checked on Windows 11 for EXE, PowerShell and MSI with
+  RSA-3072, ECDSA P-256 and P-384 keys.
+- `GET /api/v1/ca` lists the TSA's URL (`urls.tsa`, plain HTTP: signtool refuses `https://`
+  timestamp URLs).
 
 ### Security
 
