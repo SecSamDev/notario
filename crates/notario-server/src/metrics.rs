@@ -144,6 +144,7 @@ const COUNTER_HELP: &[(&str, &str)] = &[
         "notario_timestamps_total",
         "RFC 3161 timestamp requests answered, by outcome (granted, or the PKIFailureInfo name).",
     ),
+    ("notario_signatures_total", "Signing API requests by outcome (signed, pending, denied, refused, failed)."),
     ("notario_signing_errors_total", "Failed signing operations by operation (leaf, crl)."),
     ("notario_audit_forward_sent_total", "Audit events written to the SIEM connection ([audit.forward])."),
     ("notario_audit_forward_errors_total", "Audit forwarding failures by stage (connect, tls, write, db)."),

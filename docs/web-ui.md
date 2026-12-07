@@ -99,8 +99,9 @@ server's `/docs/acme` page.
 ## API tokens
 
 Tokens for scripts and CI. Each can be limited to scopes (`read`, `issue`, `revoke`, `keys`,
-`audit`, `ssh-host`), names, profiles, a maximum validity and an expiry date, and bound to a
-team. The token is shown once.
+`audit`, `ssh-host`, `sign`), names, profiles, a maximum validity and an expiry date, and bound
+to a team. A token with `sign` lists the signing keys it may use (a team token may leave the
+list empty for all of its team's keys). The token is shown once.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/tokens-dark.png">

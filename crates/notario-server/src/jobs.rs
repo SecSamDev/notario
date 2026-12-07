@@ -42,6 +42,9 @@ pub fn spawn(state: AppState) {
             if let Err(e) = crate::notify::daily(&state).await {
                 tracing::error!("notifications failed: {e:#}");
             }
+            if let Err(e) = crate::codesign::sweep(&state).await {
+                tracing::error!("signing request housekeeping failed: {e:#}");
+            }
             if n.is_multiple_of(24) {
                 if let Err(e) = crate::acme::cleanup(&state).await {
                     tracing::error!("ACME cleanup failed: {e:#}");

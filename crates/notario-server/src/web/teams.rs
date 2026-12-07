@@ -98,6 +98,7 @@ impl TeamForm {
             d => Some(d.parse::<u32>().map_err(|_| "maximum validity must be a number of days".to_string())?),
         };
         TokenSpec {
+            signing_keys: None,
             scopes: vec![],
             profiles: Some(self.profiles.clone()),
             name_patterns: Some(names),

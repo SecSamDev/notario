@@ -16,7 +16,8 @@ A token has scopes and optional restrictions, set when it is created (web UI →
 | `keys` | `key.pem`, `POST …/pfx`, and the stored key in a renew response |
 | `audit` | `GET /audit` |
 | `ssh-host` | `POST /ssh/host` for the token's (and team's) names; never part of `*` |
-| `*` | everything above except `ssh-host` |
+| `sign` | `POST /sign` with the token's signing keys (its team's keys, or the keys it lists); never part of `*` |
+| `*` | everything above except `ssh-host` and `sign` |
 
 SSH **user** certificates (`POST /ssh/user`) are for people, never tokens: a person logs in
 with `notario login --web` and uses that session's token.
@@ -72,6 +73,12 @@ with `notario login --web` and uses that session's token.
 | `GET /ssh/certs?kind=user\|host&mine=true&limit=` | | SSH certificates you may see |
 | `GET /ssh/certs/{serial}` | | one SSH certificate object |
 | `POST /ssh/certs/{serial}/revoke` | | `{"revoked":true,"certificate":{…}}`; the KRL is rebuilt |
+| `GET /sign/keys` | | managed signing keys you may sign with (`name`, `team`, `key_type`, `digest_algs`, `require_approval`, `certificate`) |
+| `GET /sign/keys/{name}/cert?format=der\|pem&chain=true` | | the key's certificate (for `signtool sign /f … /dg`) |
+| `POST /sign` | `{"key":"release","digest_alg":"sha256","digest":"<base64 of the .dig>","file_name":"setup.exe","reason":"…"}` | `200 {"status":"signed","signature":"<base64>"}`, or `202` with `request_id` when the key needs approval; needs `sign` |
+| `GET /sign/{id}` | | the request: `pending`, `signed` (with `signature`), `denied`, `expired`, `failed` |
+| `GET /sign/requests?all=true&key=` | | requests you may decide (people only) |
+| `POST /sign/{id}/approve`, `POST /sign/{id}/deny` | `{"note":"…"}` (optional) | decide a request; people only, never your own |
 
 ### SSH certificate object
 

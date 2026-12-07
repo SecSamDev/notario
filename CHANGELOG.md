@@ -44,6 +44,22 @@ All notable changes to this project are documented here. The format follows
 - Certificates have an `exportable` flag (`"exportable"` in the API). Managed keys'
   certificates refuse `key.pem` and PFX downloads with 403, and their ZIP has no key.
   Existing certificates are unchanged.
+- The signing API: `POST /api/v1/sign` signs a SHA-256 or SHA-384 digest (signtool's `/dg`
+  output) with a managed key and returns the raw signature for `/di`. RSA keys sign either
+  digest; ECDSA keys sign the one that matches their curve. The file never reaches the server.
+  - Also `GET /api/v1/sign/keys`, `GET /api/v1/sign/keys/{name}/cert` (PEM, DER, or with the
+    chain), `GET /api/v1/sign/{id}`, `GET /api/v1/sign/requests` and
+    `POST /api/v1/sign/{id}/approve|deny`.
+  - A new `sign` scope, not part of `*`. Team admins sign with their team's keys and
+    administrators with every key. A token gets `sign` only when it is named, with its team's
+    keys or a list (`token --signing-key`, or **Signing keys** on the tokens page; required for
+    global tokens). Migration `0016_sign_requests`.
+  - Keys with approval on answer 202 with a request id. An administrator or an admin of the key's
+    team approves or denies the request on the key's page or through the API. Nobody decides
+    their own request, nor the requests of a token they made. Undecided requests expire after an
+    hour; retiring a key denies its pending ones.
+  - Audit `sign.request`, `sign.approve`, `sign.deny` and `sign.issue` (with digest, file name
+    and reason), and the metric `notario_signatures_total{outcome}`.
 
 ### Security
 

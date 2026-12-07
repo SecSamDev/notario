@@ -996,6 +996,8 @@ struct TokenForm {
     max_days: String,
     expires: String,
     expires_date: String,
+    /// Signing keys for the `sign` scope, comma- or space-separated.
+    signing_keys: String,
 }
 
 impl TokenForm {
@@ -1027,6 +1029,13 @@ impl TokenForm {
             name_patterns: Some(names),
             max_days,
             expires_at: crate::scope::parse_expiry(expiry, db::now())?,
+            signing_keys: Some(
+                self.signing_keys
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+            ),
         }
         .validate()
     }
@@ -1094,7 +1103,7 @@ struct TokensPage {
     https_base: String,
     form: TokenForm,
     scopes: [crate::scope::Scope; 5],
-    explicit_scopes: [crate::scope::Scope; 1],
+    explicit_scopes: [crate::scope::Scope; 2],
     profiles: [Profile; 3],
     any_expired: bool,
     /// `(id, name)` of the teams the user can create tokens for.
@@ -1172,6 +1181,7 @@ async fn create_token(State(s): State<AppState>, u: WebUser, body: axum::body::B
             "max_days" => form.max_days = v,
             "expires" => form.expires = v,
             "expires_date" => form.expires_date = v,
+            "signing_keys" => form.signing_keys = v,
             _ => {}
         }
     }
@@ -1187,6 +1197,7 @@ async fn create_token(State(s): State<AppState>, u: WebUser, body: axum::body::B
         if let Some(t) = &team {
             check_team_token(&spec, t)?;
         }
+        crate::codesign::check_token_keys(&s, &spec, team.as_ref()).await?;
         Ok((team, spec))
     }
     .await;

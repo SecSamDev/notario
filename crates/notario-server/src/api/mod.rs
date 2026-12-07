@@ -34,9 +34,11 @@ pub fn router() -> Router<AppState> {
         .route("/logout", post(logout))
         .merge(device::router())
         .merge(ssh::router())
+        .merge(sign::router())
 }
 
 mod device;
+mod sign;
 mod ssh;
 
 /// Prefix of command-line session tokens (`notario login --web`); API tokens are
@@ -45,8 +47,9 @@ pub const CLI_TOKEN_PREFIX: &str = "notario_cli_";
 
 /// What authenticated an API call.
 pub enum Credential {
-    /// An API token, with its own spec (reported by whoami) and its team (team tokens only).
-    Token { spec: TokenSpec, team: Option<Box<db::Team>> },
+    /// An API token, with its own spec (reported by whoami), its team (team tokens only) and
+    /// the user who made it (`None` when made on the server's command line).
+    Token { spec: TokenSpec, team: Option<Box<db::Team>>, creator: Option<String> },
     /// A command-line session acting as a user.
     Session {
         id: i64,
@@ -189,7 +192,11 @@ impl FromRequestParts<AppState> for ApiCaller {
                 let spec = t.spec();
                 Ok(ApiCaller {
                     principal: Principal::from_token(&name, spec.clone(), team.as_ref()),
-                    credential: Credential::Token { spec, team: team.map(Box::new) },
+                    credential: Credential::Token {
+                        spec,
+                        team: team.map(Box::new),
+                        creator: crate::codesign::token_person(t.created_by.as_deref()),
+                    },
                     name,
                     ip,
                 })
@@ -549,7 +556,7 @@ async fn audit_list(
 /// apply).
 async fn whoami(c: ApiCaller) -> Json<Value> {
     let (spec, team) = match &c.credential {
-        Credential::Token { spec, team } => (spec, team),
+        Credential::Token { spec, team, .. } => (spec, team),
         Credential::Session { expires_at, teams, needs_mfa, .. } => {
             return Json(json!({
                 "kind": "session",

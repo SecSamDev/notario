@@ -24,6 +24,8 @@ pub struct Inner {
     pub tsa: Option<notario_core::tsa::Tsa>,
     /// Timestamps signed at once (`tsa.max_concurrent`).
     pub tsa_slots: tokio::sync::Semaphore,
+    /// Code signatures made at once (`codesign::MAX_CONCURRENT`).
+    pub sign_slots: tokio::sync::Semaphore,
     /// Serialises CRL generation.
     pub crl_lock: tokio::sync::Mutex<()>,
     /// Serialises KRL generation.

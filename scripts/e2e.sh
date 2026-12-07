@@ -765,6 +765,7 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   contains "PKCS#11, token 'e2e-ca', key 'notario-sign-hsm-sign'" < "$W/sk-hsm.txt" && contains 'the key opens and matches the certificate' < "$W/sk-hsm-show.txt" \
     && ok "pkcs11: a managed signing key generated on the token, reopened and checked against its certificate" || fail "pkcs11: signing key $(cat "$W/sk-hsm.txt" "$W/sk-hsm-show.txt")"
   HTOKEN=$("$SRV" --data-dir "$HD" token e2e-hsm)
+  HSTOK=$("$SRV" --data-dir "$HD" token hsm-signer --scope sign --signing-key hsm-sign 2>/dev/null)
   printf '\n[metrics]\nenabled = true\nlisten = "127.0.0.1:19479"\n' >> "$HD/config.toml"
   "$SRV" --data-dir "$HD" serve > "$W/server-hsm.log" 2>&1 &
   HPID=$!
@@ -792,6 +793,13 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   openssl ts -verify -data "$W/tsa-hsm.data" -in "$W/tsa-hsm.tsr" -CAfile "$W/root/root.crt" 2>/dev/null | contains 'Verification: OK' \
     && openssl ts -reply -in "$W/tsa-hsm.tsr" -token_out 2>/dev/null | openssl pkcs7 -inform DER -print 2>/dev/null | contains 'ecdsa-with-SHA384' \
     && ok "pkcs11: an ECDSA P-384 timestamp signed on the token verifies (openssl ts -verify)" || fail "pkcs11: timestamp from the token"
+  printf 'signed on a token' > "$W/hsm-msg.bin"
+  "${HC[@]}" -H "Authorization: Bearer $HSTOK" "$HU/api/v1/sign/keys/hsm-sign/cert" -o "$W/hsm-sign.pem"
+  "${HC[@]}" -H "Authorization: Bearer $HSTOK" -H 'Content-Type: application/json' \
+    -d "{\"key\":\"hsm-sign\",\"digest\":\"$(openssl dgst -sha256 -binary "$W/hsm-msg.bin" | base64 -w0)\",\"file_name\":\"hsm.exe\"}" \
+    "$HU/api/v1/sign" | jq -r .signature | base64 -d > "$W/hsm-msg.sig"
+  openssl dgst -sha256 -verify <(openssl x509 -in "$W/hsm-sign.pem" -pubkey -noout) -signature "$W/hsm-msg.sig" "$W/hsm-msg.bin" | contains 'Verified OK' \
+    && ok "pkcs11: the signing API signs a digest with the key on the token (ECDSA P-256, openssl verifies)" || fail "pkcs11: signing API on the token"
   curl -fsS "http://127.0.0.1:19479/metrics" | contains 'key_backend="pkcs11"' && ok "pkcs11: metrics show the token key backend" || fail "pkcs11: metrics key backend"
   # The SSH CAs followed the intermediate onto the token: three keys, one token, one PIN.
   curl -fsS "http://127.0.0.1:$HHTTP/ssh/user_ca.pub" | contains '^ecdsa-sha2-nistp256 .* notario-ssh-user-ca@ca.lan$' \
@@ -1401,6 +1409,114 @@ WKS=$(sk show web-key | awk '/^  certificate/ {print $2}')
   && jq -e 'any(.[]; .action == "signing_key.create" and .target == "signing-key:web-key" and .actor == "web:skadm")' "$W/sk-audit.json" >/dev/null \
   && jq -e 'any(.[]; .action == "signing_key.update" and .detail.require_approval == true)' "$W/sk-audit.json" >/dev/null \
   && ok "audit: signing_key.create, update and retire" || fail "signing key audit"
+
+# 18. Signing API: sign digests with managed keys, scopes and key grants, four-eyes approval
+sk create rel --team builds --cn "Homelab Build Signing" >/dev/null
+sk create rel-ec --team builds --cn "Homelab EC Signing" --key-type ecdsa-p256 --approval >/dev/null
+sk create adm-key --cn "Admin Signing" --key-type ecdsa-p384 >/dev/null
+TT=$("$SRV" --data-dir "$D" token ci-sign --team builds --scope sign 2>/dev/null)
+TR=$("$SRV" --data-dir "$D" token ci-rel --team builds --scope sign --signing-key rel 2>/dev/null)
+TG=$("$SRV" --data-dir "$D" token adm-sign --scope sign --signing-key adm-key 2>/dev/null)
+TX=$("$SRV" --data-dir "$D" token ci-star --team builds 2>/dev/null)
+! "$SRV" --data-dir "$D" token g-nokeys --scope sign >/dev/null 2>&1 \
+  && ! "$SRV" --data-dir "$D" token t-other --team builds --scope sign --signing-key adm-key >/dev/null 2>&1 \
+  && ! "$SRV" --data-dir "$D" token t-nosign --team builds --scope read --signing-key rel >/dev/null 2>&1 \
+  && ! "$SRV" --data-dir "$D" token t-missing --scope sign --signing-key nope >/dev/null 2>&1 \
+  && ok "token: a global sign token lists its keys; listed keys exist, belong to the team and need the sign scope" || fail "sign token refusals"
+printf 'authenticated attributes' > "$W/sg-msg.bin"
+D256=$(openssl dgst -sha256 -binary "$W/sg-msg.bin" | base64 -w0)
+D384=$(openssl dgst -sha384 -binary "$W/sg-msg.bin" | base64 -w0)
+sg() { code -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d "$2" "$U/api/v1/sign"; }
+body() { printf '{"key":"%s","digest_alg":"%s","digest":"%s","file_name":"%s","reason":"e2e"}' "$1" "$2" "$3" "${4:-setup.exe}"; }
+# Verify the base64 signature in last.json (or $3) for key $1, digest algorithm $2, cert fetched with token $4.
+sgverify() {
+  "${C[@]}" -H "Authorization: Bearer $4" "$U/api/v1/sign/keys/$1/cert" -o "$W/sg-$1.pem"
+  jq -r "${3:-.signature}" "$W/last.json" | base64 -d > "$W/sg.sig"
+  openssl dgst "-$2" -verify <(openssl x509 -in "$W/sg-$1.pem" -pubkey -noout) -signature "$W/sg.sig" "$W/sg-msg.bin" | grep -q 'Verified OK'
+}
+[ "$(sg "$TT" "$(body rel sha256 "$D256")")" = 200 ] && jq -e '.status == "signed" and .key == "rel"' "$W/last.json" >/dev/null && sgverify rel sha256 .signature "$TT" \
+  && openssl dgst -sha256 -binary "$W/sg-msg.bin" > "$W/sg-msg.dig" \
+  && openssl pkeyutl -verify -pubin -inkey <(openssl x509 -in "$W/sg-rel.pem" -pubkey -noout) -in "$W/sg-msg.dig" -sigfile "$W/sg.sig" -pkeyopt digest:sha256 | contains 'Signature Verified Successfully' \
+  && ok "sign: a team token signs a SHA-256 digest with an RSA key at once (openssl dgst and pkeyutl verify)" || fail "sign rsa sha256 $(cat "$W/last.json")"
+[ "$(sg "$TT" "$(body rel sha384 "$D384")")" = 200 ] && sgverify rel sha384 .signature "$TT" \
+  && [ "$(sg "$TG" "$(body adm-key sha384 "$D384")")" = 200 ] && sgverify adm-key sha384 .signature "$TG" \
+  && ok "sign: SHA-384 with RSA, and with a P-384 key through a global token that lists it" || fail "sign sha384 $(cat "$W/last.json")"
+openssl x509 -inform DER -in <("${C[@]}" -H "Authorization: Bearer $TT" "$U/api/v1/sign/keys/rel/cert?format=der") -noout -subject | contains 'Homelab Build Signing' \
+  && [ "$("${C[@]}" -H "Authorization: Bearer $TT" "$U/api/v1/sign/keys/rel/cert?chain=true" | grep -c 'BEGIN CERTIFICATE')" = 2 ] \
+  && ok "sign: the key's certificate in DER, and PEM with the chain" || fail "sign key cert formats"
+[ "$("${C[@]}" -H "Authorization: Bearer $TT" "$U/api/v1/sign/keys" | jq -c '[.[].name]')" = '["rel","rel-ec"]' ] \
+  && [ "$("${C[@]}" -H "Authorization: Bearer $TR" "$U/api/v1/sign/keys" | jq -c '[.[].name]')" = '["rel"]' ] \
+  && "${C[@]}" -H "Authorization: Bearer $TT" "$U/api/v1/sign/keys" | jq -e '.[] | select(.name == "rel-ec") | .digest_algs == ["sha256"] and .require_approval' >/dev/null \
+  && ok "sign/keys: a team token sees its team's active keys; a token with a key list only those" || fail "sign/keys $("${C[@]}" -H "Authorization: Bearer $TT" "$U/api/v1/sign/keys")"
+[ "$(sg "$TX" "$(body rel sha256 "$D256")")" = 403 ] && contains "'sign' scope" < "$W/last.json" \
+  && [ "$(sg "$TOKEN" "$(body rel sha256 "$D256")")" = 403 ] \
+  && ok "sign: '*' tokens don't have the sign scope (403)" || fail "sign without scope $(cat "$W/last.json")"
+[ "$(sg "$TR" "$(body rel-ec sha256 "$D256")")" = 403 ] && [ "$(sg "$TT" "$(body adm-key sha384 "$D384")")" = 404 ] \
+  && [ "$(sg "$TG" "$(body rel sha256 "$D256")")" = 404 ] \
+  && ok "sign: keys outside the token's list are refused; other teams' keys look missing (404)" || fail "sign key grants $(cat "$W/last.json")"
+[ "$(sg "$TT" "$(body rel-ec sha384 "$D384")")" = 400 ] && contains 'signs sha256 digests' < "$W/last.json" \
+  && [ "$(sg "$TT" "$(body rel sha256 "$D384")")" = 400 ] && [ "$(sg "$TT" "$(body rel sha256 'not*base64')")" = 400 ] \
+  && [ "$(sg "$TT" "$(body rel md5 "$D256")")" = 400 ] && [ "$(sg "$TT" "$(body rel sha256 "$D256" 'a\u0007b')")" = 400 ] \
+  && [ "$(sg "$TT" "{\"key\":\"rel\",\"digest\":\"$D256\"}")" = 422 ] \
+  && [ "$(sg "$TT" "{\"key\":\"rel\",\"digest\":\"$D256\",\"file_name\":\"x\",\"reason\":\"$(head -c 600 /dev/zero | tr '\0' r)\"}")" = 400 ] \
+  && [ "$(sg "$TT" "{\"key\":\"rel\",\"digest\":\"$D256\",\"file_name\":\"x\",\"reason\":\"$(head -c 9000 /dev/zero | tr '\0' r)\"}")" = 413 ] \
+  && ok "sign: wrong algorithm for the curve, digest length, base64, algorithm, control characters, missing file name, long reason, 8 KiB body" || fail "sign input checks $(cat "$W/last.json")"
+# Approval: the request waits; a token never approves; the requester can't approve their own.
+[ "$(sg "$TT" "$(body rel-ec sha256 "$D256" app.msi)")" = 202 ] && RID=$(jq -r .request_id "$W/last.json") \
+  && jq -e '.status == "pending" and .signature == null and .requested_by == "token:builds/ci-sign"' "$W/last.json" >/dev/null \
+  && [ "$(code -H "Authorization: Bearer $TT" "$U/api/v1/sign/$RID")" = 200 ] && jq -e '.status == "pending"' "$W/last.json" >/dev/null \
+  && [ "$(code -H "Authorization: Bearer $TR" "$U/api/v1/sign/$RID")" = 404 ] \
+  && [ "$(code -H "Authorization: Bearer $TT" -X POST "$U/api/v1/sign/$RID/approve")" = 403 ] \
+  && ok "approval: 202 with a request id; the requester polls it, another token can't see it, and tokens can't approve" || fail "approval request $(cat "$W/last.json")"
+devlogin "$W/cli-dora"; approve "$SD" "$UC" >/dev/null; wait $DLPID
+DTOK=$(clitoken "$W/cli-dora")
+[ "$(sg "$DTOK" "$(body rel-ec sha256 "$D256" dora.msi)")" = 202 ] && DRID=$(jq -r .request_id "$W/last.json") \
+  && [ "$(code -H "Authorization: Bearer $DTOK" -X POST "$U/api/v1/sign/$DRID/approve")" = 403 ] && contains 'four-eyes' < "$W/last.json" \
+  && [ "$("${C[@]}" -H "Authorization: Bearer $DTOK" "$U/api/v1/sign/requests" | jq -c "[.[].id] | sort")" = "$(jq -nc --arg a "$RID" --arg b "$DRID" '[$a,$b] | sort')" ] \
+  && ok "approval: a team admin signs from the CLI session too, can't approve their own request, and lists the pending ones" || fail "approval four-eyes $(cat "$W/last.json")"
+[ "$(code -H "Authorization: Bearer $DTOK" -H 'Content-Type: application/json' -d '{"note":"release 1.2"}' "$U/api/v1/sign/$RID/approve")" = 200 ] \
+  && jq -e '.status == "signed" and .decided_by == "cli:dora" and .note == "release 1.2"' "$W/last.json" >/dev/null \
+  && [ "$(code -H "Authorization: Bearer $TT" "$U/api/v1/sign/$RID")" = 200 ] && sgverify rel-ec sha256 .signature "$TT" \
+  && [ "$(code -H "Authorization: Bearer $DTOK" -X POST "$U/api/v1/sign/$RID/approve")" = 400 ] \
+  && ok "approval: the team admin approves the token's request; the token fetches an ECDSA signature that verifies; no second decision" || fail "approval sign $(cat "$W/last.json")"
+DX=$(csrf "$SE")
+[ "$(code -b "$SE" --data-urlencode "csrf=$DX" "$U/signing/rel-ec/requests/$DRID/approve")" = 404 ] \
+  && [ "$(code -b "$SF" --data-urlencode "csrf=$(csrf "$SF")" "$U/signing/rel-ec/requests/$DRID/approve")" = 404 ] \
+  && ! "${C[@]}" -b "$SE" "$U/signing/rel-ec" | grep -q '<h2>Requests</h2>' \
+  && "${C[@]}" -b "$SD" "$U/signing/rel-ec" | contains 'your request: someone else decides' \
+  && ok "web: a viewer and an outsider can't decide; the requester sees their request but no buttons" || fail "web decide refusals"
+"${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" "$U/signing/rel-ec/requests/$DRID/approve" | contains 'Approved and signed dora.msi for cli:dora' \
+  && [ "$(code -H "Authorization: Bearer $DTOK" "$U/api/v1/sign/$DRID")" = 200 ] && sgverify rel-ec sha256 .signature "$DTOK" \
+  && ok "web: an administrator approves the team admin's request; the signature verifies" || fail "web approve $(cat "$W/last.json")"
+sg "$TT" "$(body rel-ec sha256 "$D256" deny.msi)" >/dev/null; NRID=$(jq -r .request_id "$W/last.json")
+[ "$(code -H "Authorization: Bearer $DTOK" -H 'Content-Type: application/json' -d '{"note":"not a release build"}' "$U/api/v1/sign/$NRID/deny")" = 200 ] \
+  && [ "$(code -H "Authorization: Bearer $TT" "$U/api/v1/sign/$NRID")" = 200 ] && jq -e '.status == "denied" and .signature == null and .note == "not a release build"' "$W/last.json" >/dev/null \
+  && ok "approval: a denied request has no signature and carries the note" || fail "deny $(cat "$W/last.json")"
+sg "$TT" "$(body rel-ec sha256 "$D256" late.msi)" >/dev/null; ERID=$(jq -r .request_id "$W/last.json")
+python3 -I -c 'import sqlite3,sys,time; c=sqlite3.connect(sys.argv[1]); c.execute("UPDATE sign_requests SET expires_at=? WHERE id=?", (int(time.time())-1, sys.argv[2])); c.commit()' "$D/notario.db" "$ERID"
+[ "$(code -H "Authorization: Bearer $TT" "$U/api/v1/sign/$ERID")" = 200 ] && jq -e '.status == "expired"' "$W/last.json" >/dev/null \
+  && [ "$(code -H "Authorization: Bearer $DTOK" -X POST "$U/api/v1/sign/$ERID/approve")" = 400 ] && contains 'is expired' < "$W/last.json" \
+  && ok "approval: a request past its hour is expired and can't be approved" || fail "expiry $(cat "$W/last.json")"
+sg "$TT" "$(body rel-ec sha256 "$D256" orphan.msi)" >/dev/null; ORID=$(jq -r .request_id "$W/last.json")
+sk retire rel-ec >/dev/null
+[ "$(code -H "Authorization: Bearer $TT" "$U/api/v1/sign/$ORID")" = 200 ] && jq -e '.status == "denied" and (.note | test("retired"))' "$W/last.json" >/dev/null \
+  && [ "$(sg "$TT" "$(body rel-ec sha256 "$D256")")" = 400 ] && contains 'retired' < "$W/last.json" \
+  && ok "retire: pending requests are denied and the key signs no more" || fail "retire with pending $(cat "$W/last.json")"
+"${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" -d "name=web-sign&scope=sign&expires=never" "$U/tokens" | contains 'must list its signing keys' \
+  && "${C[@]}" -b "$SA" --data-urlencode "csrf=$SAX" -d "name=web-sign&scope=sign&expires=never&signing_keys=adm-key" "$U/tokens" | contains 'signing keys: adm-key' \
+  && ok "web: a global token with sign needs signing keys; with them it is created" || fail "web sign token"
+curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" > "$W/sg-metrics.txt"
+contains 'notario_signatures_total{outcome="signed"} 5' < "$W/sg-metrics.txt" && contains 'notario_signatures_total{outcome="pending"} 5' < "$W/sg-metrics.txt" \
+  && contains 'notario_signatures_total{outcome="denied"} 1' < "$W/sg-metrics.txt" && contains 'notario_signatures_total{outcome="refused"}' < "$W/sg-metrics.txt" \
+  && ok "metrics count signatures by outcome" || fail "sign metrics $(grep signatures "$W/sg-metrics.txt")"
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=1000" > "$W/sg-audit.json"
+jq -e --arg d "$(openssl dgst -sha256 -binary "$W/sg-msg.bin" | xxd -p -c 64)" 'any(.[]; .action == "sign.issue" and .outcome == "ok" and .detail.digest == $d and .detail.file_name == "setup.exe" and .actor == "token:builds/ci-sign")' "$W/sg-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "sign.issue" and .detail.file_name == "app.msi" and .detail.approved_by == "cli:dora")' "$W/sg-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "sign.approve" and .outcome == "denied" and (.detail.reason | test("four-eyes")))' "$W/sg-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "sign.deny" and .actor == "cli:dora")' "$W/sg-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "sign.request" and .outcome == "denied" and .actor == "token:builds/ci-star")' "$W/sg-audit.json" >/dev/null \
+  && jq -e 'any(.[]; .action == "sign.request" and .outcome == "ok" and .detail.file_name == "app.msi")' "$W/sg-audit.json" >/dev/null \
+  && ok "audit: sign.request, sign.approve (incl. the four-eyes refusal), sign.deny and sign.issue with digest and file name" || fail "sign audit"
 
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

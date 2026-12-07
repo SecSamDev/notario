@@ -847,6 +847,9 @@ pub struct ApiToken {
     /// Owning team; `None` = global token (admins only).
     pub team_id: Option<i64>,
     pub created_by: Option<String>,
+    /// JSON list of signing keys (tokens with the `sign` scope).
+    #[sqlx(default)]
+    pub signing_keys: Option<String>,
     /// Filled by queries that join the team.
     #[sqlx(default)]
     pub team_name: Option<String>,
@@ -869,6 +872,7 @@ impl ApiToken {
             name_patterns: list(&self.name_patterns),
             max_days: self.max_days.and_then(|d| u32::try_from(d).ok()),
             expires_at: self.expires_at,
+            signing_keys: list(&self.signing_keys),
         }
     }
     pub fn is_expired(&self) -> bool {
@@ -877,7 +881,7 @@ impl ApiToken {
 }
 
 const TOKEN_COLS: &str = "a.id, a.name, a.prefix, a.created_at, a.last_used_at, a.expires_at, a.scopes, a.profiles,
-     a.name_patterns, a.max_days, a.team_id, a.created_by, t.name AS team_name";
+     a.name_patterns, a.max_days, a.team_id, a.created_by, a.signing_keys, t.name AS team_name";
 const TOKEN_FROM: &str = "api_tokens a LEFT JOIN teams t ON t.id = a.team_id";
 
 /// `NULL` (no filter) or a JSON array of team ids, for `team_id IN (SELECT value FROM json_each(?))`.
@@ -907,8 +911,8 @@ pub async fn create_token(
     let json = |v: &Option<Vec<String>>| v.as_ref().map(|v| serde_json::to_string(v).unwrap());
     sqlx::query(
         "INSERT INTO api_tokens (name, token_hash, prefix, created_at, expires_at, scopes, profiles, name_patterns, max_days,
-            team_id, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            team_id, created_by, signing_keys)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(name)
     .bind(token_hash)
@@ -921,6 +925,7 @@ pub async fn create_token(
     .bind(spec.max_days.map(i64::from))
     .bind(team_id)
     .bind(created_by)
+    .bind(json(&spec.signing_keys))
     .execute(db)
     .await?;
     Ok(())
@@ -1152,6 +1157,7 @@ impl Team {
             name_patterns: Some(serde_json::from_str(&self.name_patterns).unwrap_or_default()),
             max_days: self.max_days.and_then(|d| u32::try_from(d).ok()),
             expires_at: None,
+            signing_keys: None,
         }
     }
     pub fn patterns(&self) -> Vec<String> {
@@ -1793,4 +1799,183 @@ pub async fn signing_key_follow_renewal(db: &Db, old_serial: &str, new_serial: &
         .execute(db)
         .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------- signing requests
+
+/// A signing request (codesign.rs), with its key's name and team.
+#[derive(Debug, Clone, FromRow)]
+pub struct SignRequestRow {
+    pub id: String,
+    pub key_name: String,
+    pub key_team_id: Option<i64>,
+    pub digest_alg: String,
+    pub digest: Vec<u8>,
+    pub file_name: String,
+    pub reason: String,
+    pub requested_by: String,
+    pub requester: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    pub note: Option<String>,
+    pub signature: Option<Vec<u8>>,
+}
+
+impl SignRequestRow {
+    /// The stored status, with a pending request past its hour shown as expired.
+    pub fn effective_status(&self) -> &str {
+        if self.status == "pending" && self.expires_at <= now() { "expired" } else { &self.status }
+    }
+}
+
+pub struct NewSignRequest<'a> {
+    pub id: &'a str,
+    pub key_id: i64,
+    pub digest_alg: &'a str,
+    pub digest: &'a [u8],
+    pub file_name: &'a str,
+    pub reason: &'a str,
+    pub requested_by: &'a str,
+    pub requester: Option<&'a str>,
+    pub expires_at: i64,
+}
+
+const SIGN_REQUEST_SELECT: &str = "SELECT r.id, k.name AS key_name, k.team_id AS key_team_id, r.digest_alg,
+    r.digest, r.file_name, r.reason, r.requested_by, r.requester, r.status, r.created_at, r.expires_at, r.decided_by,
+    r.decided_at, r.note, r.signature
+    FROM sign_requests r JOIN signing_keys k ON k.id = r.key_id";
+
+pub async fn insert_sign_request(db: &Db, r: NewSignRequest<'_>) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sign_requests (id, key_id, digest_alg, digest, file_name, reason, requested_by, requester, status,
+            created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,'pending',?,?)",
+    )
+    .bind(r.id)
+    .bind(r.key_id)
+    .bind(r.digest_alg)
+    .bind(r.digest)
+    .bind(r.file_name)
+    .bind(r.reason)
+    .bind(r.requested_by)
+    .bind(r.requester)
+    .bind(now())
+    .bind(r.expires_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn sign_request(db: &Db, id: &str) -> Result<Option<SignRequestRow>> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(SIGN_REQUEST_SELECT);
+    qb.push(" WHERE r.id = ").push_bind(id);
+    Ok(qb.build_query_as::<SignRequestRow>().fetch_optional(db).await?)
+}
+
+/// Requests, newest first: of one key, or of keys in `teams` (`None` = every key), only
+/// pending ones when `pending` is set (expired ones excluded).
+pub async fn list_sign_requests(
+    db: &Db,
+    key_id: Option<i64>,
+    teams: Option<&[i64]>,
+    pending: bool,
+    limit: i64,
+) -> Result<Vec<SignRequestRow>> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(SIGN_REQUEST_SELECT);
+    qb.push(" WHERE 1 = 1");
+    if let Some(k) = key_id {
+        qb.push(" AND r.key_id = ").push_bind(k);
+    }
+    if let Some(teams) = teams {
+        if teams.is_empty() {
+            return Ok(Vec::new());
+        }
+        qb.push(" AND k.team_id IN (");
+        let mut sep = qb.separated(", ");
+        for t in teams {
+            sep.push_bind(*t);
+        }
+        qb.push(")");
+    }
+    if pending {
+        qb.push(" AND r.status = 'pending' AND r.expires_at > ").push_bind(now());
+    }
+    qb.push(" ORDER BY r.created_at DESC, r.id LIMIT ").push_bind(limit.clamp(1, 500));
+    Ok(qb.build_query_as::<SignRequestRow>().fetch_all(db).await?)
+}
+
+/// Pending, unexpired requests of one key (to cap them).
+pub async fn count_pending_sign_requests(db: &Db, key_id: i64) -> Result<i64> {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM sign_requests WHERE key_id = ? AND status = 'pending' AND expires_at > ?")
+            .bind(key_id)
+            .bind(now())
+            .fetch_one(db)
+            .await?;
+    Ok(n)
+}
+
+/// Move a pending, unexpired request to `status` (`signing` or `denied`). Returns false
+/// when someone else decided first or it expired, so two approvers never both sign.
+pub async fn claim_sign_request(db: &Db, id: &str, status: &str, by: &str, note: Option<&str>) -> Result<bool> {
+    let r = sqlx::query(
+        "UPDATE sign_requests SET status = ?, decided_by = ?, decided_at = ?, note = ?
+         WHERE id = ? AND status = 'pending' AND expires_at > ?",
+    )
+    .bind(status)
+    .bind(by)
+    .bind(now())
+    .bind(note)
+    .bind(id)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// Finish a claimed request: `signed` with its signature, or `failed`.
+pub async fn finish_sign_request(db: &Db, id: &str, signature: Option<&[u8]>) -> Result<()> {
+    sqlx::query("UPDATE sign_requests SET status = ?, signature = ? WHERE id = ? AND status = 'signing'")
+        .bind(if signature.is_some() { "signed" } else { "failed" })
+        .bind(signature)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Deny every pending request of a key (it was retired).
+pub async fn cancel_sign_requests(db: &Db, key_id: i64, by: &str, note: &str) -> Result<u64> {
+    let r = sqlx::query(
+        "UPDATE sign_requests SET status = 'denied', decided_by = ?, decided_at = ?, note = ?
+         WHERE key_id = ? AND status = 'pending'",
+    )
+    .bind(by)
+    .bind(now())
+    .bind(note)
+    .bind(key_id)
+    .execute(db)
+    .await?;
+    Ok(r.rows_affected())
+}
+
+/// Housekeeping: mark pending requests past their hour as expired, and delete finished
+/// requests older than `keep_secs` (the audit log keeps the record). Returns
+/// `(expired, deleted)`.
+pub async fn sweep_sign_requests(db: &Db, keep_secs: i64) -> Result<(u64, u64)> {
+    let t = now();
+    let expired =
+        sqlx::query("UPDATE sign_requests SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?")
+            .bind(t)
+            .execute(db)
+            .await?
+            .rows_affected();
+    let deleted = sqlx::query("DELETE FROM sign_requests WHERE status != 'pending' AND created_at < ?")
+        .bind(t - keep_secs)
+        .execute(db)
+        .await?
+        .rows_affected();
+    Ok((expired, deleted))
 }

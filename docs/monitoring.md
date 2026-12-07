@@ -30,6 +30,7 @@ scrape_configs:
 | `notario_endpoint_last_scan_timestamp_seconds` | Last endpoint scan |
 | `notario_certificates_issued_total{kind,profile,source}` | Certificates signed since start |
 | `notario_timestamps_total{outcome}` | RFC 3161 requests answered: `granted`, or the refusal (`badAlg`, `badDataFormat`, `unacceptedPolicy`, `systemFailure`, …). See [Timestamp authority](timestamping.md) |
+| `notario_signatures_total{outcome}` | Signing API requests: `signed`, `pending`, `denied`, `refused`, `expired`, `failed`. See [Managed signing keys](code-signing.md) |
 | `notario_signing_duration_seconds{op}`, `notario_signing_errors_total{op}` | Signing latency and failures (`leaf`, `crl`). A slow or failing token shows here |
 | `notario_audit_events_total{action,outcome}` | Every audit event: logins, refusals, revocations, `notify.failed`, … |
 | `notario_acme_errors_total{type}` | ACME errors by RFC 8555 type |
