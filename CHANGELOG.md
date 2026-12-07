@@ -30,6 +30,21 @@ All notable changes to this project are documented here. The format follows
 - The code-signing docs page (`/docs/code-signing`) uses this server's TSA when it has one.
   `osslsigncode` examples use `-ts` (RFC 3161) instead of `-t`.
 
+- Managed code-signing keys: `notario-server signing-key create|list|show|update|retire` and a
+  **Signing** page.
+  - Keys are generated on the server: RSA-3072 by default, or RSA-4096, ECDSA P-256 or P-384.
+    They are sealed with `master.key` and bound to their name, or generated on a PKCS#11 token.
+  - Each key gets a code-signing certificate, an optional team, and a per-key approval flag
+    (off by default) for the signing API that follows.
+  - Retiring a key revokes its certificate (cessationOfOperation). Renewing the certificate
+    keeps the key.
+  - Migration `0015_signing`. Audit `signing_key.create`, `signing_key.update` and
+    `signing_key.retire`.
+  - See `docs/code-signing.md`.
+- Certificates have an `exportable` flag (`"exportable"` in the API). Managed keys'
+  certificates refuse `key.pem` and PFX downloads with 403, and their ZIP has no key.
+  Existing certificates are unchanged.
+
 ### Security
 
 - Timestamp requests are limited to 4 KiB and strict DER, and are fully checked before anything

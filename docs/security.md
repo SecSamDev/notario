@@ -13,6 +13,10 @@
   anything is signed (the parser is fuzzed). Signing runs at most `tsa.max_concurrent` at a
   time. The TSA key can only sign timestamps: its certificate's only extended key usage is
   `timeStamping`, marked critical.
+- **Managed signing keys:** a key sealed in the database opens only with `master.key` and only
+  under its own name (the name is the AES-GCM associated data). The certificate row is marked
+  not exportable, and every download path (`key.pem`, PFX, the ZIP bundle, API and web) checks
+  it. Only administrators create, change or retire keys.
 - **Single sign-on:** only RS256 id_tokens are accepted (`none` and HMAC are refused), with
   `iss`, `aud`/`azp`, `exp`, `iat` and `nonce` checked; the userinfo `sub` must match.
   `state` is single-use, expires after 10 minutes and is bound to the browser that started the

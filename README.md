@@ -17,6 +17,8 @@ It has not been independently audited: read the [security notes](docs/security.m
 - **SSH certificate authority.** Short-lived user certificates from `notario ssh login`, host
   certificates that renew themselves, and a revocation list that servers refresh. See
   [SSH](docs/ssh.md).
+- **[Managed signing keys](docs/code-signing.md):** code-signing keys generated and kept on the
+  server, sealed or on a PKCS#11 token. Their certificates never hand out the key.
 - **[Timestamp authority](docs/timestamping.md)** (RFC 3161) at `/tsa`, for `signtool /tr`,
   `osslsigncode -ts` and `openssl ts`. Its key is a sealed file or on a PKCS#11 token.
 - **[Web UI](docs/web-ui.md).** Issue, download (PEM, ZIP, PFX), renew and revoke certificates,
@@ -100,7 +102,7 @@ Then open `https://ca.lan`. [Getting started](docs/getting-started.md) explains 
 ## Documentation
 
 - **Using it:** [the web UI](docs/web-ui.md), [the CLI](docs/cli.md), [SSH](docs/ssh.md),
-  [timestamps](docs/timestamping.md).
+  [managed signing keys](docs/code-signing.md), [timestamps](docs/timestamping.md).
 - **Running it:** [getting started](docs/getting-started.md), [deployment](docs/deployment.md),
   [configuration](docs/configuration.md), [users and teams](docs/users-and-teams.md),
   [single sign-on](docs/sso.md), [two-factor login](docs/two-factor.md),

@@ -128,6 +128,7 @@ impl AppState {
         key: Option<&KeyPair>,
         origin: &Origin<'_>,
         renewed_from: Option<&str>,
+        exportable: bool,
     ) -> ServiceResult<CertRow> {
         let key_enc = match key {
             Some(k) if self.cfg.store_private_keys => Some(self.vault.seal(k.serialized_der())?),
@@ -143,6 +144,7 @@ impl AppState {
                 requested_by: origin.requested_by,
                 acme_account_id: origin.acme_account_id,
                 renewed_from,
+                exportable,
             },
         )
         .await?;
@@ -173,7 +175,7 @@ impl AppState {
     /// it shows on the certificates page, can be revoked, and gets expiry notifications.
     pub async fn record_tsa_cert(&self, issued: &notario_core::Issued) -> ServiceResult<CertRow> {
         let origin = Origin { source: "cli", requested_by: "cli", acme_account_id: None, ip: None, policy: None };
-        self.store(issued, Profile::Timestamping, None, &origin, None).await
+        self.store(issued, Profile::Timestamping, None, &origin, None, true).await
     }
 
     /// Generate a key pair on the server and issue a certificate for it.
@@ -183,7 +185,7 @@ impl AppState {
         let alg = p.key_type.unwrap_or(default_key_for(p.profile));
         let key = tokio::task::spawn_blocking(move || alg.generate()).await.context("key generation task")??;
         let issued = self.sign_leaf(req, key.subject_public_key_info()).await?;
-        let row = self.store(&issued, p.profile, Some(&key), &origin, None).await?;
+        let row = self.store(&issued, p.profile, Some(&key), &origin, None, true).await?;
         Ok(IssuedWithKey { row, key_pem: Some(key.serialize_pem()) })
     }
 
@@ -209,7 +211,7 @@ impl AppState {
         }
         self.enforce(&origin, &mut req, p.days.is_some_and(|d| d > 0)).await?;
         let issued = self.sign_leaf(req, parsed.spki_der.clone()).await?;
-        self.store(&issued, p.profile, None, &origin, None).await
+        self.store(&issued, p.profile, None, &origin, None, true).await
     }
 
     /// Issue with an explicit SPKI and request (used by ACME, which has already validated names).
@@ -223,7 +225,7 @@ impl AppState {
         self.enforce(&origin, &mut req, true).await?;
         let profile = req.profile;
         let issued = self.sign_leaf(req, spki_der.to_vec()).await?;
-        self.store(&issued, profile, None, &origin, None).await
+        self.store(&issued, profile, None, &origin, None, true).await
     }
 
     /// Re-issue a certificate with the same names and key, and a fresh validity period.
@@ -251,7 +253,26 @@ impl AppState {
             None => None,
         };
         let issued = self.sign_leaf(req, spki).await?;
-        self.store(&issued, profile, key.as_ref(), &origin, Some(&old.serial)).await
+        let row = self.store(&issued, profile, key.as_ref(), &origin, Some(&old.serial), old.exportable).await?;
+        // A managed signing key moves on to the renewed certificate.
+        if !old.exportable {
+            db::signing_key_follow_renewal(&self.db, &old.serial, &row.serial).await?;
+        }
+        Ok(row)
+    }
+
+    /// Issue the certificate of a managed signing key: code signing, never exportable. The
+    /// key itself is kept by [`crate::codesign`].
+    pub async fn issue_managed(
+        &self,
+        req: &LeafRequest,
+        spki_der: &[u8],
+        origin: Origin<'_>,
+    ) -> ServiceResult<CertRow> {
+        let mut req = req.clone();
+        self.enforce(&origin, &mut req, true).await?;
+        let issued = self.sign_leaf(req, spki_der.to_vec()).await?;
+        self.store(&issued, Profile::CodeSigning, None, &origin, None, false).await
     }
 
     pub async fn get_cert(&self, serial: &str) -> ServiceResult<CertRow> {
@@ -324,6 +345,11 @@ impl AppState {
     }
 
     pub fn key_pem(&self, row: &CertRow) -> ServiceResult<String> {
+        if !row.exportable {
+            return Err(ServiceError::forbidden(
+                "this certificate belongs to a managed signing key: its private key never leaves the server",
+            ));
+        }
         let enc = row.key_enc.as_ref().ok_or_else(|| {
             ServiceError::not_found("the private key for this certificate is not stored on the server")
         })?;
@@ -336,6 +362,11 @@ impl AppState {
     }
 
     pub fn pfx(&self, row: &CertRow, password: &str, legacy: bool, include_root: bool) -> ServiceResult<Vec<u8>> {
+        if !row.exportable {
+            return Err(ServiceError::forbidden(
+                "this certificate belongs to a managed signing key: its private key never leaves the server",
+            ));
+        }
         let enc = row.key_enc.as_ref().ok_or_else(|| {
             ServiceError::not_found("the private key for this certificate is not stored on the server")
         })?;

@@ -179,6 +179,9 @@ pub async fn scope_for(s: &crate::state::AppState, p: &crate::authz::Principal) 
             r.targets.push(m.username);
         }
     }
+    for k in crate::db::list_signing_keys(&s.db, Some(&teams)).await? {
+        r.targets.push(crate::codesign::target(&k.name));
+    }
     for t in crate::db::list_tokens(&s.db, Some(&teams)).await? {
         r.targets.push(t.display_name());
     }

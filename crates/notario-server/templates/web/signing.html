@@ -1,0 +1,66 @@
+{% extends "web/base.html" %}
+{% block title %}Signing keys{% endblock %}
+{% block content %}
+<h1>Signing keys</h1>
+<p class="muted">Managed code-signing keys are generated on the server{% if token_available %} or on its PKCS#11 token{% endif %} and never leave it: their certificates can't be downloaded with a key or as a PFX. Builds send a digest and get a signature back.{% if !ctx.is_admin %} You see the keys of your teams.{% endif %}</p>
+
+{% if ctx.is_admin %}
+<details class="card"{% if keys.is_empty() || !form.name.is_empty() %} open{% endif %}>
+  <summary><strong>Create signing key</strong></summary>
+  <form method="post" action="/signing" class="stack" style="margin-top: 12px">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <div class="row">
+      <label>Name <input type="text" name="name" value="{{ form.name }}" placeholder="e.g. release, battleguard" pattern="[a-z0-9]([a-z0-9-]*[a-z0-9])?" maxlength="64" required>
+        <span class="hint">Lowercase letters, digits and dashes. Used by the API and the CLI.</span></label>
+      <label>Team
+        <select name="team">
+          <option value="" {% if form.team.is_empty() %}selected{% endif %}>None (administrators only)</option>
+          {% for (id, name) in teams %}<option value="{{ id }}" {% if form.team == *id %}selected{% endif %}>{{ name }}</option>{% endfor %}
+        </select>
+        <span class="hint">The team whose admins may sign with it.</span></label>
+    </div>
+    <div class="row">
+      <label>Publisher name (CN) <input type="text" name="cn" value="{{ form.cn }}" placeholder="the key's name">
+        <span class="hint">What Windows shows as the publisher.</span></label>
+      <label>Organization <input type="text" name="org" value="{{ form.org }}" placeholder="{{ org_default }}"></label>
+      <label>Days <input type="number" name="days" value="{{ form.days }}" min="1" max="1095"></label>
+    </div>
+    <div class="row">
+      <label>Key type
+        <select name="key_type">
+          {% for (val, label) in [("rsa3072", "RSA 3072 (works everywhere)"), ("rsa4096", "RSA 4096"), ("ecdsa-p256", "ECDSA P-256"), ("ecdsa-p384", "ECDSA P-384")] %}
+          <option value="{{ val }}" {% if form.key_type == *val %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Where
+        <select name="store">
+          <option value="file" {% if form.store != "token" %}selected{% endif %}>Sealed with master.key</option>
+          {% if token_available %}<option value="token" {% if form.store == "token" %}selected{% endif %}>On the intermediate's PKCS#11 token</option>{% endif %}
+        </select></label>
+    </div>
+    <label class="check"><input type="checkbox" name="approval" {% if form.approval.is_some() %}checked{% endif %}> Every signature needs a second person's approval</label>
+    <div><button type="submit">Create</button></div>
+  </form>
+</details>
+{% endif %}
+
+{% if keys.is_empty() %}
+<p class="muted">No signing keys{% if !ctx.is_admin %} for your teams{% endif %} yet.</p>
+{% else %}
+<table>
+  <thead><tr><th>Name</th><th>Team</th><th>Certificate</th><th>Key</th><th>Approval</th><th>Status</th></tr></thead>
+  <tbody>
+  {% for k in keys %}
+  <tr>
+    <td><a href="/signing/{{ k.name }}">{{ k.name }}</a></td>
+    <td class="small">{{ k.team }}</td>
+    <td class="small"><a href="/certs/{{ k.cert_serial }}">{{ k.cert_subject }}</a><div class="muted">expires {{ k.cert_expires }}</div></td>
+    <td class="small">{{ k.key_type }}<div class="muted">{{ k.place }}</div></td>
+    <td class="small">{% if k.approval %}required{% else %}<span class="muted">no</span>{% endif %}</td>
+    <td>{% if k.retired.is_some() %}<span class="badge revoked">retired</span>{% else %}<span class="badge valid">active</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

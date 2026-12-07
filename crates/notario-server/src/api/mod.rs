@@ -223,6 +223,8 @@ pub struct CertJson {
     pub source: String,
     pub requested_by: String,
     pub has_key: bool,
+    /// False for a managed signing key's certificate: its key is never downloadable.
+    pub exportable: bool,
     pub renewed_from: Option<String>,
     pub revoked_at: Option<String>,
     pub revocation_reason: Option<String>,
@@ -249,6 +251,7 @@ impl From<&CertRow> for CertJson {
             source: c.source.clone(),
             requested_by: c.requested_by.clone(),
             has_key: c.has_key(),
+            exportable: c.exportable,
             renewed_from: c.renewed_from.clone(),
             revoked_at: c.revoked_at.map(rfc3339),
             revocation_reason: c.revocation_reason.clone(),

@@ -68,6 +68,8 @@ pub struct CertRow {
     pub revoked_at: Option<i64>,
     pub revocation_reason: Option<String>,
     pub created_at: i64,
+    /// False for the certificate of a managed signing key: its key never leaves the server.
+    pub exportable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -111,8 +113,9 @@ impl CertRow {
     pub fn days_left(&self) -> i64 {
         (self.not_after - now()) / 86400
     }
+    /// A downloadable key is stored for this certificate.
     pub fn has_key(&self) -> bool {
-        self.key_enc.is_some()
+        self.exportable && self.key_enc.is_some()
     }
     pub fn der(&self) -> Vec<u8> {
         pem::parse(&self.pem).map(|p| p.into_contents()).unwrap_or_default()
@@ -127,14 +130,16 @@ pub struct NewCert<'a> {
     pub requested_by: &'a str,
     pub acme_account_id: Option<i64>,
     pub renewed_from: Option<&'a str>,
+    /// False for a managed signing key's certificate.
+    pub exportable: bool,
 }
 
 pub async fn insert_cert(db: &Db, c: NewCert<'_>) -> Result<()> {
     let i = &c.issued.info;
     sqlx::query(
         "INSERT INTO certificates (serial, profile, common_name, sans, subject, not_before, not_after, sha256, key_type, pem,
-            key_enc, source, requested_by, acme_account_id, renewed_from, created_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            key_enc, source, requested_by, acme_account_id, renewed_from, created_at, exportable)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&i.serial)
     .bind(c.profile)
@@ -152,6 +157,7 @@ pub async fn insert_cert(db: &Db, c: NewCert<'_>) -> Result<()> {
     .bind(c.acme_account_id)
     .bind(c.renewed_from)
     .bind(now())
+    .bind(c.exportable)
     .execute(db)
     .await?;
     Ok(())
@@ -1680,4 +1686,111 @@ mod tests {
         // Teams need names.
         assert!(crate::scope::TokenSpec::default().validate_team().is_err());
     }
+}
+
+// ---------------------------------------------------------------- managed signing keys
+
+/// A managed code-signing key (codesign.rs), with its team's name.
+#[derive(Debug, Clone, FromRow)]
+pub struct SigningKeyRow {
+    pub id: i64,
+    pub name: String,
+    pub team_id: Option<i64>,
+    pub team_name: Option<String>,
+    pub cert_serial: String,
+    pub backend: String,
+    pub key_ref: Vec<u8>,
+    pub key_type: String,
+    pub require_approval: bool,
+    pub created_by: String,
+    pub created_at: i64,
+    pub retired_at: Option<i64>,
+}
+
+pub struct NewSigningKey<'a> {
+    pub name: &'a str,
+    pub team_id: Option<i64>,
+    pub cert_serial: &'a str,
+    pub backend: &'a str,
+    pub key_ref: &'a [u8],
+    pub key_type: &'a str,
+    pub require_approval: bool,
+    pub created_by: &'a str,
+}
+
+const SIGNING_KEY_SELECT: &str = "SELECT k.id, k.name, k.team_id, t.name AS team_name, k.cert_serial, k.backend,
+    k.key_ref, k.key_type, k.require_approval, k.created_by, k.created_at, k.retired_at
+    FROM signing_keys k LEFT JOIN teams t ON t.id = k.team_id";
+
+pub async fn insert_signing_key(db: &Db, k: NewSigningKey<'_>) -> Result<i64> {
+    let r = sqlx::query(
+        "INSERT INTO signing_keys (name, team_id, cert_serial, backend, key_ref, key_type, require_approval,
+            created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(k.name)
+    .bind(k.team_id)
+    .bind(k.cert_serial)
+    .bind(k.backend)
+    .bind(k.key_ref)
+    .bind(k.key_type)
+    .bind(k.require_approval)
+    .bind(k.created_by)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(r.last_insert_rowid())
+}
+
+pub async fn signing_key_by_name(db: &Db, name: &str) -> Result<Option<SigningKeyRow>> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(SIGNING_KEY_SELECT);
+    qb.push(" WHERE k.name = ").push_bind(name);
+    Ok(qb.build_query_as::<SigningKeyRow>().fetch_optional(db).await?)
+}
+
+pub async fn signing_key_by_cert(db: &Db, serial: &str) -> Result<Option<SigningKeyRow>> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(SIGNING_KEY_SELECT);
+    qb.push(" WHERE k.cert_serial = ").push_bind(normalize_serial(serial));
+    Ok(qb.build_query_as::<SigningKeyRow>().fetch_optional(db).await?)
+}
+
+/// All keys, or only those of the given teams. Active keys first, then by name.
+pub async fn list_signing_keys(db: &Db, teams: Option<&[i64]>) -> Result<Vec<SigningKeyRow>> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(SIGNING_KEY_SELECT);
+    if let Some(teams) = teams {
+        if teams.is_empty() {
+            return Ok(Vec::new());
+        }
+        qb.push(" WHERE k.team_id IN (");
+        let mut sep = qb.separated(", ");
+        for t in teams {
+            sep.push_bind(*t);
+        }
+        qb.push(")");
+    }
+    qb.push(" ORDER BY k.retired_at IS NOT NULL, k.name");
+    Ok(qb.build_query_as::<SigningKeyRow>().fetch_all(db).await?)
+}
+
+pub async fn set_signing_key_approval(db: &Db, id: i64, on: bool) -> Result<()> {
+    sqlx::query("UPDATE signing_keys SET require_approval = ? WHERE id = ?").bind(on).bind(id).execute(db).await?;
+    Ok(())
+}
+
+pub async fn retire_signing_key(db: &Db, id: i64) -> Result<()> {
+    sqlx::query("UPDATE signing_keys SET retired_at = ? WHERE id = ? AND retired_at IS NULL")
+        .bind(now())
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// A renewed managed certificate: the key now signs with the new one.
+pub async fn signing_key_follow_renewal(db: &Db, old_serial: &str, new_serial: &str) -> Result<()> {
+    sqlx::query("UPDATE signing_keys SET cert_serial = ? WHERE cert_serial = ?")
+        .bind(new_serial)
+        .bind(old_serial)
+        .execute(db)
+        .await?;
+    Ok(())
 }
