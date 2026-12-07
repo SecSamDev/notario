@@ -1518,5 +1518,73 @@ jq -e --arg d "$(openssl dgst -sha256 -binary "$W/sg-msg.bin" | xxd -p -c 64)" '
   && jq -e 'any(.[]; .action == "sign.request" and .outcome == "ok" and .detail.file_name == "app.msi")' "$W/sg-audit.json" >/dev/null \
   && ok "audit: sign.request, sign.approve (incl. the four-eyes refusal), sign.deny and sign.issue with digest and file name" || fail "sign audit"
 
+# 19. notario sign: digest files, approval wait, and the signtool sequence (a fake signtool on Linux)
+SGENV=(env NOTARIO_URL="https://127.0.0.1:$HTTPS" NOTARIO_CA_FILE="$W/root/root.crt" NOTARIO_TOKEN="$TT")
+mkdir -p "$W/sgc"
+cp "$W/sg-msg.bin" "$W/sgc/app.exe"
+openssl dgst -sha256 -binary "$W/sgc/app.exe" | base64 -w0 > "$W/sgc/app.exe.dig"
+"${SGENV[@]}" "$NOTARIO" sign digest --key rel --reason "e2e client" "$W/sgc/app.exe.dig" > "$W/sgc/out.txt"
+base64 -d "$W/sgc/app.exe.dig.signed" > "$W/sgc/app.sig"
+contains 'app.exe.dig.signed$' < "$W/sgc/out.txt" && [ "$(tail -c1 "$W/sgc/app.exe.dig.signed" | xxd -p)" != 0a ] \
+  && openssl dgst -sha256 -verify <(openssl x509 -in "$W/sg-rel.pem" -pubkey -noout) -signature "$W/sgc/app.sig" "$W/sgc/app.exe" | contains 'Verified OK' \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=sign.issue" | jq -e 'any(.[]; .detail.file_name == "app.exe" and .detail.reason == "e2e client")' >/dev/null \
+  && ok "notario sign digest: writes <file>.dig.signed (base64, no newline) that verifies; the audit names app.exe" || fail "notario sign digest $(cat "$W/sgc/out.txt")"
+! "${SGENV[@]}" "$NOTARIO" sign digest --key adm-key "$W/sgc/app.exe.dig" >/dev/null 2>&1 \
+  && printf '<html>' > "$W/sgc/bad.dig" && ! "${SGENV[@]}" "$NOTARIO" sign digest --key rel "$W/sgc/bad.dig" > "$W/sgc/bad.out" 2>&1 \
+  && contains 'does not hold a base64 digest' < "$W/sgc/bad.out" \
+  && ok "notario sign digest: refuses a key the token can't use and a file that isn't a digest" || fail "notario sign digest refusals"
+# Approval: the client waits until a team admin approves.
+sk update rel --approval on >/dev/null
+rm -f "$W/sgc/app.exe.dig.signed"
+"${SGENV[@]}" "$NOTARIO" sign digest --key rel "$W/sgc/app.exe.dig" > "$W/sgc/wait.out" 2> "$W/sgc/wait.err" &
+SGPID=$!
+for _ in $(seq 100); do grep -q 'waiting for approval' "$W/sgc/wait.err" 2>/dev/null && break; sleep 0.1; done
+WRID=$(grep -o 'request [0-9a-f]\{32\}' "$W/sgc/wait.err" | awk '{print $2}')
+code -H "Authorization: Bearer $DTOK" -X POST "$U/api/v1/sign/$WRID/approve" >/dev/null
+wait $SGPID && contains 'approved by cli:dora' < "$W/sgc/wait.err" && [ -s "$W/sgc/app.exe.dig.signed" ] \
+  && ok "notario sign digest: waits for approval, then writes the signature" || fail "notario sign wait $(cat "$W/sgc/wait.err")"
+"${SGENV[@]}" "$NOTARIO" sign digest --key rel "$W/sgc/app.exe.dig" > /dev/null 2> "$W/sgc/deny.err" &
+SGPID=$!
+for _ in $(seq 100); do grep -q 'waiting for approval' "$W/sgc/deny.err" 2>/dev/null && break; sleep 0.1; done
+WRID=$(grep -o 'request [0-9a-f]\{32\}' "$W/sgc/deny.err" | awk '{print $2}')
+code -H "Authorization: Bearer $DTOK" -H 'Content-Type: application/json' -d '{"note":"wrong branch"}' "$U/api/v1/sign/$WRID/deny" >/dev/null
+if wait $SGPID; then fail "notario sign succeeded after a denial"; fi
+contains 'denied by cli:dora: wrong branch' < "$W/sgc/deny.err" && ok "notario sign digest: a denial ends it with the approver's note" || fail "notario sign deny $(cat "$W/sgc/deny.err")"
+sk update rel --approval off >/dev/null
+# `notario sign file` with a stand-in for signtool that does what /dg, /di and timestamp do.
+cat > "$W/sgc/signtool" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+log="$(dirname "$0")/signtool.log"; echo "$*" >> "$log"
+case "$1" in
+  sign)
+    if [ "$2" = /fd ]; then alg=$3; cert=$5; dir=$7; shift 7
+      openssl x509 -inform DER -in "$cert" -noout >/dev/null
+      for f in "$@"; do openssl dgst "-$alg" -binary "$f" | base64 -w0 > "$dir/$(basename "$f").dig"; done
+    else dir=$3; shift 3; cert=$(ls "$dir"/*.cer | head -1)
+      for f in "$@"; do base64 -d "$dir/$(basename "$f").dig.signed" > "$dir/s"
+        openssl dgst -sha256 -verify <(openssl x509 -inform DER -in "$cert" -pubkey -noout) -signature "$dir/s" "$f" >/dev/null
+        echo "embedded $(basename "$f")" >> "$log"; done
+    fi ;;
+  timestamp) url=$3; shift 5
+    for f in "$@"; do openssl ts -query -data "$f" -sha256 -cert -out "$f.tsq" 2>/dev/null
+      curl -fsS --connect-to ca.lan::127.0.0.1: -H 'Content-Type: application/timestamp-query' --data-binary @"$f.tsq" "$url" -o "$f.tsr"
+      openssl ts -verify -data "$f" -in "$f.tsr" -CAfile "$FAKE_CA" >/dev/null 2>&1 && echo "timestamped $(basename "$f")" >> "$log"; done ;;
+  *) exit 2 ;;
+esac
+FAKE
+chmod +x "$W/sgc/signtool"
+printf 'second file' > "$W/sgc/lib.dll"
+"${SGENV[@]}" FAKE_CA="$W/root/root.crt" NOTARIO_SIGNTOOL="$W/sgc/signtool" "$NOTARIO" sign file --key rel "$W/sgc/app.exe" "$W/sgc/lib.dll" > "$W/sgc/file.out"
+contains 'signed and timestamped: .*app.exe' < "$W/sgc/file.out" && contains 'embedded app.exe' < "$W/sgc/signtool.log" && contains 'embedded lib.dll' < "$W/sgc/signtool.log" \
+  && contains 'timestamped lib.dll' < "$W/sgc/signtool.log" && contains "^timestamp /tr http://ca.lan:$HTTP/tsa /td sha256 " < "$W/sgc/signtool.log" \
+  && contains '^sign /fd sha256 /f .*rel.cer /dg ' < "$W/sgc/signtool.log" && ! ls -d "${TMPDIR:-/tmp}"/notario-sign-* >/dev/null 2>&1 \
+  && ok "notario sign file: signtool /dg, the signing call, /di and timestamp /tr for two files; the work dir is removed" || fail "notario sign file $(cat "$W/sgc/file.out" "$W/sgc/signtool.log")"
+! "${SGENV[@]}" NOTARIO_SIGNTOOL="$W/sgc/signtool" "$NOTARIO" sign file --key rel "$W/sgc/app.exe" "$W/sgc/app.exe" >/dev/null 2>&1 \
+  && ! "${SGENV[@]}" NOTARIO_SIGNTOOL=/nonexistent "$NOTARIO" sign file --key rel "$W/sgc/app.exe" >/dev/null 2>&1 \
+  && ! "${SGENV[@]}" NOTARIO_SIGNTOOL="$W/sgc/signtool" "$NOTARIO" sign file --key rel --tsa "https://ca.lan/tsa" "$W/sgc/app.exe" > "$W/sgc/https.out" 2>&1 \
+  && contains 'only takes http://' < "$W/sgc/https.out" \
+  && ok "notario sign file: refuses two files with the same name, an https:// TSA (signtool rejects it), and reports a missing signtool" || fail "notario sign file refusals"
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

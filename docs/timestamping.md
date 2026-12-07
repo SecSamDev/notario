@@ -8,7 +8,9 @@ all speak it. Windows PowerShell 5.1's `Set-AuthenticodeSignature -TimestampServ
 refuses with HTTP 415. Sign scripts with PowerShell, then timestamp them with `signtool
 timestamp /tr`.
 
-- **Endpoint:** `POST http://<ca>/tsa`, also over HTTPS. It takes a DER `TimeStampReq` with
+- **Endpoint:** `POST http://<ca>/tsa`, also over HTTPS (but signtool refuses `https://`
+  timestamp URLs with "Invalid Timestamp URL", so give it the `http://` one; the token is
+  signed, so TLS adds nothing). It takes a DER `TimeStampReq` with
   `Content-Type: application/timestamp-query` and answers with `application/timestamp-reply`.
   There is no login: like the CRL, it is public, and it only signs hashes.
 - **Who trusts the timestamps:** only machines that trust the Notario root. Those are the same

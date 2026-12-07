@@ -4,6 +4,18 @@ Code-signing certificates come from the `code-signing` profile (RSA-3072 by defa
 3 years). Machines that trust the homelab root then accept the signatures. Windows shows the
 publisher name instead of "Unknown publisher", and AppLocker/WDAC rules can allow by publisher.
 
+## Managed signing keys (the key never leaves the server)
+
+If an administrator created a managed signing key, don't download anything: sign with
+`notario sign`, which runs signtool's `/dg` → `POST /api/v1/sign` → `/di` → timestamp steps.
+It needs a token or `notario login --web` session with the `sign` scope for that key; some
+keys wait for a second person's approval.
+
+```powershell
+notario sign file --key release --reason "release 1.2" setup.exe app.msi script.ps1
+notario sign digest --key release out\setup.exe.dig     # only the signing step, any OS
+```
+
 ## Get a certificate
 
 Web UI → Issue → profile "Code signing", or:
@@ -24,7 +36,8 @@ Keep the PFX and its password secret (CI secret store, not the repo).
 
 A timestamp keeps the signature valid after the certificate expires.
 {% if v.tsa_local %}
-This server is an RFC 3161 timestamp authority: `{{ v.tsa_url }}` (also over HTTPS). Its
+This server is an RFC 3161 timestamp authority: `{{ v.tsa_url }}` (also over HTTPS, but signtool
+only accepts `http://` timestamp URLs). Its
 timestamps verify on machines that trust the homelab root, which are the machines that trust
 these code-signing certificates anyway. For software shipped outside the homelab, use a public
 TSA such as `http://timestamp.digicert.com` instead.
