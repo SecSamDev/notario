@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650: deeply nested JSON could overflow the
+  stack; the API and ACME parse JSON from clients).
+
 ### Fixed
 
 - Web UI: the navigation no longer wraps "Docs" onto a second line at 1280 px for administrators.
