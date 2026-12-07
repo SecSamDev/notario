@@ -366,7 +366,7 @@ if "$SRV" --data-dir "$D" team notify payments --webhook http://10.0.0.1/x >/dev
 "$SRV" --data-dir "$D" notify run > "$W/notify1.txt" || { cat "$W/notify1.txt"; fail "notify run"; }
 [ "$(wc -l < "$W/hooks.txt")" = 1 ] && jq -e '.event == "notario.digest" and .team == "payments" and (.certificates | length == 1) and .certificates[0].name == "soon.payments.lan" and .certificates[0].threshold == 7' "$W/hooks.txt" >/dev/null \
   && ok "notify: one webhook digest for the team's expiring certificate" || fail "notify webhook: $(cat "$W/hooks.txt")"
-grep -q 'Subject: \[Notario\] 1 certificate expiring (team payments)' "$W/mail.txt" && grep -q 'soon.payments.lan' "$W/mail.txt" && grep -q '^To: ops@payments.lan' "$W/mail.txt" \
+grep -Eq 'Subject: \[Notario\] 1 certificate expiring(, [0-9]+ endpoints? needs? attention)? \(team payments\)' "$W/mail.txt" && grep -q 'soon.payments.lan' "$W/mail.txt" && grep -q '^To: ops@payments.lan' "$W/mail.txt" \
   && ok "notify: one email to the team" || fail "notify email: $(head -c 600 "$W/mail.txt")"
 "$SRV" --data-dir "$D" notify run | contains 'Nothing to send' && [ "$(wc -l < "$W/hooks.txt")" = 1 ] && ok "notify: a second run sends nothing" || fail "notify: dedupe"
 "$SRV" --data-dir "$D" team notify payments --email ops@payments.lan --webhook "http://127.0.0.1:1/closed" >/dev/null

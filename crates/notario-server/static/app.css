@@ -20,8 +20,8 @@ header.top { background: var(--surface); border-bottom: 1px solid var(--border);
 header.top .wrap { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding-top: 10px; padding-bottom: 10px; }
 .brand { font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 8px; }
 .brand svg { color: var(--accent); }
-nav.main { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
-nav.main a { color: var(--muted); padding: 6px 10px; border-radius: 6px; }
+nav.main { display: flex; gap: 2px; flex-wrap: wrap; flex: 1; }
+nav.main a { color: var(--muted); padding: 6px 8px; border-radius: 6px; }
 nav.main a.active, nav.main a:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
 .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
 main.wrap { padding-top: 24px; padding-bottom: 48px; }

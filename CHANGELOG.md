@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Web UI: the navigation no longer wraps "Docs" onto a second line at 1280 px for administrators.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
