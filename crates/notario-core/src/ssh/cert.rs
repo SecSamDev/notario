@@ -335,7 +335,7 @@ pub(crate) mod tests {
         let tbs = &cert.blob[..last];
         let mut sig = Reader::new(&cert.blob[last + 4..]);
         assert_eq!(sig.str().unwrap(), "ssh-ed25519");
-        let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, ca.key().der_bytes());
+        let pk = aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, ca.key().der_bytes());
         pk.verify(tbs, sig.string().unwrap()).unwrap();
     }
 

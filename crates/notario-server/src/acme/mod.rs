@@ -453,11 +453,11 @@ async fn verify_eab(
     let key = b64d(&hmac_b64).map_err(AcmeError::internal)?;
     let sig = inner.signature_bytes().map_err(AcmeError::malformed)?;
     let alg = match ph.alg.as_str() {
-        "HS384" => ring::hmac::HMAC_SHA384,
-        "HS512" => ring::hmac::HMAC_SHA512,
-        _ => ring::hmac::HMAC_SHA256,
+        "HS384" => aws_lc_rs::hmac::HMAC_SHA384,
+        "HS512" => aws_lc_rs::hmac::HMAC_SHA512,
+        _ => aws_lc_rs::hmac::HMAC_SHA256,
     };
-    if ring::hmac::verify(&ring::hmac::Key::new(alg, &key), &inner.signing_input(), &sig).is_err() {
+    if aws_lc_rs::hmac::verify(&aws_lc_rs::hmac::Key::new(alg, &key), &inner.signing_input(), &sig).is_err() {
         return Err(AcmeError::unauthorized("EAB signature is invalid (wrong HMAC key?)"));
     }
     let bound: Value = serde_json::from_slice(&inner.payload_bytes().map_err(AcmeError::malformed)?)

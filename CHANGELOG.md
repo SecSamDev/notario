@@ -19,8 +19,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- rustls, tokio-rustls, axum-server, reqwest and lettre use the aws-lc-rs crypto provider instead
-  of ring (ring has no ML-KEM). Building from source may need cmake and NASM for the Windows
+- All cryptography uses aws-lc-rs instead of ring, which has no ML-KEM. That covers TLS
+  (rustls, tokio-rustls, axum-server, reqwest, lettre), rcgen, x509-parser and Notario's own code
+  (ACME JWS, TOTP, OIDC tokens, SSH certificates, PKCS#12). ring is no longer a dependency. Building from source may need cmake and NASM for the Windows
   cross-build; the Dockerfile installs both.
 
 ### Security

@@ -3,8 +3,8 @@
 //! `db.rs` and `web/mfa.rs`.
 
 use crate::crypto::{ct_eq, random_bytes};
+use aws_lc_rs::hmac;
 use data_encoding::BASE32_NOPAD;
-use ring::hmac;
 
 pub const STEP_SECS: i64 = 30;
 pub const RECOVERY_CODES: usize = 10;

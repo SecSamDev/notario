@@ -34,7 +34,8 @@ pub fn pkcs12(
         .iter()
         .map(|d| Certificate::from_der(d).map_err(|e| Error::Pkcs12(e.to_string())))
         .collect::<Result<Vec<_>>>()?;
-    let local_key_id = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &chain[0]).as_ref().to_vec();
+    let local_key_id =
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, &chain[0]).as_ref().to_vec();
     let mut ks = KeyStore::new();
     ks.add_entry(friendly_name, KeyStoreEntry::PrivateKeyChain(PrivateKeyChain::new(local_key_id, key, certs)));
     let mut w = ks.writer(password);

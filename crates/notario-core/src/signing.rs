@@ -110,7 +110,10 @@ mod tests {
         let sig = key.sign_message(b"hello").unwrap();
         // A DER ECDSA-Sig-Value is a SEQUENCE.
         assert_eq!(sig[0], 0x30);
-        let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, key.der_bytes());
+        let pk = aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1,
+            key.der_bytes(),
+        );
         pk.verify(b"hello", &sig).unwrap();
     }
 }

@@ -190,15 +190,15 @@ mod tests {
         assert_eq!(r.str().unwrap(), "ssh-ed25519");
         let raw = r.string().unwrap();
         r.finish().unwrap();
-        let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, ca.key().der_bytes());
+        let pk = aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, ca.key().der_bytes());
         pk.verify(b"data", raw).unwrap();
     }
 
     #[test]
     fn ecdsa_ca_signs() {
         for (alg, verify, name) in [
-            (KeyAlgorithm::EcdsaP256, &ring::signature::ECDSA_P256_SHA256_FIXED, "ecdsa-sha2-nistp256"),
-            (KeyAlgorithm::EcdsaP384, &ring::signature::ECDSA_P384_SHA384_FIXED, "ecdsa-sha2-nistp384"),
+            (KeyAlgorithm::EcdsaP256, &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED, "ecdsa-sha2-nistp256"),
+            (KeyAlgorithm::EcdsaP384, &aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED, "ecdsa-sha2-nistp384"),
         ] {
             let ca = SshCaKey::new(alg.generate().unwrap().into()).unwrap();
             assert_eq!(ca.type_name(), name);
@@ -215,7 +215,7 @@ mod tests {
                 fixed.extend_from_slice(v);
             }
             inner.finish().unwrap();
-            let pk = ring::signature::UnparsedPublicKey::new(verify, ca.key().der_bytes());
+            let pk = aws_lc_rs::signature::UnparsedPublicKey::new(verify, ca.key().der_bytes());
             pk.verify(b"data", &fixed).unwrap();
         }
     }

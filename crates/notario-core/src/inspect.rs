@@ -35,7 +35,7 @@ pub fn sha256_fingerprint(der: &[u8]) -> String {
 
 /// SHA-1 thumbprint as Windows shows it (uppercase hex, no separators).
 pub fn sha1_thumbprint(der: &[u8]) -> String {
-    let d = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
     hex::encode_upper(d.as_ref())
 }
 

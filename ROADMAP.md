@@ -87,7 +87,7 @@ Later candidates, not scheduled:
     - The scanner check runs against `openssl s_server -groups`.
   - `docs/post-quantum.md`, linked from README, docs/README.md and web-ui.md.
   - archolos lacks `unzip`; for the e2e, put a stand-in on PATH or install it.
-- [ ] PQ-1 (rest): move our own `ring` use to aws-lc-rs, then drop `ring`. That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
+- [x] PQ-1 (rest): our own `ring` use moved to aws-lc-rs; `ring` is no longer in the tree (`cargo tree -i ring` is empty). Done 2026-12-07. The API is ring-compatible apart from test helpers (`EcdsaKeyPair::from_pkcs8` without rng, `RsaKeyPair::public_key()`). That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
 - [ ] 0.6.0 code signing + TSA
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
 

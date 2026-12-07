@@ -431,10 +431,10 @@ mod tests {
         for (alg, verify) in [
             (
                 KeyAlgorithm::EcdsaP256,
-                &ring::signature::ECDSA_P256_SHA256_ASN1 as &dyn ring::signature::VerificationAlgorithm,
+                &aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1 as &dyn aws_lc_rs::signature::VerificationAlgorithm,
             ),
-            (KeyAlgorithm::EcdsaP384, &ring::signature::ECDSA_P384_SHA384_ASN1),
-            (KeyAlgorithm::Rsa2048, &ring::signature::RSA_PKCS1_2048_8192_SHA256),
+            (KeyAlgorithm::EcdsaP384, &aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1),
+            (KeyAlgorithm::Rsa2048, &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256),
         ] {
             let mut id = [0u8; 6];
             rand::rngs::OsRng.fill_bytes(&mut id);
@@ -447,17 +447,19 @@ mod tests {
             let key = Pkcs11Key::generate(&cfg, alg).unwrap();
             assert!(Pkcs11Key::generate(&cfg, alg).is_err(), "duplicate label accepted");
             let sig = key.sign_message(b"notario").unwrap();
-            ring::signature::UnparsedPublicKey::new(verify, key.der_bytes()).verify(b"notario", &sig).unwrap();
+            aws_lc_rs::signature::UnparsedPublicKey::new(verify, key.der_bytes()).verify(b"notario", &sig).unwrap();
             let reopened = Pkcs11Key::open(&cfg).unwrap();
             assert_eq!(reopened.der_bytes(), key.der_bytes());
             // A lost session (token replugged, module dropped the login) is reopened.
             *reopened.session.lock().unwrap() = None;
             let sig = reopened.sign_message(b"again").unwrap();
-            ring::signature::UnparsedPublicKey::new(verify, key.der_bytes()).verify(b"again", &sig).unwrap();
+            aws_lc_rs::signature::UnparsedPublicKey::new(verify, key.der_bytes()).verify(b"again", &sig).unwrap();
             // Keys share the module's context: dropping one leaves the other working.
             drop(key);
             let sig = reopened.sign_message(b"after drop").unwrap();
-            ring::signature::UnparsedPublicKey::new(verify, reopened.der_bytes()).verify(b"after drop", &sig).unwrap();
+            aws_lc_rs::signature::UnparsedPublicKey::new(verify, reopened.der_bytes())
+                .verify(b"after drop", &sig)
+                .unwrap();
             if alg == KeyAlgorithm::EcdsaP256 {
                 ssh_certificate_from_token(reopened);
             }

@@ -444,8 +444,8 @@ pub(crate) fn verify_id_token(
     };
     let sig = URL_SAFE_NO_PAD.decode(sig).map_err(|_| invalid("signature is not base64url"))?;
     let signed = &token[..h.len() + 1 + p.len()];
-    ring::signature::RsaPublicKeyComponents { n: &key.n, e: &key.e }
-        .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &sig)
+    aws_lc_rs::signature::RsaPublicKeyComponents { n: &key.n, e: &key.e }
+        .verify(&aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &sig)
         .map_err(|_| invalid("bad signature"))?;
 
     let c = b64_json(p, "payload")?;
@@ -511,7 +511,7 @@ pub(crate) fn identity_from_userinfo(info: &Value, sub: &str, next: String) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents};
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents};
     use serde_json::json;
 
     const ISS: &str = "https://auth.example.lan";
@@ -524,7 +524,7 @@ mod tests {
     }
 
     fn jwk(kid: &str) -> Value {
-        let c: RsaPublicKeyComponents<Vec<u8>> = keypair().public().into();
+        let c: RsaPublicKeyComponents<Vec<u8>> = keypair().public_key().into();
         json!({ "kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
                 "n": URL_SAFE_NO_PAD.encode(c.n), "e": URL_SAFE_NO_PAD.encode(c.e) })
     }
@@ -541,8 +541,8 @@ mod tests {
         let input =
             format!("{}.{}", URL_SAFE_NO_PAD.encode(header.to_string()), URL_SAFE_NO_PAD.encode(payload.to_string()));
         let kp = keypair();
-        let mut sig = vec![0; kp.public().modulus_len()];
-        kp.sign(&RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), input.as_bytes(), &mut sig).unwrap();
+        let mut sig = vec![0; kp.public_modulus_len()];
+        kp.sign(&RSA_PKCS1_SHA256, &aws_lc_rs::rand::SystemRandom::new(), input.as_bytes(), &mut sig).unwrap();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
 
@@ -616,8 +616,8 @@ mod tests {
             URL_SAFE_NO_PAD.encode(json!({ "alg": "HS256", "kid": "k1" }).to_string()),
             URL_SAFE_NO_PAD.encode(claims().to_string())
         );
-        let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &keys()[0].n);
-        let hs = format!("{input}.{}", URL_SAFE_NO_PAD.encode(ring::hmac::sign(&k, input.as_bytes())));
+        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &keys()[0].n);
+        let hs = format!("{input}.{}", URL_SAFE_NO_PAD.encode(aws_lc_rs::hmac::sign(&k, input.as_bytes())));
         rejected(&hs, "not RS256");
         rejected(&sign(&json!({ "alg": "RS256", "kid": "k1", "crit": ["exp"] }), &claims()), "critical");
     }

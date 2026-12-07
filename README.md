@@ -111,7 +111,7 @@ Then open `https://ca.lan`. [Getting started](docs/getting-started.md) explains 
 
 | Crate | What |
 |---|---|
-| `crates/notario-core` | PKI engine: keys, profiles, issuance, CSR parsing, CRLs, PKCS#12, SSH certificates and KRLs (rcgen + ring) |
+| `crates/notario-core` | PKI engine: keys, profiles, issuance, CSR parsing, CRLs, PKCS#12, SSH certificates and KRLs (rcgen + aws-lc-rs) |
 | `crates/notario-server` | `notario-server`: axum, SQLite, askama UI, REST API, ACME, installers, docs, skill |
 | `crates/notario` | `notario` CLI: offline root operations, API client, SSH, `trust install` |
 

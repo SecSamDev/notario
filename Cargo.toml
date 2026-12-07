@@ -11,9 +11,9 @@ publish = false
 
 [workspace.dependencies]
 notario-core = { path = "crates/notario-core" }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem", "x509-parser"] }
-x509-parser = { version = "0.18", features = ["verify"] }
-ring = "0.17"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem", "x509-parser"] }
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+aws-lc-rs = "1"
 rsa = "0.10"
 pkcs8 = { version = "0.10", features = ["encryption", "pem", "std"] }
 p12-keystore = "0.4"
