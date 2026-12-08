@@ -15,7 +15,7 @@ use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, UserType};
 use cryptoki::slot::Slot;
-use cryptoki::types::AuthPin;
+use cryptoki::types::{AuthPin, Ulong};
 use rand::RngCore;
 use rcgen::{PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256, SignatureAlgorithm};
 use sha2::{Digest, Sha256, Sha384};
@@ -272,14 +272,14 @@ impl Pkcs11Key {
             KeyAlgorithm::EcdsaP256 => (Mechanism::EccKeyPairGen, vec![Attribute::EcParams(P256_PARAMS.to_vec())]),
             KeyAlgorithm::EcdsaP384 => (Mechanism::EccKeyPairGen, vec![Attribute::EcParams(P384_PARAMS.to_vec())]),
             a => {
-                let bits: u64 = match a {
+                let bits = match a {
                     KeyAlgorithm::Rsa2048 => 2048,
                     KeyAlgorithm::Rsa3072 => 3072,
                     _ => 4096,
                 };
                 (
                     Mechanism::RsaPkcsKeyPairGen,
-                    vec![Attribute::ModulusBits(bits.into()), Attribute::PublicExponent(vec![0x01, 0x00, 0x01])],
+                    vec![Attribute::ModulusBits(Ulong::new(bits)), Attribute::PublicExponent(vec![0x01, 0x00, 0x01])],
                 )
             }
         };
