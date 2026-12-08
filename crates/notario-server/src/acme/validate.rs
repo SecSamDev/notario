@@ -71,7 +71,7 @@ impl Validator {
     }
 }
 
-/// Parse "10.0.0.1", "10.0.0.1:5353", "fd00::1" or "[fd00::1]:5353".
+/// Parse "10.0.0.1", "10.0.0.1:5353", "fd00::1" or "`[fd00::1]:5353`".
 fn parse_server(s: &str) -> anyhow::Result<NameServerConfig> {
     let (ip, port) = match s.parse::<std::net::SocketAddr>() {
         Ok(sa) => (sa.ip(), sa.port()),

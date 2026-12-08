@@ -27,7 +27,7 @@ enum Cmd {
     },
     /// Log in: approve in the browser (--web) or save an API token; pins the server's root CA.
     Login {
-        /// e.g. https://ca.lan (default: the saved server)
+        /// e.g. `https://ca.lan` (default: the saved server)
         #[arg(long)]
         server: Option<String>,
         /// Open a command-line session approved in the browser (works with SSO and 2FA).
@@ -244,7 +244,7 @@ struct SignCommon {
 
 #[derive(Subcommand)]
 enum SignCmd {
-    /// Sign signtool digest files (`signtool sign /dg DIR`): writes <file>.dig.signed next to
+    /// Sign signtool digest files (`signtool sign /dg DIR`): writes `<file>.dig.signed` next to
     /// each, for `signtool sign /di DIR`.
     Digest {
         #[command(flatten)]
@@ -314,7 +314,7 @@ enum SshCmd {
     /// Revoke an SSH certificate.
     Revoke { serial: String },
     /// Get host certificates for this machine's sshd host keys (needs the `ssh-host` scope for
-    /// the names), written as <key>-cert.pub next to each key.
+    /// the names), written as `<key>-cert.pub` next to each key.
     HostCert {
         /// Host public key (default: every /etc/ssh/ssh_host_{ed25519,ecdsa,rsa}_key.pub). Repeat
         /// for several.

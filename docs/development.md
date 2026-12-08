@@ -1,6 +1,7 @@
 # Development
 
 ```sh
+scripts/ci.sh                          # what CI runs: fmt, clippy (all / no default features), tests, rustdoc, check-docs, cargo deny
 cargo test --workspace                 # unit + chain tests (webpki, CRL, PFX, JWS)
 # PKCS#11 round trip against SoftHSM2 (skipped unless set):
 #   NOTARIO_TEST_PKCS11_MODULE=…/libsofthsm2.so NOTARIO_TEST_PKCS11_TOKEN=… NOTARIO_TEST_PKCS11_PIN=… cargo test -p notario-core --features pkcs11
@@ -8,6 +9,10 @@ scripts/e2e.sh /tmp/notario-e2e           # full bootstrap + API + CLI + web + i
 cargo deny check                       # licenses, RustSEC advisories, sources (deny.toml)
 (cd fuzz && cargo +nightly fuzz run ssh_pubkey -- -max_total_time=120)   # also: ssh_cert, ssh_cert_parse, tsa_request
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same gate on every pull request, with tests
+on Linux, Windows and macOS and lint pinned to Rust 1.97. `scripts/e2e.sh` needs Docker,
+SoftHSM2 and lego, so it is run locally before each release.
 
 The SSH tests compare against the real `ssh-keygen` (`-L` for certificates, `-Q` for KRLs)
 when it is on `PATH`.

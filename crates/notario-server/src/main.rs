@@ -171,12 +171,12 @@ struct TsaInitArgs {
     /// File with the token PIN, written to config.toml.
     #[arg(long)]
     pkcs11_pin_file: Option<PathBuf>,
-    /// Label of the key pair on the token. Default: notario-tsa-<date>, so a replacement
+    /// Label of the key pair on the token. Default: `notario-tsa-<date>`, so a replacement
     /// never collides with the key it replaces.
     #[arg(long)]
     key_label: Option<String>,
     /// Replace an existing TSA: a new key and certificate. The old files are kept as
-    /// tsa.key.old-<serial> and tsa.crt.old-<serial>, and the old certificate is not revoked,
+    /// `tsa.key.old-<serial>` and `tsa.crt.old-<serial>`, and the old certificate is not revoked,
     /// so timestamps it signed still verify.
     #[arg(long)]
     replace: bool,
@@ -219,7 +219,7 @@ enum SigningKeyCmd {
         /// File with that token's PIN.
         #[arg(long)]
         pkcs11_pin_file: Option<PathBuf>,
-        /// Label of the key pair on the token. Default: notario-sign-<name>.
+        /// Label of the key pair on the token. Default: `notario-sign-<name>`.
         #[arg(long)]
         key_label: Option<String>,
         /// Every signature needs a second person's approval (four-eyes).
