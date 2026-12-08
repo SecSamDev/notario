@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "notario"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "notario-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "notario-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",

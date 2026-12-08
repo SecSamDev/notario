@@ -89,7 +89,7 @@ Later candidates, not scheduled:
   - archolos lacks `unzip`; for the e2e, put a stand-in on PATH or install it.
 - [x] PQ-1 (rest): our own `ring` use moved to aws-lc-rs; `ring` is no longer in the tree (`cargo tree -i ring` is empty). Done 2026-12-07. The API is ring-compatible apart from test helpers (`EcdsaKeyPair::from_pkcs8` without rng, `RsaKeyPair::public_key()`). That means about 25 call sites (digest, hmac, signature verify, `EcdsaKeyPair::from_pkcs8` has no rng argument in aws-lc-rs), rcgen `aws_lc_rs`, x509-parser `verify-aws` and webpki `aws-lc-rs`.
 - [x] **0.6.0 released 2026-12-07** (tag `v0.6.0` on `main`): hybrid post-quantum TLS (X25519MLKEM768), the scanner's key-exchange inventory, aws-lc-rs instead of ring, and serde_json 1.0.157. The roadmap's 0.6.0 (code signing and TSA) became 0.7.0.
-- [ ] 0.7.0 code signing + TSA
+- [x] **0.7.0 released 2026-12-08** (tag `v0.7.0` on `main`): the RFC 3161 TSA, managed code-signing keys, the signing API with the `sign` scope and four-eyes approval, `notario sign file|digest` for signtool, GitHub Actions CI (Linux, Windows, macOS), and the PKCS#11 build fix for Windows.
   - [x] Slice 1: RFC 3161 TSA (§4 below). Done 2026-12-07 on `feat/0.7`. Decisions and changes from §4:
     - **Crates:** `cms = "=0.3.0-rc.2"` without its builder; `der` 0.8 derive for TSTInfo, TimeStampReq and the ESS structures; `x509-cert` 0.3. Nothing new in the lockfile. No fallback to hand-built DER was needed.
     - **Strict DER:** the fuzzer found within seconds that `der` accepts an explicit `certReq FALSE`, a DEFAULT value DER forbids. `parse_request` now requires the request to re-encode to the exact input bytes.
