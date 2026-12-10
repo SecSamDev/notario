@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- lettre 0.11.26 (from 0.11.24) for RUSTSEC-2026-0665 to 0669, including SMTP command
+  injection through line breaks and header injection in custom header names.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
