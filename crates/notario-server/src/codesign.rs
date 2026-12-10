@@ -224,7 +224,7 @@ pub async fn retire(s: &AppState, name: &str, actor: &Actor) -> ServiceResult<Si
     let cancelled = db::cancel_sign_requests(&s.db, k.id, &actor.who, "the signing key was retired").await?;
     let cert = certificate(s, &k).await?;
     if cert.revoked_at.is_none() {
-        s.revoke(&cert.serial, RETIRE_REASON, actor).await?;
+        s.revoke(&cert.serial, RETIRE_REASON, None, actor).await?;
     }
     audit::record(
         &s.db,

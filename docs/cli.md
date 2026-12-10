@@ -45,6 +45,7 @@ notario show <serial>
 notario fetch <serial> --out ./certs              # the certificate, and its key if the server stored it
 notario renew <serial> --days 90
 notario revoke <serial> --reason superseded
+notario revoke <serial> --reason key-compromise --compromised-at 2026-12-01T08:00:00Z   # or 2d (ago)
 ```
 
 `issue` writes `<name>.crt`, `<name>.fullchain.crt`, `chain.crt`, the key `<name>.key` (mode

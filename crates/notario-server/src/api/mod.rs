@@ -423,6 +423,9 @@ async fn pfx(
 struct RevokeBody {
     #[serde(default)]
     reason: String,
+    /// When the key was compromised (RFC 3339), with the key-compromise reason.
+    #[serde(default)]
+    compromised_at: Option<String>,
 }
 
 async fn revoke(
@@ -433,8 +436,14 @@ async fn revoke(
 ) -> ServiceResult<StatusCode> {
     c.require(&s, Scope::Revoke, "revoke").await?;
     let row = c.cert(&s, &serial, Scope::Revoke, "revoke").await?;
-    let reason = body.map(|b| b.0.reason).unwrap_or_default();
-    s.revoke(&row.serial, &reason, &c.actor()).await?;
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let compromised_at = match body.compromised_at.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        None => None,
+        Some(t) => Some(parse_time(t).ok_or_else(|| {
+            ServiceError::bad("compromised_at must be a time such as 2026-12-01T08:00:00Z, 2026-12-01 or 2d (ago)")
+        })?),
+    };
+    s.revoke(&row.serial, &body.reason, compromised_at, &c.actor()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -473,7 +482,8 @@ struct AuditQuery {
     offset: Option<i64>,
 }
 
-/// Parse `2026-01-31T00:00:00Z`, `2026-01-31`, `1767225600`, or an age like `7d`, `12h`, `30m`.
+/// Parse `2026-01-31T00:00:00Z`, `2026-01-31T08:30` (UTC, as a browser's `datetime-local` sends
+/// it), `2026-01-31`, `1767225600`, or an age like `7d`, `12h`, `30m`.
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
     if s.is_empty() {
@@ -495,6 +505,10 @@ pub fn parse_time(s: &str) -> Option<i64> {
     }
     if let Ok(t) = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339) {
         return Some(t.unix_timestamp());
+    }
+    let local = time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]");
+    if let Ok(t) = time::PrimitiveDateTime::parse(s, &local) {
+        return Some(t.assume_utc().unix_timestamp());
     }
     let fmt = time::macros::format_description!("[year]-[month]-[day]");
     time::Date::parse(s, &fmt).ok().map(|d| d.midnight().assume_utc().unix_timestamp())
@@ -657,4 +671,21 @@ async fn endpoints(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_time;
+
+    #[test]
+    fn parse_time_forms() {
+        assert_eq!(parse_time("2026-01-02T03:04:05Z"), Some(1_767_323_045));
+        assert_eq!(parse_time("2026-01-02T03:04"), Some(1_767_323_040), "datetime-local, read as UTC");
+        assert_eq!(parse_time("2026-01-02"), Some(1_767_312_000));
+        assert_eq!(parse_time("1767312000"), Some(1_767_312_000));
+        let two_days = parse_time("2d").unwrap();
+        assert!((crate::db::now() - 2 * 86400 - two_days).abs() <= 2);
+        assert_eq!(parse_time(""), None);
+        assert_eq!(parse_time("yesterday"), None);
+    }
 }

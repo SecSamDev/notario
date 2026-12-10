@@ -118,10 +118,16 @@ fn crl_contains_revoked_serial() {
     let der = p
         .int
         .crl(
-            &[RevokedEntry { serial: serial.clone(), revoked_at: now, reason: Some(RevocationReason::KeyCompromise) }],
+            &[RevokedEntry {
+                serial: serial.clone(),
+                revoked_at: now,
+                reason: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }],
             7,
             now,
             now + time::Duration::days(7),
+            &[],
         )
         .unwrap();
     use x509_parser::prelude::FromDer;
@@ -130,6 +136,80 @@ fn crl_contains_revoked_serial() {
     assert_eq!(serials, vec![serial]);
     let (_, intc) = x509_parser::certificate::X509Certificate::from_der(p.int.cert_der()).unwrap();
     crl.verify_signature(intc.public_key()).unwrap();
+    assert!(
+        !crl.extensions().iter().any(|e| matches!(
+            e.parsed_extension(),
+            x509_parser::extensions::ParsedExtension::IssuingDistributionPoint(_)
+        )),
+        "no IDP unless asked"
+    );
+}
+
+#[test]
+fn crl_issuing_distribution_point_and_invalidity_date() {
+    use x509_parser::extensions::{DistributionPointName, GeneralName, ParsedExtension};
+    use x509_parser::prelude::FromDer;
+    let p = pki();
+    let now = time::OffsetDateTime::from_unix_timestamp(time::OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+    let compromised = now - time::Duration::days(3);
+    let idp = vec!["http://ca.lan/crl/intermediate.crl".to_string(), "http://old.lan/crl/intermediate.crl".to_string()];
+    let der = p
+        .int
+        .crl(
+            &[RevokedEntry {
+                serial: vec![0x51, 0x02],
+                revoked_at: now,
+                reason: Some(RevocationReason::KeyCompromise),
+                invalidity_date: Some(compromised),
+            }],
+            8,
+            now,
+            now + time::Duration::days(7),
+            &idp,
+        )
+        .unwrap();
+    let (_, crl) = x509_parser::revocation_list::CertificateRevocationList::from_der(&der).unwrap();
+    let ext = crl
+        .extensions()
+        .iter()
+        .find_map(|e| match e.parsed_extension() {
+            ParsedExtension::IssuingDistributionPoint(i) => Some((e.critical, i.clone())),
+            _ => None,
+        })
+        .expect("IDP present");
+    assert!(ext.0, "IDP is critical");
+    assert!(ext.1.only_contains_user_certs);
+    assert!(!ext.1.only_contains_ca_certs);
+    let Some(DistributionPointName::FullName(names)) = &ext.1.distribution_point else { panic!("full name") };
+    let uris: Vec<String> =
+        names.iter().filter_map(|n| if let GeneralName::URI(u) = n { Some(u.to_string()) } else { None }).collect();
+    assert_eq!(uris, idp);
+    let entry = crl.iter_revoked_certificates().next().unwrap();
+    let inv = entry
+        .extensions()
+        .iter()
+        .find_map(|e| match e.parsed_extension() {
+            ParsedExtension::InvalidityDate(t) => Some(t.timestamp()),
+            _ => None,
+        })
+        .expect("invalidityDate present");
+    assert_eq!(inv, compromised.unix_timestamp());
+}
+
+#[test]
+fn crl_distribution_points_are_read_back() {
+    let p = pki();
+    let key = KeyAlgorithm::EcdsaP256.generate().unwrap();
+    let req = LeafRequest {
+        profile: Profile::TlsServer,
+        subject: Subject::cn("cdp.lan"),
+        sans: parse_sans(["cdp.lan"]).unwrap(),
+        days: 30,
+        client_auth: false,
+    };
+    let cert = p.int.issue_leaf_with_key(&req, &key, &urls()).unwrap();
+    let cdp = inspect::crl_distribution_points(&cert.der).unwrap();
+    assert_eq!(cdp, vec![urls().crl_url.unwrap()]);
 }
 
 #[test]

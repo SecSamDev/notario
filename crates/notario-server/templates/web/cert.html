@@ -27,6 +27,7 @@
     <dt>Issued</dt><dd>{{ crate::db::fmt_ts(c.created_at) }} via {{ c.source }} by {{ c.requested_by }}</dd>
     {% if let Some(r) = c.renewed_from %}<dt>Renewal of</dt><dd><a class="mono" href="/certs/{{ r }}">{{ r }}</a></dd>{% endif %}
     {% if let Some(t) = c.revoked_at %}<dt>Revoked</dt><dd>{{ crate::db::fmt_ts(*t) }} ({{ c.revocation_reason.as_deref().unwrap_or("unspecified") }})</dd>{% endif %}
+    {% if let Some(t) = c.invalidity_at %}<dt>Key compromised</dt><dd>{{ crate::db::fmt_ts(*t) }}</dd>{% endif %}
   </dl>
 </div>
 
@@ -71,6 +72,9 @@
     <select name="reason" style="width:auto">
       {% for r in reasons %}<option value="{{ r }}">{{ r }}</option>{% endfor %}
     </select>
+    <label class="small muted">Key compromised at (UTC, key-compromise only)
+      <input type="datetime-local" name="compromised_at" style="width:auto">
+    </label>
     <button type="submit" class="danger">Revoke</button>
   </form>
   {% endif %}

@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Revocation for `key-compromise` takes an optional compromise time (`compromised_at` in the
+  API, `notario revoke --compromised-at`, a field on the certificate page). It is shown on the
+  certificate and written to the CRL entry as the invalidity date.
+
+### Changed
+
+- The intermediate's CRL has a critical Issuing Distribution Point with `onlyContainsUserCerts`.
+  It names this server's CRL URL, plus every other CRL distribution point of a certificate that
+  hasn't expired (up to 8), so certificates issued under an earlier host name still match it.
+
 ### Security
 
 - lettre 0.11.26 (from 0.11.24) for RUSTSEC-2026-0665 to 0669, including SMTP command

@@ -1229,7 +1229,7 @@ async fn revoke_cert(
         Some(acct) => Actor::acme(&acct.display_name(), ip),
         None => Actor::new("acme-certificate-key", ip),
     };
-    state.revoke(&row.serial, reason, &actor).await?;
+    state.revoke(&row.serial, reason, None, &actor).await?;
     let _ = &a.jws;
     Ok(StatusCode::OK.into_response())
 }

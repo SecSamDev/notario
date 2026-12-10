@@ -137,6 +137,14 @@ Later candidates, not scheduled:
     - **Tests:** unit (digest files, names); e2e section 19 with a stand-in `signtool` script that does `/dg` with openssl, checks the signature on `/di` and timestamps through `/tsa`. Full e2e: 377 checks green, with Docker, SoftHSM and lego and nothing skipped.
     - **Not done:** signtool-rs and battleguard xtask integration (separate repositories); a cross-built `notario.exe` in the release artifacts.
 - [ ] PQ-2 (conditional, later): an opt-in ML-DSA hierarchy alongside the ECDSA one, once clients beyond Chrome verify ML-DSA.
+- [ ] **0.8.0: revocation and trust** (planned 2026-12-10, branch `feat/0.8`; see the section below).
+  - [x] Slice 1: CRL hygiene (Issuing Distribution Point, invalidity date). Done 2026-12-10. Full e2e 365 checks green with Docker (`sg docker -c`); SoftHSM skipped (not installed on archolos).
+    - `parse_time` (API) also reads `datetime-local` (`2026-01-02T03:04`, as UTC), so the web form and API share one parser; `compromised_at` takes ages like `2d`.
+    - The IDP URIs come from parsing every unexpired certificate's PEM on each CRL refresh (hourly and on revoke); cheap at homelab scale.
+    - The same day, `cargo deny` started failing on `main` too: RUSTSEC-2026-0665..0669 in lettre 0.11.24 (one is SMTP command injection). Fixed by bumping to 0.11.26 in its own commit; worth a 0.7.1 for khorinis.
+  - [ ] Slice 2: OCSP responder.
+  - [ ] Slice 3: inventory of certificates from other CAs.
+  - [ ] Slice 4: tamper-evident audit log.
 
 Notes for later slices:
 
@@ -491,6 +499,76 @@ Prompted by NSA's advisory "Immediate Actions to Push Toward Post-Quantum" (PP-2
   signature.
 - Downloading a managed key is refused.
 - Manual check on win11-vm: sign an MSI with `notario sign file`, then `signtool verify /pa /tw`.
+
+---
+
+## 0.8.0: revocation and trust (planned 2026-12-10)
+
+Chosen after 0.7.0 over lifecycle (ARI, `notario agent`), protocol (tls-alpn-01, EST/SCEP) and
+signing work. The gaps: revocation is CRL-only, with no Issuing Distribution Point and no
+invalidity date. Certificates from other CAs are only the scanner's last observation. And the
+audit table can be edited without trace.
+
+### 1. CRL hygiene
+
+- The intermediate's CRL gets an Issuing Distribution Point with `onlyContainsUserCerts`.
+  - Its URIs are the current CRL URL plus every other CDP URI found in active certificates, up
+    to 8.
+  - Certificates issued under an older host name (the `myrtana.local` → `myrtana.internal`
+    move) still match the IDP, as RFC 5280 §6.3.3 requires.
+  - The root CRL (`notario root crl`) stays without an IDP.
+- Revocation takes an optional `compromised_at`, only with `keyCompromise`. It is stored in
+  `certificates.invalidity_at` (migration `0017_revocation`) and written as the CRL entry's
+  invalidityDate.
+  - It goes through the API (`compromised_at`, RFC 3339), the web form and
+    `notario revoke --compromised-at`.
+
+### 2. OCSP responder (RFC 6960)
+
+- `POST /ocsp` and `GET /ocsp/{base64}`, public on HTTP and HTTPS, 4 KiB bodies, 503 before
+  `notario-server ocsp init`.
+- **Delegated responder certificate:** `Profile::OcspSigning`, kept out of `Profile::ALL`, with
+  the critical EKU OCSPSigning and `id-pkix-ocsp-nocheck`. Its key follows the intermediate
+  (sealed with AAD `notario:ocsp`, or the token), as the TSA's does.
+- **`notario-core/src/ocsp.rs`:** `der` 0.8 structures and strict DER (the request must
+  re-encode to its input bytes).
+  - CertID is matched against the intermediate (SHA-1 and SHA-256).
+  - Status is good, revoked or unknown, with the nonce echoed and at most 10 requests.
+- **Responses:** cached per serial for `[ocsp] validity_hours` (4). Revocation invalidates the
+  entry. Signing runs in `spawn_blocking` behind a concurrency limit.
+- **AIA:** gains the OCSP URI (HTTP base) when `[ocsp] enabled`, for new certificates only.
+- **Scanner:** records whether an endpoint staples OCSP (`endpoints.ocsp_stapled`).
+- **Metrics, audit and fuzzing:** `notario_ocsp_responses_total{status}`, audit `ocsp.init`,
+  and the fuzz target `ocsp_request`.
+- **Tests:** `openssl ocsp` in e2e (good, revoked, unknown, nonce), plus the SoftHSM variant.
+  Check `certutil -verify -urlfetch` on the win11 VM.
+- **Docs:** `docs/revocation.md`.
+
+### 3. Inventory of certificates from other CAs
+
+- **Migration `0018_external_certs`:** `external_certs` (sha256, DER, subject, issuer, SANs,
+  not_after, source scan|import, team, muted, note, first/last seen), plus
+  `external_cert_endpoints`.
+- **Sources:**
+  - the scanner's `Foreign` results, with the owning team found by name matching;
+  - a PEM import on the web page **External**, `POST /api/v1/external`, and
+    `notario external import`.
+- **Notifications:** the daily digest gets a section for expiring external certificates.
+- **Audit and metrics:** audit `external.*`, and a gauge
+  `notario_external_certificates_expiring{days}`.
+
+### 4. Tamper-evident audit log
+
+- **Migration `0019_audit_chain`:**
+  - `audit_events.hash` = SHA-256(previous hash ‖ canonical row);
+  - `audit_chain` keeps the anchor so retention purges don't break the chain;
+  - `audit_checkpoints` holds the head hash timestamped by Notario's own TSA every hour.
+- **Writers:** serialized in the server with a mutex, and in the CLI with `BEGIN IMMEDIATE`.
+  Rows from before 0.8.0 are backfilled at startup.
+- **SIEM:** checkpoints are forwarded as `audit.checkpoint`, so the SIEM holds outside anchors.
+- **Verification:** `notario-server audit verify` walks the chain and the checkpoint tokens. A
+  daily job sets the gauge `notario_audit_chain_ok`, and the Audit page shows the result.
+- **usiem follow-up:** alert when checkpoints stop or the head goes backwards.
 
 ---
 

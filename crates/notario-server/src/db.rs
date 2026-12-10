@@ -67,6 +67,8 @@ pub struct CertRow {
     pub renewed_from: Option<String>,
     pub revoked_at: Option<i64>,
     pub revocation_reason: Option<String>,
+    /// When the key was compromised, for keyCompromise revocations that give it.
+    pub invalidity_at: Option<i64>,
     pub created_at: i64,
     /// False for the certificate of a managed signing key: its key never leaves the server.
     pub exportable: bool,
@@ -238,12 +240,14 @@ pub async fn list_certs(db: &Db, f: &CertFilter) -> Result<Vec<CertRow>> {
     Ok(qb.build_query_as::<CertRow>().fetch_all(db).await?)
 }
 
-pub async fn revoke_cert(db: &Db, serial: &str, reason: &str) -> Result<bool> {
+pub async fn revoke_cert(db: &Db, serial: &str, reason: &str, invalidity_at: Option<i64>) -> Result<bool> {
     let r = sqlx::query(
-        "UPDATE certificates SET revoked_at = ?, revocation_reason = ? WHERE serial = ? AND revoked_at IS NULL",
+        "UPDATE certificates SET revoked_at = ?, revocation_reason = ?, invalidity_at = ?
+         WHERE serial = ? AND revoked_at IS NULL",
     )
     .bind(now())
     .bind(reason)
+    .bind(invalidity_at)
     .bind(normalize_serial(serial))
     .execute(db)
     .await?;
@@ -251,14 +255,28 @@ pub async fn revoke_cert(db: &Db, serial: &str, reason: &str) -> Result<bool> {
 }
 
 /// Revoked, not yet expired certificates (expired ones can be dropped from the CRL).
-pub async fn revoked_for_crl(db: &Db) -> Result<Vec<(String, i64, Option<String>)>> {
-    Ok(sqlx::query_as::<_, (String, i64, Option<String>)>(
-        "SELECT serial, revoked_at, revocation_reason FROM certificates
+pub async fn revoked_for_crl(db: &Db) -> Result<Vec<RevokedRow>> {
+    Ok(sqlx::query_as::<_, RevokedRow>(
+        "SELECT serial, revoked_at, revocation_reason, invalidity_at FROM certificates
          WHERE revoked_at IS NOT NULL AND not_after > ? ORDER BY revoked_at",
     )
     .bind(now() - 86400)
     .fetch_all(db)
     .await?)
+}
+
+#[derive(Debug, FromRow)]
+pub struct RevokedRow {
+    pub serial: String,
+    pub revoked_at: i64,
+    pub revocation_reason: Option<String>,
+    pub invalidity_at: Option<i64>,
+}
+
+/// PEM of every certificate that has not expired yet, revoked or not: the CRL's Issuing
+/// Distribution Point must name each of their CRL distribution points.
+pub async fn unexpired_cert_pems(db: &Db) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT pem FROM certificates WHERE not_after > ?").bind(now()).fetch_all(db).await?)
 }
 
 #[derive(Debug, Default, Serialize)]

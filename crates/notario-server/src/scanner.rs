@@ -663,6 +663,7 @@ mod tests {
             renewed_from: None,
             revoked_at: None,
             revocation_reason: None,
+            invalidity_at: None,
             created_at: 0,
             exportable: true,
         }

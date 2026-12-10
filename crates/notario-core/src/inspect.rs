@@ -63,6 +63,28 @@ fn key_type(cert: &X509Certificate<'_>) -> String {
     }
 }
 
+/// The URIs in a certificate's CRL distribution points extension, in order, without duplicates.
+pub fn crl_distribution_points(der: &[u8]) -> Result<Vec<String>> {
+    let cert = parse(der)?;
+    let mut out: Vec<String> = Vec::new();
+    for ext in cert.extensions() {
+        if let ParsedExtension::CRLDistributionPoints(cdp) = ext.parsed_extension() {
+            for point in cdp.iter() {
+                if let Some(DistributionPointName::FullName(names)) = &point.distribution_point {
+                    for gn in names {
+                        if let GeneralName::URI(u) = gn
+                            && !out.iter().any(|o| o == u)
+                        {
+                            out.push(u.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_der(der: &[u8]) -> Result<CertInfo> {
     let cert = parse(der)?;
     let subj = subject_from_name(cert.subject());

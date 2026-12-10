@@ -11,9 +11,9 @@ use crate::{Error, Result};
 use rand::RngCore;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CidrSubnet, CrlDistributionPoint,
-    CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, NameConstraints, PublicKeyData, RevocationReason, RevokedCertParams, SerialNumber,
-    SubjectPublicKeyInfo,
+    CrlIssuingDistributionPoint, CrlScope, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints, PublicKeyData, RevocationReason,
+    RevokedCertParams, SerialNumber, SubjectPublicKeyInfo,
 };
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -114,6 +114,9 @@ pub struct RevokedEntry {
     pub serial: Vec<u8>,
     pub revoked_at: OffsetDateTime,
     pub reason: Option<RevocationReason>,
+    /// When the key is known or suspected to have been compromised (the invalidityDate entry
+    /// extension, RFC 5280 section 5.3.2).
+    pub invalidity_date: Option<OffsetDateTime>,
 }
 
 pub fn random_serial() -> SerialNumber {
@@ -363,25 +366,35 @@ impl CertificateAuthority {
     }
 
     /// Produce a signed CRL (DER).
+    ///
+    /// With `idp_urls`, the CRL carries an Issuing Distribution Point with those URIs and
+    /// `onlyContainsUserCerts` (the intermediate's CRL, which lists only leaves). Every CRL
+    /// distribution point URI of a certificate the CRL covers must be among them (RFC 5280,
+    /// section 6.3.3), or strict clients won't use the CRL for that certificate. The root's CRL,
+    /// which lists intermediates, passes none.
     pub fn crl(
         &self,
         revoked: &[RevokedEntry],
         crl_number: u64,
         this_update: OffsetDateTime,
         next_update: OffsetDateTime,
+        idp_urls: &[String],
     ) -> Result<Vec<u8>> {
         let params = CertificateRevocationListParams {
             this_update,
             next_update,
             crl_number: SerialNumber::from(crl_number),
-            issuing_distribution_point: None,
+            issuing_distribution_point: (!idp_urls.is_empty()).then(|| CrlIssuingDistributionPoint {
+                distribution_point: CrlDistributionPoint { uris: idp_urls.to_vec() },
+                scope: Some(CrlScope::UserCertsOnly),
+            }),
             revoked_certs: revoked
                 .iter()
                 .map(|r| RevokedCertParams {
                     serial_number: SerialNumber::from_slice(&r.serial),
                     revocation_time: r.revoked_at,
                     reason_code: r.reason,
-                    invalidity_date: None,
+                    invalidity_date: r.invalidity_date,
                 })
                 .collect(),
             key_identifier_method: rcgen::KeyIdMethod::Sha256,

@@ -58,6 +58,7 @@ trap 'kill $SPID 2>/dev/null || true' EXIT
 for _ in $(seq 300); do curl -fsS "http://127.0.0.1:$HTTP/health" >/dev/null 2>&1 && break; sleep 0.2; done
 
 C=(curl -fsS --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1")
+code() { curl -s -o "$W/last.json" -w '%{http_code}' --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1" "$@"; }
 U="https://ca.lan:$HTTPS"
 "${C[@]}" "$U/health" >/dev/null && ok "HTTPS works with the root as the only trust anchor" || fail "HTTPS works with the root as the only trust anchor"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$HTTP/certs")" = 308 ] && ok "HTTP redirects to HTTPS" || fail "HTTP redirects to HTTPS"
@@ -94,12 +95,24 @@ jq -r .certificate_pem "$W/cs.json" | openssl x509 -noout -ext extendedKeyUsage 
 [ "$(openssl pkcs12 -in "$W/cs.pfx" -passin pass:pfxpass -nokeys 2>/dev/null | grep -c 'BEGIN CERTIFICATE')" = 3 ] && ok "PFX opens with openssl and holds 3 certificates" || fail "PFX opens with openssl and holds 3 certificates"
 
 # 4. revoke → CRL
-"${C[@]}" "${AUTH[@]}" -X POST -d '{"reason":"key-compromise"}' "$U/api/v1/certificates/$SERIAL/revoke"
+[ "$(code "${AUTH[@]}" -d '{"reason":"superseded","compromised_at":"2d"}' "$U/api/v1/certificates/$SERIAL/revoke")" = 400 ] \
+  && ok "revoke: a compromise time needs key-compromise" || fail "revoke: compromise time with another reason"
+[ "$(code "${AUTH[@]}" -d '{"reason":"key-compromise","compromised_at":"2999-01-01"}' "$U/api/v1/certificates/$SERIAL/revoke")" = 400 ] \
+  && ok "revoke: a compromise time in the future is refused" || fail "revoke: future compromise time"
+"${C[@]}" "${AUTH[@]}" -X POST -d '{"reason":"key-compromise","compromised_at":"2026-01-02T03:04:05Z"}' "$U/api/v1/certificates/$SERIAL/revoke"
 curl -fsS "http://127.0.0.1:$HTTP/crl/intermediate.crl" -o "$W/int.crl"
 { openssl crl -inform DER -in "$W/int.crl" -CAfile "$W/intermediate.crt" -noout 2>&1 || true; } | contains 'verify OK' && ok "CRL signature verifies" || fail "CRL signature verifies"
 openssl crl -inform DER -in "$W/int.crl" -out "$W/int.crl.pem"
 cat "$W/root/root.crt" "$W/intermediate.crt" "$W/int.crl.pem" > "$W/crlchain.pem"
 { openssl verify -crl_check -CAfile "$W/crlchain.pem" "$W/leaf.pem" 2>&1 || true; } | contains 'certificate revoked' && ok "openssl -crl_check reports the certificate as revoked" || fail "openssl -crl_check reports the certificate as revoked"
+openssl crl -inform DER -in "$W/int.crl" -noout -text > "$W/int.crl.txt"
+contains 'Issuing Distribution Point: critical' < "$W/int.crl.txt" && contains 'Only User Certificates' < "$W/int.crl.txt" \
+  && grep -Eq 'URI:http://[^ ]+/crl/intermediate.crl' "$W/int.crl.txt" \
+  && ok "CRL: issuing distribution point with the CRL URL, user certificates only" || fail "CRL: issuing distribution point"
+grep -A1 'Invalidity Date' "$W/int.crl.txt" | contains 'Jan  2 03:04:05 2026 GMT' && ok "CRL: invalidity date from compromised_at" || fail "CRL: invalidity date"
+jq -r .certificate_pem "$W/cs.json" > "$W/cs.pem"
+{ openssl verify -crl_check -purpose any -CAfile "$W/crlchain.pem" "$W/cs.pem" 2>&1 || true; } | contains ': OK' \
+  && ok "openssl -crl_check accepts a valid certificate against the CRL's distribution point" || fail "openssl -crl_check on a valid certificate"
 
 # 4b. Prometheus metrics
 [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$MET/metrics")" = 401 ] && ok "metrics without the bearer token: 401" || fail "metrics without the bearer token: 401"
@@ -147,7 +160,7 @@ curl -s -o /dev/null --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.
 "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?limit=1000" > "$W/audit.json"
 jq -e --arg s "$SERIAL" 'any(.[]; .action=="cert.issue" and .target==$s and .actor=="token:e2e" and .client_ip=="127.0.0.1")' "$W/audit.json" >/dev/null \
   && ok "audit: API issuance recorded with token and client IP" || fail "audit: API issuance"
-jq -e --arg s "$SERIAL" 'any(.[]; .action=="cert.revoke" and .target==$s and .detail.reason=="key-compromise")' "$W/audit.json" >/dev/null \
+jq -e --arg s "$SERIAL" 'any(.[]; .action=="cert.revoke" and .target==$s and .detail.reason=="key-compromise" and .detail.compromised_at=="2026-01-02 03:04 UTC")' "$W/audit.json" >/dev/null \
   && ok "audit: revocation recorded with reason" || fail "audit: revocation"
 jq -e --arg s "$CS" 'any(.[]; .action=="pfx.download" and .target==$s)' "$W/audit.json" >/dev/null && ok "audit: PFX download recorded" || fail "audit: PFX download"
 jq -e 'any(.[]; .action=="cert.renew" and .detail.renewed_from != null)' "$W/audit.json" >/dev/null && ok "audit: renewal recorded" || fail "audit: renewal"
@@ -162,7 +175,6 @@ NOTARIO_AUDIT=$("$NOTARIO" audit --action cert.issue --since 1h) && echo "$NOTAR
 # 6c. scoped API tokens
 K8S=$("$SRV" --data-dir "$D" token k8s --scope read,issue --names '*.k8s.lan' --profile tls-server --max-days 90 --expires 1d 2>/dev/null)
 KA=(-H "Authorization: Bearer $K8S" -H 'Content-Type: application/json')
-code() { curl -s -o "$W/last.json" -w '%{http_code}' --cacert "$W/root/root.crt" --resolve "ca.lan:$HTTPS:127.0.0.1" "$@"; }
 [ "$(code "${KA[@]}" -d '{"common_name":"a.k8s.lan"}' "$U/api/v1/certificates")" = 201 ] && ok "scoped token issues inside its names" || fail "scoped token issues inside its names: $(cat "$W/last.json")"
 K8SSERIAL=$(jq -r .certificate.serial "$W/last.json")
 [ "$(jq -r .certificate.days_left "$W/last.json")" -le 90 ] && ok "scoped token: max_days caps the default validity" || fail "scoped token: max_days"

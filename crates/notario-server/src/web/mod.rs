@@ -955,6 +955,9 @@ async fn cert_pfx(
 struct RevokeForm {
     csrf: String,
     reason: String,
+    /// `datetime-local` (UTC), or empty.
+    #[serde(default)]
+    compromised_at: String,
 }
 
 async fn cert_revoke(
@@ -965,7 +968,14 @@ async fn cert_revoke(
 ) -> WebResult {
     u.check_csrf(&f.csrf)?;
     let c = u.cert(&s, &serial, Scope::Revoke, "revoke").await?;
-    s.revoke(&c.serial, &f.reason, &u.actor()).await.map_err(|e| u.err(e))?;
+    let compromised_at = match f.compromised_at.trim() {
+        "" => None,
+        t => Some(
+            crate::api::parse_time(t)
+                .ok_or_else(|| u.err(ServiceError::bad("the compromise time is not a valid date and time")))?,
+        ),
+    };
+    s.revoke(&c.serial, &f.reason, compromised_at, &u.actor()).await.map_err(|e| u.err(e))?;
     Ok(Redirect::to(&format!("/certs/{}?revoked=1", c.serial)).into_response())
 }
 

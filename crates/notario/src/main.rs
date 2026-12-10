@@ -117,6 +117,10 @@ enum Cmd {
         /// unspecified, key-compromise, superseded, cessation-of-operation, affiliation-changed, privilege-withdrawn
         #[arg(long, default_value = "unspecified")]
         reason: String,
+        /// When the key was compromised, with --reason key-compromise: 2026-12-01T08:00:00Z,
+        /// 2026-12-01, or an age such as 2d. Written to the CRL as the invalidity date.
+        #[arg(long)]
+        compromised_at: Option<String>,
     },
     /// Show the TLS endpoints the server checks and what they serve.
     Endpoints {
@@ -394,7 +398,7 @@ fn main() -> Result<()> {
         Cmd::Show { serial } => client::show(&serial),
         Cmd::Fetch { serial, out } => client::fetch(&serial, &out),
         Cmd::Renew { serial, days, out } => client::renew(&serial, days, &out),
-        Cmd::Revoke { serial, reason } => client::revoke(&serial, &reason),
+        Cmd::Revoke { serial, reason, compromised_at } => client::revoke(&serial, &reason, compromised_at.as_deref()),
         Cmd::Whoami { json } => client::whoami(json),
         Cmd::Endpoints { problems, json } => client::endpoints(problems, json),
         Cmd::Audit { since, action, actor, target, limit, json } => {

@@ -15,6 +15,9 @@ use serde_json::json;
 use std::net::IpAddr;
 use time::{Duration, OffsetDateTime};
 
+/// Most URIs in the CRL's Issuing Distribution Point.
+const MAX_IDP_URIS: usize = 8;
+
 /// Parameters for a new certificate. Used by the web form, the API and the CLI.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct IssueParams {
@@ -281,26 +284,67 @@ impl AppState {
             .ok_or_else(|| ServiceError::not_found(format!("no certificate with serial {serial}")))
     }
 
-    pub async fn revoke(&self, serial: &str, reason: &str, actor: &Actor) -> ServiceResult<()> {
+    /// Revoke a certificate and re-sign the CRL. `compromised_at` (seconds since the epoch) is
+    /// when the key was compromised; it is only accepted with `key-compromise`.
+    pub async fn revoke(
+        &self,
+        serial: &str,
+        reason: &str,
+        compromised_at: Option<i64>,
+        actor: &Actor,
+    ) -> ServiceResult<()> {
         let reason = if reason.trim().is_empty() { "unspecified" } else { reason.trim() };
-        if parse_reason(reason).is_none() {
+        let Some(parsed) = parse_reason(reason) else {
             return Err(ServiceError::bad(format!("unknown revocation reason '{reason}'")));
+        };
+        if let Some(t) = compromised_at {
+            if parsed != notario_core::RevocationReason::KeyCompromise {
+                return Err(ServiceError::bad("a compromise time is only allowed with the key-compromise reason"));
+            }
+            if t > db::now() + 60 {
+                return Err(ServiceError::bad("the compromise time is in the future"));
+            }
+            if t < 0 {
+                return Err(ServiceError::bad("the compromise time is before 1970"));
+            }
         }
         let row = self.get_cert(serial).await?;
-        if !db::revoke_cert(&self.db, &row.serial, reason).await? {
+        if !db::revoke_cert(&self.db, &row.serial, reason, compromised_at).await? {
             return Err(ServiceError::bad("certificate is already revoked"));
         }
-        audit::record(
-            &self.db,
-            actor,
-            "cert.revoke",
-            Some(&row.serial),
-            Outcome::Ok,
-            json!({ "cn": row.common_name, "reason": reason }),
-        )
-        .await;
+        let mut detail = json!({ "cn": row.common_name, "reason": reason });
+        if let Some(t) = compromised_at {
+            detail["compromised_at"] = json!(db::fmt_ts(t));
+        }
+        audit::record(&self.db, actor, "cert.revoke", Some(&row.serial), Outcome::Ok, detail).await;
         self.refresh_crl().await?;
         Ok(())
+    }
+
+    /// The URIs for the CRL's Issuing Distribution Point: this server's CRL URL, then every
+    /// other CRL distribution point of a certificate that hasn't expired (one issued under an
+    /// earlier host name, say), so each certificate still matches the CRL. At most
+    /// [`MAX_IDP_URIS`].
+    async fn idp_urls(&self) -> ServiceResult<Vec<String>> {
+        let mut urls: Vec<String> = self.cfg.ca_urls().crl_url.into_iter().collect();
+        for pem in db::unexpired_cert_pems(&self.db).await? {
+            let Ok(ders) = notario_core::inspect::pem_bundle_to_ders(&pem) else { continue };
+            let Some(der) = ders.first() else { continue };
+            for u in notario_core::inspect::crl_distribution_points(der).unwrap_or_default() {
+                if urls.contains(&u) {
+                    continue;
+                }
+                if urls.len() >= MAX_IDP_URIS {
+                    tracing::warn!(
+                        "certificates name more than {MAX_IDP_URIS} CRL URLs; {u} is left out of the CRL's \
+                         issuing distribution point, and strict clients won't check those certificates"
+                    );
+                    continue;
+                }
+                urls.push(u);
+            }
+        }
+        Ok(urls)
     }
 
     /// Re-sign the CRL.
@@ -310,20 +354,22 @@ impl AppState {
         let revoked = db::revoked_for_crl(&self.db)
             .await?
             .into_iter()
-            .map(|(serial, at, reason)| RevokedEntry {
-                serial: hex::decode(if serial.len() % 2 == 1 { format!("0{serial}") } else { serial })
+            .map(|r| RevokedEntry {
+                serial: hex::decode(if r.serial.len() % 2 == 1 { format!("0{}", r.serial) } else { r.serial })
                     .unwrap_or_default(),
-                revoked_at: db::ts(at),
-                reason: reason.as_deref().and_then(parse_reason),
+                revoked_at: db::ts(r.revoked_at),
+                reason: r.revocation_reason.as_deref().and_then(parse_reason),
+                invalidity_date: r.invalidity_at.map(db::ts),
             })
             .collect::<Vec<_>>();
+        let idp = self.idp_urls().await?;
         let now = OffsetDateTime::now_utc();
         let next = now + Duration::hours(self.cfg.crl.validity_hours.max(2) as i64);
         let number = prev.map(|p| p.crl_number + 1).unwrap_or(1);
         let st = self.clone();
         let count = revoked.len();
         let der = tokio::task::spawn_blocking(move || {
-            timed("crl", || st.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next))
+            timed("crl", || st.ca.crl(&revoked, number as u64, now - Duration::minutes(5), next, &idp))
         })
         .await
         .context("CRL signing task")??;

@@ -158,10 +158,11 @@ pub fn crl(dir: &Path, out: &Path, revoke: Vec<String>, days: u32, number: u64) 
                 serial: hex::decode(&hexs)?,
                 revoked_at: now,
                 reason: Some(notario_core::RevocationReason::CaCompromise),
+                invalidity_date: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let der = root.crl(&entries, number, now, now + time::Duration::days(days as i64))?;
+    let der = root.crl(&entries, number, now, now + time::Duration::days(days as i64), &[])?;
     std::fs::write(out, export::crl_pem(&der))?;
     println!("Wrote root CRL #{number} with {} revoked intermediate(s) to {}", entries.len(), out.display());
     Ok(())

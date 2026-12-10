@@ -695,9 +695,13 @@ pub fn audit(a: AuditArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn revoke(serial: &str, reason: &str) -> Result<()> {
+pub fn revoke(serial: &str, reason: &str, compromised_at: Option<&str>) -> Result<()> {
     let api = Api::from_config()?;
-    api.post(&format!("/certificates/{serial}/revoke"), &json!({ "reason": reason }))?;
+    let mut body = json!({ "reason": reason });
+    if let Some(t) = compromised_at {
+        body["compromised_at"] = json!(t);
+    }
+    api.post(&format!("/certificates/{serial}/revoke"), &body)?;
     println!("Revoked {serial} ({reason}). The CRL has been updated.");
     Ok(())
 }
