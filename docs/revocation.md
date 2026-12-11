@@ -65,6 +65,10 @@ them to add the URL, or wait for their next renewal.
 - Each answer is valid for `[ocsp] validity_hours` (4 by default). A client may cache it that
   long, so that is how long a revocation can go unseen. Shorter means fresher answers and more
   requests.
+- **Clocks:** a client whose clock is ahead by more than `validity_hours` sees every answer as
+  expired, and falls back to the CRL (valid for `[crl] validity_hours`, 7 days by default). On
+  Windows, `certutil -verify -urlfetch` then shows `Expired "OCSP"`. Seen on a VM whose clock was 7
+  hours fast; raise `validity_hours` if your clients drift.
 - **Requests** may be `POST /ocsp` (`application/ocsp-request`) or `GET /ocsp/<base64>`. A request
   is at most 4 KiB, asks about at most 10 certificates, and must be strict DER. Anything else
   gets `malformedRequest`.
@@ -74,6 +78,11 @@ them to add the URL, or wait for their next renewal.
 - **Metrics:** `notario_ocsp_responses_total{status}` counts answers by status (`good`,
   `revoked`, `unknown`, `cached`, or the error status), and signing time is in
   `notario_signing_duration_seconds{op="ocsp"}`.
+
+- **The intermediate is not checked:** it carries no CRL or OCSP URL, because the root's CRL is
+  made offline (`notario root crl`). Windows reports its revocation status as unknown
+  (`CRYPT_E_NO_REVOCATION_CHECK`) and accepts the leaf; a client that demands a check for every
+  certificate in the chain would not.
 
 ## OCSP stapling
 

@@ -755,7 +755,9 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   export SOFTHSM2_CONF="$W/softhsm/softhsm2.conf"
   "$SOFTHSM2_UTIL" --module "$SOFTHSM2_MODULE" --init-token --free --label e2e-ca --pin 246810 --so-pin 13579135 >/dev/null
   printf '246810\n' > "$W/softhsm/pin"
-  HD="$W/data-hsm" HHTTP=18090 HHTTPS=18453
+  # Ports the OS says are free: fixed ones collided with other servers on a shared machine.
+  free_port() { python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+  HD="$W/data-hsm" HHTTP=$(free_port) HHTTPS=$(free_port)
   NOTARIO_PKCS11_PIN_FILE="$W/softhsm/pin" "$SRV" --data-dir "$HD" init --hostname ca.lan --extra-name 127.0.0.1 \
     --http-listen 127.0.0.1:$HHTTP --https-listen 127.0.0.1:$HHTTPS \
     --pkcs11-module "$SOFTHSM2_MODULE" --pkcs11-token e2e-ca --pkcs11-pin-file "$W/softhsm/pin" > "$W/init-hsm.txt"
@@ -772,6 +774,11 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
   "$SRV" --data-dir "$HD" tsa init --key-type ecdsa-p384 --key-label notario-tsa-e2e > "$W/tsa-hsm.txt"
   [ ! -e "$HD/tsa.key" ] && grep -q 'key_label = "notario-tsa-e2e"' "$HD/config.toml" && contains "token 'e2e-ca', key 'notario-tsa-e2e'" < "$W/tsa-hsm.txt" \
     && ok "pkcs11: tsa init puts the TSA key on the intermediate's token ([keys.tsa])" || fail "pkcs11: tsa init $(cat "$W/tsa-hsm.txt")"
+  # So does the OCSP responder.
+  "$SRV" --data-dir "$HD" ocsp init --key-label notario-ocsp-e2e > "$W/ocsp-hsm.txt"
+  [ ! -e "$HD/ocsp.key" ] && grep -q 'key_label = "notario-ocsp-e2e"' "$HD/config.toml" && contains "token 'e2e-ca', key 'notario-ocsp-e2e'" < "$W/ocsp-hsm.txt" \
+    && grep -q '^\[keys.ocsp\]' "$HD/config.toml" \
+    && ok "pkcs11: ocsp init puts the OCSP key on the intermediate's token ([keys.ocsp])" || fail "pkcs11: ocsp init $(cat "$W/ocsp-hsm.txt")"
   "$SRV" --data-dir "$HD" signing-key create hsm-sign --pkcs11 --key-type ecdsa-p256 --cn "HSM Code Signing" > "$W/sk-hsm.txt"
   "$SRV" --data-dir "$HD" signing-key show hsm-sign > "$W/sk-hsm-show.txt"
   contains "PKCS#11, token 'e2e-ca', key 'notario-sign-hsm-sign'" < "$W/sk-hsm.txt" && contains 'the key opens and matches the certificate' < "$W/sk-hsm-show.txt" \
@@ -799,6 +806,11 @@ if [ -n "$SOFTHSM2_UTIL" ] && [ -n "${SOFTHSM2_MODULE:-}" ]; then
     && ok "pkcs11: CRL signature verifies against the intermediate" || fail "pkcs11: CRL signature verifies"
   openssl crl -inform DER -in "$W/hsm.crl" -noout -text | tr 'a-f' 'A-F' | contains "$(echo "$HSERIAL" | tr 'a-f' 'A-F')" \
     && ok "pkcs11: revoked serial is in the CRL" || fail "pkcs11: revoked serial is in the CRL"
+  openssl x509 -in "$W/leaf-hsm.pem" -noout -ext authorityInfoAccess | contains "OCSP - URI:http://ca.lan:$HHTTP/ocsp" \
+    && openssl ocsp -issuer "$W/intermediate-hsm.crt" -cert "$W/leaf-hsm.pem" -url "http://127.0.0.1:$HHTTP/ocsp" \
+      -CAfile "$W/root/root.crt" -verify_other "$W/intermediate-hsm.crt" > "$W/ocsp-hsm-check.txt" 2>&1 \
+    && contains 'Response verify OK' < "$W/ocsp-hsm-check.txt" && contains 'leaf-hsm.pem: revoked' < "$W/ocsp-hsm-check.txt" \
+    && ok "pkcs11: an OCSP answer signed on the token verifies and says revoked" || fail "pkcs11: OCSP from the token $(cat "$W/ocsp-hsm-check.txt")"
   echo "timestamped on a token" > "$W/tsa-hsm.data"
   openssl ts -query -data "$W/tsa-hsm.data" -sha256 -cert -out "$W/tsa-hsm.tsq" 2>/dev/null
   curl -fsS -H 'Content-Type: application/timestamp-query' --data-binary @"$W/tsa-hsm.tsq" "http://127.0.0.1:$HHTTP/tsa" -o "$W/tsa-hsm.tsr"
