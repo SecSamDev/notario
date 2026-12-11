@@ -117,6 +117,11 @@ intermediate or `unreachable`. Names come from the active TLS server certificate
 shows whether the last handshake was [post-quantum](post-quantum.md) (a hybrid ML-KEM group such
 as X25519MLKEM768) or classical, and whether the server staples an OCSP response.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/endpoints-dark.png">
+  <img alt="The endpoints page: one ok endpoint that staples OCSP, one outdated, one foreign and one unreachable" src="images/endpoints-light.png">
+</picture>
+
 **Certificates from other CAs** (linked from the top of the page, at `/external`) lists every
 certificate Notario didn't issue: what the scanner found as `foreign`, and certificates you paste
 in (an appliance, a VPN, a public CA's). Their expiry goes into the daily notifications, like
@@ -125,19 +130,25 @@ import, mute and remove them; the rest are for administrators. Each has a detail
 PEM and the endpoints that served it.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/endpoints-dark.png">
-  <img alt="The endpoints page: one ok, one outdated, one foreign and one unreachable endpoint" src="images/endpoints-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="images/external-dark.png">
+  <img alt="Certificates from other CAs: the import form and three certificates, one expiring in 11 days, one muted and one found by the scanner" src="images/external-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/external-cert-dark.png">
+  <img alt="A certificate from another CA: its names, issuer, validity and fingerprint, the endpoint that served it, its PEM, and the mute and remove buttons" src="images/external-cert-light.png">
 </picture>
 
 ## Audit
 
 Every issuance, renewal, revocation, download, login and change, with the actor and client
 address, filtered by action, actor, target, outcome and time. Team operators and admins see their team's
-events. It can also be [forwarded to a SIEM](monitoring.md#forwarding-the-audit-log-to-a-siem).
+events. It can also be [forwarded to a SIEM](monitoring.md#forwarding-the-audit-log-to-a-siem). Administrators
+see the result of the last check of its [hash chain](monitoring.md#a-tamper-evident-audit-log).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/audit-dark.png">
-  <img alt="The audit log: time, action, actor, client address, target and details" src="images/audit-light.png">
+  <img alt="The audit log: the hash chain badge, then time, action, actor, client address, target and details" src="images/audit-light.png">
 </picture>
 
 ## Teams and users

@@ -30,6 +30,8 @@ def pages(v):
         ("cert-new", "/certs/new", None),
         ("cert", f"/certs/{v['cert']}", None),
         ("endpoints", "/endpoints", None),
+        ("external", "/external", None),
+        ("external-cert", f"/external/{v['ext']}", None),
         ("audit", "/audit", None),
         ("tokens", "/tokens", None),
         ("acme", "/acme-admin", None),

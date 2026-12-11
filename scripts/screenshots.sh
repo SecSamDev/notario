@@ -73,6 +73,9 @@ S team notify payments --email ops@payments.lan \
   --webhook https://hooks.slack.com/services/T0000/B0000/demo --kind slack >/dev/null
 HOSTTOK=$(S token web-hosts --team payments --scope ssh-host --expires 30d)
 S eab payments-traefik --team payments >/dev/null
+# The timestamp authority (audit checkpoints) and the OCSP responder (AIA, stapling).
+S tsa init >/dev/null
+S ocsp init >/dev/null
 
 "$SRV" --data-dir "$D" serve > "$W/server.log" 2>&1 &
 PIDS+=($!)
@@ -125,7 +128,10 @@ serve_tls() {
   openssl s_server -accept "$1:8443" -cert "$2" -key "$3" "${@:4}" -www -quiet >/dev/null 2>&1 &
   PIDS+=($!)
 }
-serve_tls 127.0.0.2 "$W/grafana.pem" "$W/grafana.key" -cert_chain "$W/intermediate.crt"
+# grafana staples an OCSP response.
+openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/grafana.pem" -url "http://127.0.0.1:$HTTP/ocsp" \
+  -respout "$W/grafana.ocsp" -noverify >/dev/null 2>&1
+serve_tls 127.0.0.2 "$W/grafana.pem" "$W/grafana.key" -cert_chain "$W/intermediate.crt" -status_file "$W/grafana.ocsp"
 serve_tls 127.0.0.3 "$W/registry.pem" "$W/registry.key" -cert_chain "$W/intermediate.crt"
 serve_tls 127.0.0.4 "$W/vendor.pem" "$W/vendor.key"
 sleep 0.5
@@ -136,6 +142,22 @@ done
 for id in $("${C[@]}" "${AUTH[@]}" "$U/api/v1/endpoints" | jq -r '.[].id'); do
   "${C[@]}" -b "$W/admin.jar" -o /dev/null --data-urlencode "csrf=$X" -X POST "$U/endpoints/$id/scan"
 done
+
+log "certificates from other CAs"
+# switch.lan above is found by the scanner; these are pasted in: a VPN appliance's certificate
+# that expires soon, and a payments certificate from another CA (a team sees it), muted.
+selfsigned() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -out "$W/$1.pem" \
+    -subj "/CN=$2/O=$3" -addext "subjectAltName=DNS:$2" -days "$4" 2>/dev/null
+}
+selfsigned vpn vpn.lan "Firewall Vendor" 12
+selfsigned pos pos.payments.lan "Card Terminal Co" 200
+xadd() { jq -n --rawfile pem "$W/$1.pem" --arg note "$2" '{pem:$pem, note:$note}' | "${C[@]}" "${AUTH[@]}" -d @- "$U/api/v1/external"; }
+xadd vpn "OPNsense web GUI; renew in the appliance" >/dev/null
+POS=$(xadd pos "Vendor-managed terminal gateway" | jq -r .sha256)
+"${C[@]}" "${AUTH[@]}" -d '{"muted":true}' "$U/api/v1/external/$POS/mute" >/dev/null
+EXT=$("${C[@]}" "${AUTH[@]}" "$U/api/v1/external" | jq -r '.[] | select(.subject | contains("switch.lan")) | .sha256')
+[ -n "$EXT" ] || { echo "the scanner did not record switch.lan as external" >&2; exit 1; }
 
 log "SSH certificates"
 FP=$(openssl x509 -in "$W/root/root.crt" -noout -fingerprint -sha256 | cut -d= -f2)
@@ -169,9 +191,13 @@ sshreq "$K/web1.pub" '{"names":["web1.payments.lan"]}' | "${C[@]}" "${HT[@]}" -d
 # A login waiting for approval, for the /device page.
 devlogin "$W/cli-pending"
 
+# An audit checkpoint timestamped by the TSA, then a verification for the Audit page badge.
+S audit checkpoint >/dev/null
+S audit verify >/dev/null
+
 TEAM=$("${C[@]}" -b "$W/admin.jar" "$U/teams" | grep -o 'href="/teams/[0-9]*"' | head -1 | grep -o '[0-9]*')
-jq -n --arg data "$D" --arg cert "$GRAFANA" --arg ssh "$SSHCERT" --arg team "$TEAM" --arg code "$UC" \
-  '{base:"https://ca.lan:'$HTTPS'", user:"admin", password:"demo-admin-password", data:$data, cert:$cert, ssh:$ssh, team:$team, code:$code}' > "$W/shots.json"
+jq -n --arg data "$D" --arg cert "$GRAFANA" --arg ssh "$SSHCERT" --arg team "$TEAM" --arg code "$UC" --arg ext "$EXT" \
+  '{base:"https://ca.lan:'$HTTPS'", user:"admin", password:"demo-admin-password", data:$data, cert:$cert, ssh:$ssh, team:$team, code:$code, ext:$ext}' > "$W/shots.json"
 
 log "capturing with $IMAGE"
 docker image inspect "$IMAGE" >/dev/null 2>&1 || printf 'FROM %s\nRUN pip install --no-cache-dir --break-system-packages playwright==%s\n' "$BASE" "$PLAYWRIGHT" \
