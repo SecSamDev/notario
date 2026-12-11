@@ -1690,5 +1690,42 @@ OCSPSERIAL=$(openssl x509 -in "$D/ocsp.crt" -noout -serial | cut -d= -f2 | tr 'A
 tar -tzf "$W/ocsp-backup.tar.gz" | contains -x 'ocsp.key' && tar -tzf "$W/ocsp-backup.tar.gz" | contains -x 'ocsp.crt' \
   && ok "backup includes ocsp.key and ocsp.crt" || fail "backup OCSP files"
 
+# 21. Certificates from other CAs: found by the scanner, imported, notified, muted, scoped
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/external" > "$W/ext0.json"
+jq -e 'any(.[]; .subject == "CN=proxmox" and .source == "scan" and (.names | index("127.0.0.1")))' "$W/ext0.json" >/dev/null \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=external.discover" | jq -e 'any(.[]; .detail.subject == "CN=proxmox")' >/dev/null \
+  && ok "the scanner's foreign certificate (section 6d) is in the inventory, and its discovery is audited" || fail "scanned external $(cat "$W/ext0.json")"
+PXSHA=$(jq -r '.[] | select(.subject == "CN=proxmox") | .sha256' "$W/ext0.json" | head -1)
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/external/$PXSHA" | jq -e --arg e "127.0.0.1:18445" 'any(.endpoints[]; .endpoint == $e) and (.pem | startswith("-----BEGIN CERTIFICATE-----"))' >/dev/null \
+  && ok "external detail: the PEM and the endpoint that served it" || fail "external detail"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$W/vpn.key" -out "$W/vpn.pem" -subj "/CN=Vendor VPN" -days 5 \
+  -addext subjectAltName=DNS:vpn.payments.lan 2>/dev/null
+jq -n --rawfile pem "$W/vpn.pem" '{pem: $pem, note: "renew in the vendor portal"}' > "$W/vpn.json"
+[ "$(code "${AUTH[@]}" --data-binary @"$W/vpn.json" "$U/api/v1/external")" = 201 ] && jq -e '.days_left <= 5 and .status == "expiring" and .source == "import"' "$W/last.json" >/dev/null \
+  && [ "$(code "${AUTH[@]}" --data-binary @"$W/vpn.json" "$U/api/v1/external")" = 200 ] \
+  && ok "import: 201 the first time, 200 when it is already tracked" || fail "external import $(cat "$W/last.json")"
+VPNSHA=$(jq -r .sha256 "$W/last.json")
+# A token limited to *.k8s.lan sees neither certificate and may not import one outside its names.
+[ "$(code "${KA[@]}" "$U/api/v1/external")" = 200 ] && jq -e 'length == 0' "$W/last.json" >/dev/null \
+  && [ "$(code "${KA[@]}" "$U/api/v1/external/$VPNSHA")" = 404 ] \
+  && [ "$(code "${KA[@]}" --data-binary @"$W/vpn.json" "$U/api/v1/external")" = 403 ] \
+  && ok "a team token sees only certificates within its names, and can't import others" || fail "external scoping $(cat "$W/last.json")"
+"$SRV" --data-dir "$D" notify run --dry-run > "$W/ext-notify.txt"
+contains 'team payments: .*1 external certificate' < "$W/ext-notify.txt" && ok "notify: the team that owns vpn.payments.lan is told it expires" || fail "external notify $(cat "$W/ext-notify.txt")"
+"$NOTARIO" external list --expiring 30 | contains 'CN=Vendor VPN' && "$NOTARIO" external list --json | jq -e 'length >= 2' >/dev/null \
+  && ok "notario external list" || fail "notario external list"
+"${C[@]}" -b "$CJ" "$U/external" | contains 'renew in the vendor portal' && "${C[@]}" -b "$CJ" "$U/external/$PXSHA" | contains '127.0.0.1:18445' \
+  && "${C[@]}" -b "$CJ" "$U/endpoints" | contains 'href="/external"' \
+  && ok "web: the inventory page, a detail page, and the link from Endpoints" || fail "external web pages"
+"${C[@]}" "${AUTH[@]}" -d '{"muted": true}' "$U/api/v1/external/$VPNSHA/mute" | jq -e '.muted' >/dev/null
+! "$SRV" --data-dir "$D" notify run --dry-run | contains 'external certificate' && ok "a muted certificate is left out of notifications" || fail "external mute"
+curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" | contains '^notario_external_certificates_expiring{days="7"} 0$' \
+  && ok "metrics: external certificates expiring (muted ones not counted)" || fail "external metrics"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$W/nas.key" -out "$W/nas.pem" -subj "/CN=nas" -days 200 -addext subjectAltName=DNS:nas2.lan 2>/dev/null
+"$NOTARIO" external import "$W/nas.pem" --note "NAS GUI" | contains 'Tracking CN=nas' && ok "notario external import" || fail "notario external import"
+[ "$(code "${AUTH[@]}" -X DELETE "$U/api/v1/external/$VPNSHA")" = 204 ] && [ "$(code "${AUTH[@]}" "$U/api/v1/external/$VPNSHA")" = 404 ] \
+  && [ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=external." | jq '[.[].action] | (index("external.import") != null) and (index("external.mute") != null) and (index("external.delete") != null)')" = true ] \
+  && ok "delete, and import, mute and delete are audited" || fail "external delete or audit"
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

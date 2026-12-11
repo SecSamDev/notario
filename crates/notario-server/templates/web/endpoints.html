@@ -5,6 +5,7 @@
   <h1>Endpoints</h1>
   {% if ctx.is_admin %}<form method="post" action="/endpoints/scan" class="inline"><input type="hidden" name="csrf" value="{{ ctx.csrf }}"><button type="submit">Scan all now</button></form>{% endif %}
 </div>
+<p class="muted"><a href="/external">Certificates from other CAs →</a> (what the scanner found as <strong>foreign</strong>, plus imported ones, with their expiry)</p>
 <p class="muted">Checks which certificate each TLS endpoint actually serves. Names from active TLS server certificates are added on port {{ default_port }} automatically{% if enabled %}, and everything is rescanned every {{ interval_hours }} h{% else %}; scheduled scans are off (<code>scanner.enabled</code>){% endif %}. <strong>Outdated</strong> means a newer certificate was issued but the endpoint still serves the old one.</p>
 
 <div class="grid stats">

@@ -115,7 +115,14 @@ deployed), `foreign` (another CA's certificate), expiring, revoked, a name misma
 intermediate or `unreachable`. Names come from the active TLS server certificates; add other
 `host:port` entries by hand and mute the ones you don't care about. Under **Serving**, each endpoint
 shows whether the last handshake was [post-quantum](post-quantum.md) (a hybrid ML-KEM group such
-as X25519MLKEM768) or classical.
+as X25519MLKEM768) or classical, and whether the server staples an OCSP response.
+
+**Certificates from other CAs** (linked from the top of the page, at `/external`) lists every
+certificate Notario didn't issue: what the scanner found as `foreign`, and certificates you paste
+in (an appliance, a VPN, a public CA's). Their expiry goes into the daily notifications, like
+Notario's own. A team sees the ones whose names fall within its names, and its operators may
+import, mute and remove them; the rest are for administrators. Each has a detail page with its
+PEM and the endpoints that served it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/endpoints-dark.png">

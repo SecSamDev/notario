@@ -2,6 +2,7 @@
 
 mod admin;
 mod device;
+mod external;
 pub(crate) mod mfa;
 mod signing;
 mod ssh;
@@ -357,6 +358,7 @@ pub fn router() -> Router<AppState> {
         .route("/settings/password", post(change_password))
         .merge(admin::router())
         .merge(device::router())
+        .merge(external::router())
         .merge(ssh::router())
         .merge(signing::router())
         .merge(mfa::router())

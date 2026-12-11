@@ -33,11 +33,13 @@ pub fn router() -> Router<AppState> {
         .route("/endpoints", get(endpoints))
         .route("/logout", post(logout))
         .merge(device::router())
+        .merge(external::router())
         .merge(ssh::router())
         .merge(sign::router())
 }
 
 mod device;
+mod external;
 mod sign;
 mod ssh;
 
@@ -237,7 +239,7 @@ pub struct CertJson {
     pub revocation_reason: Option<String>,
 }
 
-fn rfc3339(t: i64) -> String {
+pub(crate) fn rfc3339(t: i64) -> String {
     db::ts(t).format(&time::format_description::well_known::Rfc3339).unwrap_or_default()
 }
 

@@ -611,6 +611,52 @@ pub fn endpoints(problems: bool, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn external_list(expiring: Option<u32>, json_out: bool) -> Result<()> {
+    let api = Api::from_config()?;
+    let q: Vec<(&str, String)> = expiring.map(|d| vec![("expiring", d.to_string())]).unwrap_or_default();
+    let rows: Vec<Value> = api.get_query("/external", &q)?.json()?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    println!("{:<10} {:<40} {:<36} NAMES", "DAYS LEFT", "SUBJECT", "ISSUER");
+    for x in &rows {
+        let mut days = x["days_left"].as_i64().map(|d| d.to_string()).unwrap_or_default();
+        if x["muted"].as_bool() == Some(true) {
+            days.push_str(" (m)");
+        }
+        let names: Vec<&str> =
+            x["names"].as_array().map(|a| a.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
+        println!(
+            "{:<10} {:<40} {:<36} {}",
+            days,
+            x["subject"].as_str().unwrap_or(""),
+            x["issuer"].as_str().unwrap_or(""),
+            names.join(", ")
+        );
+    }
+    if rows.is_empty() {
+        println!("(none)");
+    }
+    Ok(())
+}
+
+pub fn external_import(file: &std::path::Path, note: &str) -> Result<()> {
+    let meta = std::fs::metadata(file).with_context(|| format!("reading {}", file.display()))?;
+    anyhow::ensure!(meta.len() <= 64 * 1024, "{} is larger than 64 KiB: not a certificate", file.display());
+    let pem = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let api = Api::from_config()?;
+    let x: Value = api.post("/external", &json!({ "pem": pem, "note": note }))?.json()?;
+    println!(
+        "Tracking {} (issuer {}), expires {} ({} days left).",
+        x["subject"].as_str().unwrap_or(""),
+        x["issuer"].as_str().unwrap_or(""),
+        x["not_after"].as_str().unwrap_or(""),
+        x["days_left"].as_i64().unwrap_or_default()
+    );
+    Ok(())
+}
+
 pub fn whoami(json_out: bool) -> Result<()> {
     let api = Api::from_config()?;
     let v: Value = api.get("/token")?.json()?;

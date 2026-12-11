@@ -25,6 +25,14 @@ All notable changes to this project are documented here. The format follows
     signing histogram.
   - `status`, `backup`, `/api/v1/ca` (`urls.ocsp`) and the expiry warnings know about it. See
     `docs/revocation.md`.
+- An inventory of certificates from other CAs, so their expiry is tracked too: whatever the
+  scanner finds as `foreign` (with the endpoints that served it), plus certificates imported on
+  the new **Certificates from other CAs** page (`/external`, linked from Endpoints), with
+  `POST /api/v1/external` or with `notario external import`. Each goes to the teams whose names
+  cover it (or the administrators) in the daily digest, in its own section (`external[]` in JSON
+  webhooks), until muted. Also `GET /api/v1/external[/{sha256}]`, mute and delete, `notario
+  external list`, audit `external.discover|import|mute|unmute|delete`, and the gauge
+  `notario_external_certificates_expiring{days}`. Migration `0019_external_certs`.
 - The endpoint scanner records whether each endpoint staples an OCSP response (`ocsp_stapled` in
   the API, an **OCSP stapled** badge on the Endpoints page; migration `0018_endpoint_ocsp`).
 

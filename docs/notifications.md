@@ -2,10 +2,12 @@
 
 Once a day, after `notify.hour_utc`, every active certificate that crosses one of
 `notify.expiry_days` (30, 14, 7 and 1 by default) is announced to the team that owns it. So is
-every endpoint that needs attention, unless muted. Each team gets one digest per channel:
+every endpoint that needs attention, and every certificate from another CA (the scanner's
+`foreign` finds and imported ones, see [the web UI](web-ui.md#endpoints)), unless muted. Each team
+gets one digest per channel:
 
 - **Email** to the team's addresses, through `[notify.smtp]`.
-- **A webhook:** `json` (`{event, team, certificates[], endpoints[]}`), `slack` (incoming
+- **A webhook:** `json` (`{event, team, certificates[], endpoints[], external[]}`), `slack` (incoming
   webhook) or `teams` (an Adaptive Card for a Microsoft Teams Workflows webhook).
 
 Team admins set the addresses and the webhook on the team page, where **Send test** checks them.

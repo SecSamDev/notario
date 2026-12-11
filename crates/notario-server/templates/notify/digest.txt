@@ -9,6 +9,11 @@ This is a test from Notario ({{ d.base }}). Notifications for {{ d.audience() }}
 Endpoints needing attention:
 {% for e in d.endpoints %}- {{ e.endpoint }}: {{ e.status }}{% if !e.detail.is_empty() %} ({{ e.detail }}){% endif %}
 {% endfor %}  {{ d.base }}/endpoints
-{% endif %}
+{% endif -%}
+{%- if !d.external.is_empty() %}
+Certificates from other CAs expiring:
+{% for x in d.external %}- {{ x.subject }} (issuer {{ x.issuer }}): {{ x.days_left }} days left, until {{ x.not_after }}
+  {{ x.url }}
+{% endfor %}{% endif %}
 Renew in the web UI or with `notario renew SERIAL`; ACME clients renew by themselves.
 {%- endif %}

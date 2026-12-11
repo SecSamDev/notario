@@ -201,8 +201,17 @@ pub async fn render(s: &AppState) -> anyhow::Result<String> {
     let mut days = s.cfg.notify.expiry_days.clone();
     days.sort_unstable();
     days.dedup();
-    for d in days {
-        out.sample(name, &[("days", d.to_string())], db::count_expiring(&s.db, i64::from(d)).await?);
+    for d in &days {
+        out.sample(name, &[("days", d.to_string())], db::count_expiring(&s.db, i64::from(*d)).await?);
+    }
+    let name = "notario_external_certificates_expiring";
+    out.family(
+        name,
+        "gauge",
+        "Certificates from other CAs, not muted, expiring within N days (expired ones included).",
+    );
+    for d in &days {
+        out.sample(name, &[("days", d.to_string())], crate::external::count_expiring(&s.db, i64::from(*d)).await?);
     }
 
     if let Some(crl) = db::get_crl(&s.db).await? {

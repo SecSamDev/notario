@@ -1,0 +1,43 @@
+{% extends "web/base.html" %}
+{% block title %}{{ x.subject }}{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>{{ x.subject }} <span class="badge {{ x.badge_class() }}">{{ x.status() }}</span>{% if x.muted %} <span class="badge neutral">muted</span>{% endif %}</h1>
+  <a href="/external" class="muted">← Certificates from other CAs</a>
+</div>
+<div class="card">
+  <dl class="kv">
+    <dt>Names</dt><dd>{{ names.join(", ") }}</dd>
+    <dt>Issuer</dt><dd>{{ x.issuer }}</dd>
+    <dt>Valid</dt><dd>{{ crate::db::fmt_ts(x.not_before) }} → {{ crate::db::fmt_ts(x.not_after) }} ({{ x.days_left() }} days left)</dd>
+    <dt>Serial</dt><dd class="mono">{{ x.serial }}</dd>
+    <dt>SHA-256</dt><dd class="mono small">{{ x.sha256 }}</dd>
+    <dt>Source</dt><dd>{{ x.source }}, added by {{ x.added_by }} on {{ crate::db::fmt_ts(x.first_seen) }}; last seen {{ crate::db::fmt_ts(x.last_seen) }}</dd>
+    {% if let Some(n) = x.note %}<dt>Note</dt><dd>{{ n }}</dd>{% endif %}
+  </dl>
+</div>
+{% if !endpoints.is_empty() %}
+<h2>Seen on</h2>
+<div class="card">
+  <ul class="plain">
+  {% for (e, t) in endpoints %}<li><a class="mono" href="/endpoints">{{ e }}</a> <span class="small muted">last {{ crate::db::fmt_ts(*t) }}</span></li>{% endfor %}
+  </ul>
+</div>
+{% endif %}
+<h2>Certificate</h2>
+<div class="card"><pre><code>{{ x.pem() }}</code></pre></div>
+{% if x.manageable %}
+<h2>Manage</h2>
+<div class="card actions">
+  <form method="post" action="/external/{{ x.sha256 }}/mute" class="inline">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <input type="hidden" name="muted" value="{% if x.muted %}0{% else %}1{% endif %}">
+    <button type="submit" class="secondary">{% if x.muted %}Unmute (notify again){% else %}Mute (no more reminders){% endif %}</button>
+  </form>
+  <form method="post" action="/external/{{ x.sha256 }}/delete" class="inline" data-confirm="Remove this certificate from the inventory? The scanner adds it again if it sees it.">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+    <button type="submit" class="danger">Remove</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

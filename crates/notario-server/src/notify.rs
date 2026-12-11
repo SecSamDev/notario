@@ -101,6 +101,19 @@ pub struct EndpointLine {
     subject: String,
 }
 
+/// A certificate from another CA that is expiring (external.rs).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalLine {
+    pub sha256: String,
+    pub subject: String,
+    pub issuer: String,
+    pub names: Vec<String>,
+    pub not_after: String,
+    pub days_left: i64,
+    pub threshold: u32,
+    pub url: String,
+}
+
 /// What one recipient gets.
 #[derive(Debug, Clone, Default)]
 pub struct Digest {
@@ -108,13 +121,14 @@ pub struct Digest {
     pub team: Option<String>,
     pub certs: Vec<CertLine>,
     pub endpoints: Vec<EndpointLine>,
+    pub external: Vec<ExternalLine>,
     pub base: String,
     pub test: bool,
 }
 
 impl Digest {
     pub fn is_empty(&self) -> bool {
-        self.certs.is_empty() && self.endpoints.is_empty()
+        self.certs.is_empty() && self.endpoints.is_empty() && self.external.is_empty()
     }
 
     fn audience(&self) -> String {
@@ -135,6 +149,11 @@ impl Digest {
             0 => {}
             1 => parts.push("1 endpoint needs attention".to_string()),
             n => parts.push(format!("{n} endpoints need attention")),
+        }
+        match self.external.len() {
+            0 => {}
+            1 => parts.push("1 certificate from another CA expiring".to_string()),
+            n => parts.push(format!("{n} certificates from other CAs expiring")),
         }
         format!("[Notario] {} ({})", parts.join(", "), self.audience())
     }
@@ -171,6 +190,7 @@ impl Digest {
                 "team": self.team,
                 "certificates": self.certs,
                 "endpoints": self.endpoints,
+                "external": self.external,
             }),
         }
     }
@@ -346,6 +366,7 @@ pub struct Delivery {
     pub channel: String,
     pub certs: usize,
     pub endpoints: usize,
+    pub external: usize,
     /// `None` on a dry run.
     pub result: Option<Result<(), String>>,
 }
@@ -416,6 +437,21 @@ async fn collect(s: &AppState, teams: &[Team]) -> Result<BTreeMap<i64, Digest>> 
             add(r, &|d| d.endpoints.push(line.clone()));
         }
     }
+
+    for x in crate::external::list(&s.db).await?.into_iter().filter(|x| !x.muted) {
+        let Some(threshold) = due_threshold(x.days_left(), &cfg.expiry_days) else { continue };
+        let line = ExternalLine {
+            sha256: x.sha256.clone(),
+            subject: x.subject.clone(),
+            issuer: x.issuer.clone(),
+            names: x.names(),
+            not_after: db::fmt_ts(x.not_after),
+            days_left: x.days_left(),
+            threshold,
+            url: format!("{base}/external/{}", x.sha256),
+        };
+        add(recipients(crate::external::owners(teams, &x)), &|d| d.external.push(line.clone()));
+    }
     Ok(out)
 }
 
@@ -447,6 +483,13 @@ pub async fn run(s: &AppState, dry_run: bool) -> Result<Vec<Delivery>> {
                 }
             }
             d.endpoints = eps;
+            let mut ext = Vec::new();
+            for x in d.external {
+                if !db::was_sent(&s.db, "external", &x.sha256, i64::from(x.threshold), recipient, ch.id()).await? {
+                    ext.push(x);
+                }
+            }
+            d.external = ext;
             if d.is_empty() {
                 continue;
             }
@@ -455,17 +498,23 @@ pub async fn run(s: &AppState, dry_run: bool) -> Result<Vec<Delivery>> {
                 channel: ch.describe(),
                 certs: d.certs.len(),
                 endpoints: d.endpoints.len(),
+                external: d.external.len(),
                 result: None,
             };
             if !dry_run {
                 let target = d.team.clone().unwrap_or_else(|| "admins".into());
-                let detail =
-                    json!({ "channel": ch.describe(), "certificates": d.certs.len(), "endpoints": d.endpoints.len() });
+                let detail = json!({
+                    "channel": ch.describe(),
+                    "certificates": d.certs.len(),
+                    "endpoints": d.endpoints.len(),
+                    "external": d.external.len(),
+                });
                 match send(s, &ch, &d).await {
                     Ok(()) => {
                         let mut items: Vec<(&str, String, i64)> =
                             d.certs.iter().map(|c| ("expiry", c.serial.clone(), i64::from(c.threshold))).collect();
                         items.extend(d.endpoints.iter().map(|e| ("endpoint", e.subject.clone(), 0)));
+                        items.extend(d.external.iter().map(|x| ("external", x.sha256.clone(), i64::from(x.threshold))));
                         db::mark_sent(&s.db, &items, recipient, ch.id()).await?;
                         audit::record(&s.db, &Actor::system(), "notify.sent", Some(&target), Outcome::Ok, detail).await;
                         delivery.result = Some(Ok(()));
@@ -654,6 +703,7 @@ mod tests {
                 url: "https://ca.lan/endpoints".into(),
                 subject: "1:outdated:x".into(),
             }],
+            external: vec![],
             base: "https://ca.lan".into(),
             test: false,
         }
@@ -677,6 +727,25 @@ mod tests {
         let t = d.payload("teams");
         assert_eq!(t["attachments"][0]["content"]["type"], "AdaptiveCard");
         assert!(d.html().contains("a.payments.lan") && d.html().contains("https://ca.lan/certs/ab"));
+        let mut ext = digest();
+        ext.external = vec![ExternalLine {
+            sha256: "cd".into(),
+            subject: "CN=vpn.payments.lan".into(),
+            issuer: "CN=Vendor CA".into(),
+            names: vec!["vpn.payments.lan".into()],
+            not_after: "2026-01-03 00:00 UTC".into(),
+            days_left: 6,
+            threshold: 7,
+            url: "https://ca.lan/external/cd".into(),
+        }];
+        assert_eq!(
+            ext.subject(),
+            "[Notario] 1 certificate expiring, 1 endpoint needs attention, 1 certificate from another CA expiring (team payments)"
+        );
+        assert_eq!(ext.payload("json")["external"][0]["sha256"], "cd");
+        assert!(ext.text().contains("Certificates from other CAs expiring") && ext.text().contains("CN=Vendor CA"));
+        assert!(ext.html().contains("https://ca.lan/external/cd"));
+        assert!(!d.text().contains("other CAs"), "no section when there is nothing");
         let test = Digest { team: None, test: true, ..Default::default() };
         assert_eq!(test.subject(), "[Notario] Test notification for administrators");
         assert_eq!(test.payload("json")["event"], "notario.test");

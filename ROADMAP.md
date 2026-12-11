@@ -151,7 +151,11 @@ Later candidates, not scheduled:
     - **Skill:** no new topic; the stapling note is in the services topic, the rest in `docs/revocation.md`.
     - **e2e gotcha:** `fail()` exits at once and the EXIT trap only killed the server, so a failed stapling check left `openssl s_server` holding 18446 for the next run. Section 20 now adds `$TPID` to the trap. Section 6d has the same leak on failure.
     - **Not done yet:** `certutil -verify -urlfetch` on the win11 VM; the SoftHSM variant in section 10 (no SoftHSM on archolos).
-  - [ ] Slice 3: inventory of certificates from other CAs.
+  - [x] Slice 3: inventory of certificates from other CAs. Done 2026-12-11. Full e2e 398 checks green with Docker (section 21; SoftHSM skipped), run under the shared `flock /srv/codespace/.heavy-gate.lock` agreed between sessions on archolos that day. Changes from §3 below:
+    - **No `team_id` column:** owners come from the names (SANs, else the CN) each time, with the same team-pattern match as endpoints, so they follow team changes. Visible to a principal when one name is within a read grant; importable, mutable and removable when every name is within an issue grant (otherwise administrators only).
+    - **Key:** the SHA-256 as plain lowercase hex (`external::key`, which also accepts the colon form); the first `source` is kept on later sightings. `upsert` reports "new" by checking before the insert (a timestamp comparison failed for two sightings within one second).
+    - **Web:** `/external` and `/external/{sha256}`, linked from the Endpoints page instead of the nav (the nav already wraps at 1280 px).
+    - **Notify:** a separate digest section and `external[]` in JSON webhooks; sent-once per threshold under kind `external`. `notify run` prints the external count only when there is one, so its existing output is unchanged.
   - [ ] Slice 4: tamper-evident audit log.
 
 Notes for later slices:

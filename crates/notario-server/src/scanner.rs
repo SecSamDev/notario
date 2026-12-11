@@ -540,7 +540,29 @@ async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Probed, String>
     c.tls_version = tls_version;
     c.kx_group = kx_group;
     c.ocsp_stapled = Some(ocsp_stapled);
+    if c.status == Status::Foreign
+        && let Some(leaf) = chain.first()
+    {
+        record_external(state, e, leaf).await;
+    }
     c
+}
+
+/// Keep a certificate from another CA in the inventory, so its expiry is tracked.
+async fn record_external(state: &AppState, e: &Endpoint, leaf: &[u8]) {
+    let r = async {
+        let (row, new) = crate::external::upsert(&state.db, leaf, "scan", "scanner").await?;
+        crate::external::link(&state.db, &row.sha256, e.id).await?;
+        if new {
+            let detail = serde_json::json!({ "subject": row.subject, "issuer": row.issuer, "endpoint": e.label() });
+            audit::record(&state.db, &Actor::system(), "external.discover", Some(&row.sha256), Outcome::Ok, detail)
+                .await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    if let Err(err) = r.await {
+        tracing::warn!("keeping the certificate {} serves: {err:#}", e.label());
+    }
 }
 
 async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()> {

@@ -57,6 +57,8 @@ token's scope, as in the web UI.
 
 ```sh
 notario endpoints --problems                      # hosts serving an outdated, foreign or expiring certificate
+notario external list --expiring 30               # certificates from other CAs: found by the scanner or imported
+notario external import vpn.pem --note "renew in the vendor portal"
 notario audit --since 24h --action cert.          # needs a token with the `audit` scope
 notario audit --actor token:ci --json
 ```

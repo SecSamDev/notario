@@ -11,6 +11,7 @@ mod crypto;
 mod db;
 mod device;
 mod error;
+mod external;
 mod forward;
 mod jobs;
 mod keystore;
@@ -624,8 +625,10 @@ fn main() -> Result<()> {
                                 format!("FAILED: {e}")
                             }
                         };
+                        let external =
+                            if d.external > 0 { format!(", {} external certificate(s)", d.external) } else { String::new() };
                         println!(
-                            "{}: {} certificate(s), {} endpoint(s) by {}: {status}",
+                            "{}: {} certificate(s), {} endpoint(s){external} by {}: {status}",
                             d.audience, d.certs, d.endpoints, d.channel
                         );
                     }

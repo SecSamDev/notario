@@ -154,6 +154,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Certificates from other CAs: what the scanner found, and ones you import, with their
+    /// expiry tracked like Notario's own.
+    External {
+        #[command(subcommand)]
+        cmd: ExternalCmd,
+    },
     /// SSH certificates: log in with a short-lived user certificate, list, revoke.
     Ssh {
         #[command(subcommand)]
@@ -287,6 +293,25 @@ impl From<SignCommon> for sign::Common {
 }
 
 #[derive(Subcommand)]
+enum ExternalCmd {
+    /// List them, soonest expiry first.
+    List {
+        /// Only those expiring within this many days (expired ones included).
+        #[arg(long)]
+        expiring: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Track a certificate from a PEM file (the first certificate in it).
+    Import {
+        file: PathBuf,
+        /// A note shown with it, e.g. where to renew it.
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SshCmd {
     /// Get an SSH user certificate for your key (creates ~/.ssh/notario_ed25519 if needed) and
     /// write it next to the key. Logs in through the browser first when needed.
@@ -404,6 +429,10 @@ fn main() -> Result<()> {
         Cmd::Audit { since, action, actor, target, limit, json } => {
             client::audit(client::AuditArgs { since: Some(since), action, actor, target, limit, json })
         }
+        Cmd::External { cmd } => match cmd {
+            ExternalCmd::List { expiring, json } => client::external_list(expiring, json),
+            ExternalCmd::Import { file, note } => client::external_import(&file, &note),
+        },
         Cmd::Ssh { cmd } => match cmd {
             SshCmd::Login { key, principals, hours, agent } => {
                 ssh::login(ssh::LoginArgs { key, principals, hours, agent })

@@ -67,6 +67,11 @@ with `notario login --web` and uses that session's token.
 | `POST /certificates/{serial}/revoke` | `{"reason":"key-compromise","compromised_at":"2026-12-01T08:00:00Z"}`; `compromised_at` is optional, only with `key-compromise`, and also takes `2026-12-01` or an age such as `2d` | `204` |
 | `GET /token` | | the calling token's name, scopes, restrictions and expiry; for team tokens also `team` and `team_policy` (`profiles`, `name_patterns`, `max_days`, `summary`), which apply too |
 | `GET /endpoints?problems=true` | | TLS endpoints and what they serve (below) |
+| `GET /external?expiring=30` | | certificates from other CAs the token may see (`sha256`, `subject`, `issuer`, `names`, `not_after`, `days_left`, `status`, `source` scan or import, `muted`, `note`), soonest expiry first |
+| `GET /external/{sha256}` | | the same plus `pem` and the `endpoints` that served it |
+| `POST /external` | `{"pem":"-----BEGIN CERTIFICATE-----…","note":"…"}` | `201` (`200` if already tracked); needs `issue` for every name in it |
+| `POST /external/{sha256}/mute` | `{"muted":true}` | stops (or resumes) its expiry notifications |
+| `DELETE /external/{sha256}` | | `204` |
 | `GET /audit?action=&actor=&target=&outcome=&since=&until=&limit=&offset=` | | audit events, newest first |
 | `POST /ssh/user` | `{"public_key":"ssh-ed25519 AAAA…","principals":["deploy"],"hours":16}` (principals and hours optional) | `201` SSH certificate object; session tokens only |
 | `POST /ssh/host` | `{"public_key":"…","names":["web1.lan"],"days":30}` | `201` SSH certificate object; needs `ssh-host` |

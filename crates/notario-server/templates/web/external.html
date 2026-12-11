@@ -1,0 +1,49 @@
+{% extends "web/base.html" %}
+{% block title %}Certificates from other CAs{% endblock %}
+{% block content %}
+<div class="actions" style="justify-content: space-between">
+  <h1>Certificates from other CAs</h1>
+  <a href="/endpoints" class="muted">← Endpoints</a>
+</div>
+<p class="muted">Certificates Notario didn't issue: found by the endpoint scanner (status <strong>foreign</strong>) or imported here. Their expiry goes into the daily notifications of the teams whose names they cover, or the administrators'. Mute one to stop the reminders.</p>
+
+<div class="grid stats">
+  <div class="card"><div class="muted small">Tracked</div><div class="stat">{{ certs.len() }}</div></div>
+  <div class="card"><div class="muted small">Expiring or expired</div><div class="stat" style="color: var(--warn)">{{ expiring }}</div></div>
+  <div class="card"><div class="muted small">Muted</div><div class="stat">{{ muted }}</div></div>
+</div>
+
+{% if ctx.can_issue %}
+<form method="post" action="/external" class="card stack">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <label>Certificate (PEM; a chain is fine, the first certificate is the one tracked)
+    <textarea name="pem" rows="5" class="mono" placeholder="-----BEGIN CERTIFICATE-----" required></textarea>
+  </label>
+  <div class="actions">
+    <input type="text" name="note" maxlength="500" placeholder="Note, e.g. renew in the vendor portal" style="max-width: 420px">
+    <button type="submit" class="secondary">Import</button>
+  </div>
+</form>
+{% endif %}
+
+{% if certs.is_empty() %}
+<p class="muted">None yet.</p>
+{% else %}
+<table>
+  <thead><tr><th>Certificate</th><th>Issuer</th><th>Expires</th><th>Source</th></tr></thead>
+  <tbody>
+  {% for x in certs %}
+  <tr{% if x.muted %} class="muted"{% endif %}>
+    <td><a href="/external/{{ x.sha256 }}">{{ x.subject }}</a>
+      {% let names = x.sans_vec() %}{% if !names.is_empty() %}<div class="small muted">{{ names.join(", ") }}</div>{% endif %}
+      {% if let Some(n) = x.note %}<div class="small">{{ n }}</div>{% endif %}</td>
+    <td class="small">{{ x.issuer }}</td>
+    <td class="nowrap"><span class="badge {{ x.badge_class() }}">{% if x.status() == "expired" %}expired{% else %}{{ x.days_left() }} days{% endif %}</span>{% if x.muted %} <span class="badge neutral">muted</span>{% endif %}
+      <div class="small muted">{{ crate::db::fmt_date(x.not_after) }}</div></td>
+    <td class="small">{{ x.source }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

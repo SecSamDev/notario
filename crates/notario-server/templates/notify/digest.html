@@ -26,6 +26,20 @@
   {% endfor %}
 </table>
 {% endif %}
+{% if !d.external.is_empty() %}
+<h3 style="margin: 0 0 8px">Certificates from other CAs expiring</h3>
+<table cellpadding="6" style="border-collapse: collapse; margin-bottom: 16px">
+  <tr style="text-align: left; color: #5d6879"><th>Certificate</th><th>Issuer</th><th>Days left</th><th>Expires</th></tr>
+  {% for x in d.external %}
+  <tr style="border-top: 1px solid #dde1e7">
+    <td><a href="{{ x.url }}">{{ x.subject }}</a>{% if !x.names.is_empty() %}<br><span style="color: #5d6879">{{ x.names.join(", ") }}</span>{% endif %}</td>
+    <td>{{ x.issuer }}</td>
+    <td style="{% if x.days_left <= 7 %}color: #c53030; font-weight: 600{% endif %}">{{ x.days_left }}</td>
+    <td>{{ x.not_after }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
 <p style="color: #5d6879">Renew in the web UI or with <code>notario renew SERIAL</code>; ACME clients renew by themselves.</p>
 {% endif %}
 </body>
