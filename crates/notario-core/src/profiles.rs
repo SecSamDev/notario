@@ -20,6 +20,9 @@ pub enum Profile {
     /// Only `notario-server tsa init` issues it: it is not in [`Profile::ALL`], and
     /// [`CertificateAuthority::issue_leaf`](crate::CertificateAuthority::issue_leaf) refuses it.
     Timestamping,
+    /// The OCSP responder's delegated certificate (EKU `OCSPSigning`, `id-pkix-ocsp-nocheck`).
+    /// Only `notario-server ocsp init` issues it, like [`Profile::Timestamping`].
+    OcspSigning,
 }
 
 impl Profile {
@@ -32,6 +35,7 @@ impl Profile {
             Profile::TlsClient => "tls-client",
             Profile::CodeSigning => "code-signing",
             Profile::Timestamping => "timestamping",
+            Profile::OcspSigning => "ocsp-signing",
         }
     }
 
@@ -41,6 +45,7 @@ impl Profile {
             Profile::TlsClient => "TLS client (mTLS)",
             Profile::CodeSigning => "Code signing (EXE / MSI / scripts)",
             Profile::Timestamping => "Timestamp authority (RFC 3161)",
+            Profile::OcspSigning => "OCSP responder (RFC 6960)",
         }
     }
 
@@ -50,6 +55,7 @@ impl Profile {
             Profile::TlsServer | Profile::TlsClient => 365,
             Profile::CodeSigning => 730,
             Profile::Timestamping => 365 * 5,
+            Profile::OcspSigning => 365,
         }
     }
 
@@ -60,6 +66,8 @@ impl Profile {
             Profile::TlsServer | Profile::TlsClient => 825,
             Profile::CodeSigning => 1095,
             Profile::Timestamping => 365 * 5,
+            // id-pkix-ocsp-nocheck means clients never check it for revocation: keep it short.
+            Profile::OcspSigning => 730,
         }
     }
 
@@ -82,6 +90,7 @@ impl FromStr for Profile {
             "tls-client" | "client" | "mtls" => Ok(Profile::TlsClient),
             "code-signing" | "codesigning" | "code" | "authenticode" => Ok(Profile::CodeSigning),
             "timestamping" => Ok(Profile::Timestamping),
+            "ocsp-signing" => Ok(Profile::OcspSigning),
             other => Err(Error::Policy(format!("unknown profile '{other}'"))),
         }
     }

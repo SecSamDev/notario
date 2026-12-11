@@ -12,6 +12,22 @@ All notable changes to this project are documented here. The format follows
   API, `notario revoke --compromised-at`, a field on the certificate page). It is shown on the
   certificate and written to the CRL entry as the invalidity date.
 
+- An OCSP responder (RFC 6960) at `POST /ocsp` and `GET /ocsp/{base64}`, plain HTTP and HTTPS.
+  `notario-server ocsp init` creates its key (ECDSA P-256 by default; sealed in `ocsp.key`, or on
+  the intermediate's PKCS#11 token as `[keys.ocsp]`) and a delegated certificate from the
+  intermediate (EKU OCSPSigning, `id-pkix-ocsp-nocheck`, profile `ocsp-signing`, served at
+  `/ca/ocsp.crt`). After a restart, new certificates name it in their AIA (`[ocsp] aia`).
+  - Answers are `good`, `revoked` (time and reason) or `unknown`, valid for
+    `[ocsp] validity_hours` (4). Nonces are echoed; answers without one are cached, and a
+    revocation clears the cache.
+  - Requests are bounded (4 KiB, 10 certificates, strict DER); there is a `cargo fuzz` target
+    `ocsp_request`. Metrics: `notario_ocsp_responses_total{status}`, and `op="ocsp"` in the
+    signing histogram.
+  - `status`, `backup`, `/api/v1/ca` (`urls.ocsp`) and the expiry warnings know about it. See
+    `docs/revocation.md`.
+- The endpoint scanner records whether each endpoint staples an OCSP response (`ocsp_stapled` in
+  the API, an **OCSP stapled** badge on the Endpoints page; migration `0018_endpoint_ocsp`).
+
 ### Changed
 
 - The intermediate's CRL has a critical Issuing Distribution Point with `onlyContainsUserCerts`.

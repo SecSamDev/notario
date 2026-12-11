@@ -1598,5 +1598,97 @@ contains 'signed and timestamped: .*app.exe' < "$W/sgc/file.out" && contains 'em
   && contains 'only takes http://' < "$W/sgc/https.out" \
   && ok "notario sign file: refuses two files with the same name, an https:// TSA (signtool rejects it), and reports a missing signtool" || fail "notario sign file refusals"
 
+# 20. OCSP responder: ocsp init, AIA, openssl ocsp (good, revoked, unknown, nonce), GET and the cache, stapling
+OH="http://127.0.0.1:$HTTP"
+opost() { curl -sS -H 'Content-Type: application/ocsp-request' --data-binary @"$1" "$OH/ocsp" -o "$2" -w '%{http_code}'; }
+"${C[@]}" "${AUTH[@]}" -d '{"common_name":"before-ocsp.lan","days":30}' "$U/api/v1/certificates" > "$W/ocsp-before.json"
+jq -r .certificate_pem "$W/ocsp-before.json" > "$W/ocsp-before.pem"
+openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/ocsp-before.pem" -reqout "$W/ocsp-pre.req" >/dev/null 2>&1
+[ "$(opost "$W/ocsp-pre.req" /dev/null)" = 503 ] && [ "$(curl -s -o /dev/null -w '%{http_code}' "$OH/ca/ocsp.crt")" = 404 ] \
+  && ! openssl x509 -in "$W/ocsp-before.pem" -noout -ext authorityInfoAccess | contains 'OCSP' \
+  && ok "/ocsp answers 503 until ocsp init has run, and certificates carry no OCSP URL" || fail "/ocsp before ocsp init"
+"$SRV" --data-dir "$D" ocsp init > "$W/ocsp-init.txt"
+[ -e "$D/ocsp.key" ] && grep -q 'NOTARIO SEALED KEY' "$D/ocsp.key" && contains 'Restart the server' < "$W/ocsp-init.txt" \
+  && ok "ocsp init: a sealed key file and a certificate" || fail "ocsp init $(cat "$W/ocsp-init.txt")"
+openssl x509 -in "$D/ocsp.crt" -noout -text > "$W/ocsp-crt.txt"
+grep -A1 'Extended Key Usage' "$W/ocsp-crt.txt" | contains -x ' *OCSP Signing' && contains 'OCSP No Check' < "$W/ocsp-crt.txt" \
+  && contains 'NIST CURVE: P-256' < "$W/ocsp-crt.txt" && ! contains 'OCSP - URI' < "$W/ocsp-crt.txt" \
+  && openssl verify -CAfile "$W/root/root.crt" -untrusted "$W/intermediate.crt" -purpose ocsphelper "$D/ocsp.crt" >/dev/null \
+  && ok "OCSP certificate: P-256, EKU OCSPSigning, ocsp-nocheck, no OCSP URL of its own" || fail "OCSP certificate $(cat "$W/ocsp-crt.txt")"
+"$SRV" --data-dir "$D" ocsp init > "$W/ocsp-init2.txt" 2>&1 && fail "a second ocsp init without --replace was accepted" || true
+contains 'already set up' < "$W/ocsp-init2.txt" && ok "a second ocsp init without --replace is refused" || fail "ocsp init twice $(cat "$W/ocsp-init2.txt")"
+"$SRV" --data-dir "$D" status | contains '^OCSP: .*OCSP Responder.*key file ocsp.key, sealed' && ok "status shows the OCSP responder" || fail "status OCSP line"
+tsa_restart
+curl -fsS "$OH/ca/ocsp.crt" | cmp - "$D/ocsp.crt" && "${C[@]}" "${AUTH[@]}" "$U/api/v1/ca" | jq -e --arg u "http://ca.lan:$HTTP/ocsp" '.urls.ocsp == $u' >/dev/null \
+  && ok "/ca/ocsp.crt serves the responder certificate, /api/v1/ca lists urls.ocsp" || fail "/ca/ocsp.crt or urls.ocsp"
+
+"${C[@]}" "${AUTH[@]}" -d '{"common_name":"ocsp.lan","sans":["127.0.0.1"],"days":30}' "$U/api/v1/certificates" > "$W/ocsp-leaf.json"
+jq -r .certificate_pem "$W/ocsp-leaf.json" > "$W/ocsp-leaf.pem"; jq -r .private_key "$W/ocsp-leaf.json" > "$W/ocsp-leaf.key"
+OSERIAL=$(jq -r .certificate.serial "$W/ocsp-leaf.json")
+openssl x509 -in "$W/ocsp-leaf.pem" -noout -ext authorityInfoAccess | contains "OCSP - URI:http://ca.lan:$HTTP/ocsp" \
+  && ok "new certificates name the responder in their AIA" || fail "AIA OCSP $(openssl x509 -in "$W/ocsp-leaf.pem" -noout -ext authorityInfoAccess)"
+# openssl ocsp with a nonce (its default), over HTTP; the responder is found from -url.
+ocheck() { openssl ocsp -issuer "$W/intermediate.crt" "$@" -url "$OH/ocsp" -CAfile "$W/root/root.crt" -verify_other "$W/intermediate.crt" 2>&1; }
+ocheck -cert "$W/ocsp-leaf.pem" > "$W/ocsp-good.txt"
+contains 'Response verify OK' < "$W/ocsp-good.txt" && contains 'ocsp-leaf.pem: good' < "$W/ocsp-good.txt" && ! contains -i 'nonce' < "$W/ocsp-good.txt" \
+  && ok "openssl ocsp: good, signature verifies, nonce echoed" || fail "openssl ocsp good $(cat "$W/ocsp-good.txt")"
+ocheck -cert "$W/ocsp-before.pem" | contains 'ocsp-before.pem: good' && ok "certificates issued before ocsp init are answered too" || fail "OCSP for an older certificate"
+ocheck -serial 0x0badc0ffee | contains '0x0badc0ffee: unknown' && ok "a serial this CA never issued is unknown" || fail "OCSP unknown serial"
+openssl ocsp -issuer "$W/self.pem" -cert "$W/ocsp-leaf.pem" -url "$OH/ocsp" -noverify 2>&1 | contains 'unknown' \
+  && ok "a CertID naming another issuer is unknown" || fail "OCSP other issuer"
+# Without a nonce, over GET (RFC 6960 A.1), twice: the second comes from the cache.
+openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/ocsp-leaf.pem" -no_nonce -reqout "$W/ocsp-nn.req" >/dev/null 2>&1
+B64=$(base64 -w0 "$W/ocsp-nn.req" | jq -sRr @uri)
+curl -fsS -D "$W/ocsp-get.h" "$OH/ocsp/$B64" -o "$W/ocsp-get1.der" && curl -fsS "$OH/ocsp/$B64" -o "$W/ocsp-get2.der" \
+  && cmp -s "$W/ocsp-get1.der" "$W/ocsp-get2.der" && contains -i '^cache-control: max-age=' < "$W/ocsp-get.h" \
+  && openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/ocsp-leaf.pem" -respin "$W/ocsp-get1.der" -CAfile "$W/root/root.crt" -verify_other "$W/intermediate.crt" 2>&1 | contains 'ocsp-leaf.pem: good' \
+  && ok "GET /ocsp/<base64>: good, cacheable, and the same answer again from the cache" || fail "OCSP GET"
+"${C[@]}" "${AUTH[@]}" -X POST -d '{"reason":"key-compromise"}' "$U/api/v1/certificates/$OSERIAL/revoke"
+ocheck -cert "$W/ocsp-leaf.pem" > "$W/ocsp-revoked.txt"
+contains 'ocsp-leaf.pem: revoked' < "$W/ocsp-revoked.txt" && contains 'Reason: keyCompromise' < "$W/ocsp-revoked.txt" \
+  && ok "after revocation: revoked, reason keyCompromise" || fail "openssl ocsp revoked $(cat "$W/ocsp-revoked.txt")"
+curl -fsS "$OH/ocsp/$B64" -o "$W/ocsp-get3.der"
+openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/ocsp-leaf.pem" -respin "$W/ocsp-get3.der" -CAfile "$W/root/root.crt" -verify_other "$W/intermediate.crt" 2>&1 | contains 'ocsp-leaf.pem: revoked' \
+  && ok "revocation clears the cache: GET answers revoked at once" || fail "OCSP cache after revoke"
+# Refusals: errors inside a 200, or HTTP errors for transport problems.
+printf 'not a request' > "$W/ocsp-junk.req"
+[ "$(opost "$W/ocsp-junk.req" "$W/ocsp-junk.der")" = 200 ] && [ "$(xxd -p "$W/ocsp-junk.der")" = 30030a0101 ] \
+  && ok "a body that is not an OCSPRequest gets malformedRequest" || fail "OCSP malformed"
+[ "$(curl -s -o /dev/null -w '%{http_code}' --data-binary @"$W/ocsp-pre.req" -H 'Content-Type: application/octet-stream' "$OH/ocsp")" = 415 ] \
+  && ok "/ocsp refuses other content types (415)" || fail "/ocsp content type"
+head -c 5000 /dev/zero > "$W/ocsp-big.req"
+[ "$(opost "$W/ocsp-big.req" /dev/null)" = 413 ] && ok "/ocsp refuses bodies over 4 KiB (413)" || fail "/ocsp size limit"
+# Stapling: an endpoint that staples a response is reported as such.
+"${C[@]}" "${AUTH[@]}" -d '{"common_name":"staple.lan","sans":["127.0.0.1"],"days":90}' "$U/api/v1/certificates" > "$W/staple.json"
+jq -r .certificate_pem "$W/staple.json" > "$W/staple.pem"; jq -r .private_key "$W/staple.json" > "$W/staple.key"
+openssl ocsp -issuer "$W/intermediate.crt" -cert "$W/staple.pem" -url "$OH/ocsp" -respout "$W/staple.ocsp" -noverify >/dev/null 2>&1
+SP=18446
+# fail() exits at once: make sure the test server goes too, or it holds the port for the next run.
+trap 'kill $SPID $TPID 2>/dev/null || true' EXIT
+serve_tls -cert "$W/staple.pem" -cert_chain "$W/intermediate.crt" -key "$W/staple.key" -status_file "$W/staple.ocsp"
+CSRF=$("${C[@]}" -b "$CJ" "$U/endpoints" | grep -o 'name="csrf" value="[^"]*"' | head -1 | cut -d'"' -f4)
+"${C[@]}" -b "$CJ" -o /dev/null --data-urlencode "csrf=$CSRF" -d "host=127.0.0.1&port=$SP" "$U/endpoints"
+EPID=$(ep | jq -r .id)
+rescan
+[ "$(ep | jq -r '[.status, .ocsp_stapled] | join(" ")')" = "ok true" ] && "${C[@]}" -b "$CJ" "$U/endpoints" | contains 'OCSP stapled' \
+  && ok "scanner: the endpoint staples OCSP (API and Endpoints page)" || fail "scanner stapling ($(ep))"
+kill $TPID; wait $TPID 2>/dev/null || true
+serve_tls -cert "$W/staple.pem" -cert_chain "$W/intermediate.crt" -key "$W/staple.key"
+rescan
+[ "$(ep | jq -r .ocsp_stapled)" = false ] && ok "scanner: without -status_file, not stapled" || fail "scanner not stapled ($(ep))"
+kill $TPID; wait $TPID 2>/dev/null || true
+curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" > "$W/ocsp-metrics.txt"
+contains 'notario_ocsp_responses_total{status="good"}' < "$W/ocsp-metrics.txt" && contains 'notario_ocsp_responses_total{status="revoked"}' < "$W/ocsp-metrics.txt" \
+  && contains 'notario_ocsp_responses_total{status="unknown"}' < "$W/ocsp-metrics.txt" && contains 'notario_ocsp_responses_total{status="cached"} 1' < "$W/ocsp-metrics.txt" \
+  && contains 'notario_ocsp_responses_total{status="malformedRequest"} 1' < "$W/ocsp-metrics.txt" \
+  && ok "metrics count OCSP answers by status" || fail "OCSP metrics $(grep ocsp "$W/ocsp-metrics.txt")"
+OCSPSERIAL=$(openssl x509 -in "$D/ocsp.crt" -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//')
+"${C[@]}" "${AUTH[@]}" "$U/api/v1/certificates/$OCSPSERIAL" | jq -e '.profile == "ocsp-signing"' >/dev/null \
+  && [ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=ocsp.create" | jq 'length')" = 1 ] \
+  && ok "the OCSP certificate is in the inventory (profile ocsp-signing), and ocsp.create is audited" || fail "OCSP certificate inventory or audit"
+"$SRV" --data-dir "$D" backup --out "$W/ocsp-backup.tar.gz" >/dev/null
+tar -tzf "$W/ocsp-backup.tar.gz" | contains -x 'ocsp.key' && tar -tzf "$W/ocsp-backup.tar.gz" | contains -x 'ocsp.crt' \
+  && ok "backup includes ocsp.key and ocsp.crt" || fail "backup OCSP files"
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

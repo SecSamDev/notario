@@ -140,6 +140,13 @@ pub fn router() -> Router<AppState> {
             "/tsa",
             axum::routing::post(timestamp).layer(axum::extract::DefaultBodyLimit::max(notario_core::tsa::MAX_REQUEST)),
         )
+        .route("/ca/ocsp.crt", get(ocsp_cert))
+        .route(
+            "/ocsp",
+            axum::routing::post(crate::ocsp::post)
+                .layer(axum::extract::DefaultBodyLimit::max(notario_core::ocsp::MAX_REQUEST)),
+        )
+        .route("/ocsp/{*request}", get(crate::ocsp::get))
         .route("/crl/intermediate.crl", get(crl_der))
         .route("/crl/intermediate.pem", get(crl_pem))
         .route("/ssh/user_ca.pub", get(|s| ssh_ca_pub(s, SshCaKind::User)))
@@ -205,6 +212,14 @@ async fn tsa_cert(State(s): State<AppState>) -> Response {
     match &s.tsa {
         Some(t) => file("application/x-pem-file", "notario-tsa.crt", notario_core::export::cert_pem(t.cert_der())),
         None => (StatusCode::NOT_FOUND, "the timestamp authority is not set up\n").into_response(),
+    }
+}
+
+/// The OCSP responder's certificate. Responses carry it; this is for people checking it.
+async fn ocsp_cert(State(s): State<AppState>) -> Response {
+    match &s.ocsp {
+        Some(r) => file("application/x-pem-file", "notario-ocsp.crt", notario_core::export::cert_pem(r.cert_der())),
+        None => (StatusCode::NOT_FOUND, "the OCSP responder is not set up\n").into_response(),
     }
 }
 

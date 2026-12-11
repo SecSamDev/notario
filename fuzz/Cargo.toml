@@ -44,3 +44,10 @@ path = "fuzz_targets/tsa_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ocsp_request"
+path = "fuzz_targets/ocsp_request.rs"
+test = false
+doc = false
+bench = false

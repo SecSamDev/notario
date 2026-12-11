@@ -62,6 +62,46 @@ pub struct Config {
     /// The RFC 3161 timestamp authority (`POST /tsa`).
     #[serde(default, skip_serializing_if = "TsaConfig::is_default")]
     pub tsa: TsaConfig,
+    /// The OCSP responder (`/ocsp`).
+    #[serde(default, skip_serializing_if = "OcspConfig::is_default")]
+    pub ocsp: OcspConfig,
+}
+
+/// The OCSP responder (`[ocsp]`, public.rs). It answers once `notario-server ocsp init` has
+/// created its key and certificate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OcspConfig {
+    /// How long a response is valid (nextUpdate - thisUpdate). Clients may cache it that long,
+    /// so this is also the longest a revocation can go unseen by them.
+    pub validity_hours: u32,
+    /// Responses signed at the same time; more wait.
+    pub max_concurrent: u32,
+    /// Put the responder's URL in the AIA of new certificates. Off: the responder still
+    /// answers, but only clients told its URL ask it.
+    pub aia: bool,
+}
+
+impl Default for OcspConfig {
+    fn default() -> Self {
+        OcspConfig { validity_hours: 4, max_concurrent: 8, aia: true }
+    }
+}
+
+impl OcspConfig {
+    fn is_default(&self) -> bool {
+        *self == OcspConfig::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=168).contains(&self.validity_hours) {
+            anyhow::bail!("ocsp.validity_hours must be between 1 and 168");
+        }
+        if !(1..=256).contains(&self.max_concurrent) {
+            anyhow::bail!("ocsp.max_concurrent must be between 1 and 256");
+        }
+        Ok(())
+    }
 }
 
 /// The timestamp authority (`[tsa]`, tsa.rs). It answers once `notario-server tsa init` has
@@ -235,9 +275,9 @@ impl MetricsConfig {
     }
 }
 
-/// Signing keys (`[keys.intermediate]`, `[keys.ssh_user]`, `[keys.ssh_host]`, `[keys.tsa]`). By
-/// default the intermediate key is the file `intermediate.key`, and the SSH CA and timestamp
-/// authority keys are the sealed files `ssh_user_ca.key`, `ssh_host_ca.key` and `tsa.key` in
+/// Signing keys (`[keys.intermediate]`, `[keys.ssh_user]`, `[keys.ssh_host]`, `[keys.tsa]`,
+/// `[keys.ocsp]`). By default the intermediate key is the file `intermediate.key`, and the
+/// others are the sealed files `ssh_user_ca.key`, `ssh_host_ca.key`, `tsa.key` and `ocsp.key` in
 /// the data directory; any of them can live on a PKCS#11 token instead.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -253,6 +293,9 @@ pub struct KeysConfig {
     /// The RFC 3161 timestamp authority (`notario-server tsa init`).
     #[serde(skip_serializing_if = "KeyConfig::is_default")]
     pub tsa: KeyConfig,
+    /// The OCSP responder (`notario-server ocsp init`).
+    #[serde(skip_serializing_if = "KeyConfig::is_default")]
+    pub ocsp: KeyConfig,
 }
 
 impl KeysConfig {
@@ -690,6 +733,7 @@ impl Config {
             auth: AuthConfig::default(),
             ssh: SshConfig::default(),
             tsa: TsaConfig::default(),
+            ocsp: OcspConfig::default(),
         }
     }
 
@@ -703,6 +747,8 @@ impl Config {
         cfg.keys.ssh_host.validate("ssh_host").with_context(|| format!("in {}", path.display()))?;
         cfg.keys.tsa.validate("tsa").with_context(|| format!("in {}", path.display()))?;
         cfg.tsa.validate().with_context(|| format!("in {}", path.display()))?;
+        cfg.keys.ocsp.validate("ocsp").with_context(|| format!("in {}", path.display()))?;
+        cfg.ocsp.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.metrics.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.auth.validate().with_context(|| format!("in {}", path.display()))?;
         cfg.ssh.validate().with_context(|| format!("in {}", path.display()))?;
@@ -803,6 +849,7 @@ impl Config {
         notario_core::CaUrls {
             issuer_cert_url: Some(format!("{}/ca/intermediate.der", self.http_base())),
             crl_url: Some(format!("{}/crl/intermediate.crl", self.http_base())),
+            ocsp_url: None,
         }
     }
 }

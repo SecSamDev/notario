@@ -142,7 +142,15 @@ Later candidates, not scheduled:
     - `parse_time` (API) also reads `datetime-local` (`2026-01-02T03:04`, as UTC), so the web form and API share one parser; `compromised_at` takes ages like `2d`.
     - The IDP URIs come from parsing every unexpired certificate's PEM on each CRL refresh (hourly and on revoke); cheap at homelab scale.
     - The same day, `cargo deny` started failing on `main` too: RUSTSEC-2026-0665..0669 in lettre 0.11.24 (one is SMTP command injection). Fixed by bumping to 0.11.26 in its own commit; worth a 0.7.1 for khorinis.
-  - [ ] Slice 2: OCSP responder.
+  - [x] Slice 2: OCSP responder. Done 2026-12-11. Full e2e 387 checks green with Docker (section 20; SoftHSM skipped); `cargo fuzz run ocsp_request` 30.4M runs in 15 min, clean. Changes from §2 below:
+    - **TSA and OCSP share one code path:** `keystore::Delegate` (paths, sealing AAD, `[keys.<name>]`, token generation) and `delegate_init` (replaces `tsa_init`). Everything 0.7.0's `tsa init` wrote still loads (same files, AAD `notario:tsa`, `[keys.tsa]`); the upgrade test from the khorinis backup must confirm it before release.
+    - **The responder certificate's EKU is not critical** (rcgen's standard `OcspSigning`), the usual form; ocsp-nocheck is set, and it carries no OCSP URL itself. Default ECDSA P-256, 365 days, at most 730.
+    - **AIA:** `Inner::ca_urls()` adds the OCSP URL once the responder is loaded and `[ocsp] aia` (default on); only `signer` issuance and `delegate_init` use it.
+    - **Cache:** whole responses keyed by request DER, only for requests without a nonce, kept for half of `validity_hours`; cleared on any revocation; 10,000 entries then starts over. GET answers carry `Cache-Control: max-age`.
+    - **Stapling:** rustls shows a stapled response only to the verifier, so the scanner builds a client config per probe (migration `0018_endpoint_ocsp`, so external certificates move to 0019 and the audit chain to 0020).
+    - **Skill:** no new topic; the stapling note is in the services topic, the rest in `docs/revocation.md`.
+    - **e2e gotcha:** `fail()` exits at once and the EXIT trap only killed the server, so a failed stapling check left `openssl s_server` holding 18446 for the next run. Section 20 now adds `$TPID` to the trap. Section 6d has the same leak on failure.
+    - **Not done yet:** `certutil -verify -urlfetch` on the win11 VM; the SoftHSM variant in section 10 (no SoftHSM on archolos).
   - [ ] Slice 3: inventory of certificates from other CAs.
   - [ ] Slice 4: tamper-evident audit log.
 
@@ -546,7 +554,7 @@ audit table can be edited without trace.
 
 ### 3. Inventory of certificates from other CAs
 
-- **Migration `0018_external_certs`:** `external_certs` (sha256, DER, subject, issuer, SANs,
+- **Migration `0019_external_certs`:** `external_certs` (sha256, DER, subject, issuer, SANs,
   not_after, source scan|import, team, muted, note, first/last seen), plus
   `external_cert_endpoints`.
 - **Sources:**
@@ -559,7 +567,7 @@ audit table can be edited without trace.
 
 ### 4. Tamper-evident audit log
 
-- **Migration `0019_audit_chain`:**
+- **Migration `0020_audit_chain`:**
   - `audit_events.hash` = SHA-256(previous hash ‖ canonical row);
   - `audit_chain` keeps the anchor so retention purges don't break the chain;
   - `audit_checkpoints` holds the head hash timestamped by Notario's own TSA every hour.

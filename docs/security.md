@@ -13,6 +13,11 @@
   anything is signed (the parser is fuzzed). Signing runs at most `tsa.max_concurrent` at a
   time. The TSA key can only sign timestamps: its certificate's only extended key usage is
   `timeStamping`, marked critical.
+- **OCSP responder:** `/ocsp` is public, like the CRL. Requests are at most 4 KiB and 10
+  certificates, must be strict DER, and are parsed before anything is looked up or signed (the
+  parser is fuzzed). Signing runs at most `ocsp.max_concurrent` at a time, and answers to
+  requests without a nonce are cached. The responder key can only sign OCSP answers (its only
+  extended key usage is `OCSPSigning`); its certificate is `ocsp-nocheck`, so keep it short-lived.
 - **Managed signing keys:** a key sealed in the database opens only with `master.key` and only
   under its own name (the name is the AES-GCM associated data). The certificate row is marked
   not exportable, and every download path (`key.pem`, PFX, the ZIP bundle, API and web) checks
@@ -64,6 +69,5 @@
   webhook URLs (which often hold a secret) are shown only as scheme and host in logs and the
   audit log.
 - **Not implemented yet:**
-  - OCSP (revocation is via CRL).
   - The tls-alpn-01 challenge.
   - Passkeys / WebAuthn (two-factor login is TOTP).

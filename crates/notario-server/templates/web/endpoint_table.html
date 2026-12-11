@@ -8,6 +8,7 @@
       <div class="small muted">{{ e.source }}{% if e.muted %} · muted{% endif %}</div></td>
     <td><span class="badge {{ e.badge_class() }}">{{ e.status_label() }}</span>
       {% if e.chain_complete == Some(false) %}<span class="badge expiring" title="The server sends the leaf without the intermediate. Use fullchain.pem.">no chain</span>{% endif %}
+      {% if e.ocsp_stapled == Some(true) %}<span class="badge valid" title="The server staples an OCSP response, so clients needn't ask the responder.">OCSP stapled</span>{% endif %}
       {% if let Some(d) = e.detail %}<div class="small muted">{{ d }}</div>{% endif %}</td>
     <td class="small">{% if let Some(serial) = e.observed_serial %}{% if e.is_ours() %}<a class="mono" href="/certs/{{ serial }}">{{ serial }}</a>{% else %}<span class="mono">{{ serial }}</span>{% endif %}
       {% if let Some(subj) = e.observed_subject %}<div class="muted">{{ subj }}</div>{% endif %}

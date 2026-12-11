@@ -22,6 +22,10 @@
 | `keys.tsa.backend` | `file` | `file` (sealed `tsa.key`) or `pkcs11`, same fields. Written by `tsa init`. See [Timestamp authority](timestamping.md) |
 | `tsa.policy_oid` | `1.3.6.1.4.1.32473.1` | Policy OID in every timestamp (the default is an example OID: set your own). Requests naming another policy are refused |
 | `tsa.max_concurrent` | 8 | Timestamp requests signed at the same time (1 to 256); more wait |
+| `keys.ocsp.backend` | `file` | `file` (sealed `ocsp.key`) or `pkcs11`, same fields. Written by `ocsp init`. See [Revocation](revocation.md) |
+| `ocsp.validity_hours` | 4 | How long an OCSP answer is valid (1 to 168): the longest a revocation goes unseen by clients that cached one |
+| `ocsp.max_concurrent` | 8 | OCSP answers signed at the same time (1 to 256); more wait |
+| `ocsp.aia` | `true` | Name the responder in the AIA of new certificates once `ocsp init` has run |
 | `metrics.enabled` / `listen` / `bearer_token_file` | `false` / `127.0.0.1:9469` / none | Prometheus metrics on a separate listener. See [Monitoring](monitoring.md) |
 | `proxy.https_proxy_protocol` | `false` | Require a PROXY protocol v1 header on HTTPS (TLS-passthrough proxy such as nginx `stream` with `proxy_protocol on`), so logs show the real client IP |
 | `proxy.trusted` | `127.0.0.0/8, ::1` | Proxies allowed to send PROXY headers and whose `X-Real-IP`/`X-Forwarded-For` are used. Behind Docker port publishing add the bridge range, e.g. `172.16.0.0/12` |
@@ -58,5 +62,6 @@
 | `tls-client` | P-256 | 365 / 825 | clientAuth |
 | `code-signing` | RSA-3072 | 730 / 1095 | codeSigning |
 | `timestamping` | RSA-3072 | 1825 / 1825 | timeStamping only, critical. Only `notario-server tsa init` issues it (see [Timestamp authority](timestamping.md)) |
+| `ocsp-signing` | P-256 | 365 / 730 | OCSPSigning, ocsp-nocheck, no OCSP URL. Only `notario-server ocsp init` issues it (see [Revocation](revocation.md)) |
 
 825 days is Apple's limit for TLS certificates that chain to a user-installed root.

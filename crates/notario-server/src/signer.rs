@@ -99,7 +99,7 @@ impl AppState {
     /// Issue a leaf off the async workers: a signature on a token can take a while.
     async fn sign_leaf(&self, req: LeafRequest, spki: Vec<u8>) -> ServiceResult<notario_core::Issued> {
         let st = self.clone();
-        let urls = self.cfg.ca_urls();
+        let urls = self.ca_urls();
         Ok(tokio::task::spawn_blocking(move || timed("leaf", || st.ca.issue_leaf(&req, &spki, &urls)))
             .await
             .context("signing task")??)
@@ -174,11 +174,16 @@ impl AppState {
             .ok_or_else(|| ServiceError::Internal(anyhow::anyhow!("certificate vanished after insert")))
     }
 
-    /// Record the timestamp authority's certificate (made by `tsa init`) in the inventory, so
-    /// it shows on the certificates page, can be revoked, and gets expiry notifications.
-    pub async fn record_tsa_cert(&self, issued: &notario_core::Issued) -> ServiceResult<CertRow> {
+    /// Record the certificate of the timestamp authority or OCSP responder (made by `tsa init`
+    /// or `ocsp init`) in the inventory, so it shows on the certificates page, can be revoked,
+    /// and gets expiry notifications.
+    pub async fn record_delegate_cert(
+        &self,
+        issued: &notario_core::Issued,
+        profile: Profile,
+    ) -> ServiceResult<CertRow> {
         let origin = Origin { source: "cli", requested_by: "cli", acme_account_id: None, ip: None, policy: None };
-        self.store(issued, Profile::Timestamping, None, &origin, None, true).await
+        self.store(issued, profile, None, &origin, None, true).await
     }
 
     /// Generate a key pair on the server and issue a certificate for it.
@@ -317,6 +322,7 @@ impl AppState {
             detail["compromised_at"] = json!(db::fmt_ts(t));
         }
         audit::record(&self.db, actor, "cert.revoke", Some(&row.serial), Outcome::Ok, detail).await;
+        self.ocsp_cache.clear();
         self.refresh_crl().await?;
         Ok(())
     }

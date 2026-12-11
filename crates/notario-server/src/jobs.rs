@@ -67,6 +67,16 @@ pub fn spawn(state: AppState) {
                         );
                     }
                 }
+                if let Some(r) = &state.ocsp
+                    && let Ok(info) = notario_core::inspect::parse_der(r.cert_der())
+                {
+                    let days = (info.not_after - time::OffsetDateTime::now_utc()).whole_days();
+                    if days < 30 {
+                        tracing::warn!(
+                            "the OCSP responder certificate expires in {days} days: rotate it with `notario-server ocsp init --replace` and restart"
+                        );
+                    }
+                }
                 if int_days < 180 {
                     tracing::warn!(
                         "the intermediate CA expires in {int_days} days: create a new one with `notario-server init` on a new data dir and the offline root"

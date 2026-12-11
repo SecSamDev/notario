@@ -293,6 +293,8 @@ async fn ca_info(State(s): State<AppState>, _c: ApiCaller) -> ServiceResult<Json
             "acme_directory": format!("{}/acme/directory", s.cfg.https_base()),
             // Plain HTTP: signtool refuses https:// timestamp URLs.
             "tsa": s.tsa.as_ref().map(|_| format!("{}/tsa", s.cfg.http_base())),
+            // Plain HTTP too: OCSP clients fetch it while checking a TLS chain.
+            "ocsp": s.ocsp.as_ref().map(|_| format!("{}/ocsp", s.cfg.http_base())),
         },
     })))
 }
@@ -661,6 +663,7 @@ async fn endpoints(
                     "tls_version": e.tls_version,
                     "kx_group": e.kx_group,
                     "post_quantum": e.kx_group.as_ref().map(|_| e.is_post_quantum()),
+                    "ocsp_stapled": e.ocsp_stapled,
                     "serial": e.observed_serial,
                     "subject": e.observed_subject,
                     "issuer": e.observed_issuer,

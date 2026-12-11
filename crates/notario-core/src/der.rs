@@ -39,16 +39,24 @@ pub fn oid(arcs: &[u64]) -> Vec<u8> {
     tlv(0x06, &body)
 }
 
-/// Authority Information Access extension value with caIssuers (and optional OCSP) URIs.
-pub fn authority_info_access(ca_issuers: &[String]) -> Vec<u8> {
+/// Authority Information Access extension value with OCSP and caIssuers URIs.
+pub fn authority_info_access(ca_issuers: &[String], ocsp: &[String]) -> Vec<u8> {
     const CA_ISSUERS: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 2];
-    let descs: Vec<Vec<u8>> = ca_issuers.iter().map(|u| seq(&[oid(CA_ISSUERS), tlv(0x86, u.as_bytes())])).collect();
+    const OCSP: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 1];
+    let descs: Vec<Vec<u8>> = ocsp
+        .iter()
+        .map(|u| seq(&[oid(OCSP), tlv(0x86, u.as_bytes())]))
+        .chain(ca_issuers.iter().map(|u| seq(&[oid(CA_ISSUERS), tlv(0x86, u.as_bytes())])))
+        .collect();
     seq(&descs)
 }
 
 pub const OID_AIA: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
 /// extKeyUsage (RFC 5280, section 4.2.1.12).
 pub const OID_EKU: &[u64] = &[2, 5, 29, 37];
+/// id-pkix-ocsp-nocheck (RFC 6960, section 4.2.2.2.1): clients don't check the responder's
+/// own certificate for revocation.
+pub const OID_OCSP_NOCHECK: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 48, 1, 5];
 /// id-kp-timeStamping.
 pub const OID_TIME_STAMPING: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 3, 8];
 

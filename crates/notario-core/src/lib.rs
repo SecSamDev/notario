@@ -17,6 +17,7 @@ pub mod export;
 pub mod inspect;
 pub mod keys;
 pub mod names;
+pub mod ocsp;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
 pub mod profiles;

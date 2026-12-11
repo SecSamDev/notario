@@ -63,6 +63,25 @@ pub struct CaUrls {
     pub issuer_cert_url: Option<String>,
     /// Where the CRL can be downloaded (CRL distribution point).
     pub crl_url: Option<String>,
+    /// The OCSP responder (AIA id-ad-ocsp), when this server runs one.
+    pub ocsp_url: Option<String>,
+}
+
+impl CaUrls {
+    /// The CRL distribution point and AIA extensions for these URLs. `with_ocsp` is false for
+    /// the OCSP responder's own certificate, which clients don't check.
+    fn apply(&self, params: &mut CertificateParams, with_ocsp: bool) {
+        if let Some(crl) = &self.crl_url {
+            params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
+        }
+        let issuers: Vec<String> = self.issuer_cert_url.iter().cloned().collect();
+        let ocsp: Vec<String> = if with_ocsp { self.ocsp_url.iter().cloned().collect() } else { vec![] };
+        if !issuers.is_empty() || !ocsp.is_empty() {
+            params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(der::OID_AIA, der::authority_info_access(&issuers, &ocsp)));
+        }
+    }
 }
 
 /// A request for a leaf certificate.
@@ -248,6 +267,11 @@ impl CertificateAuthority {
         if profile == Profile::Timestamping {
             return Err(Error::Policy("timestamping certificates are issued only by `notario-server tsa init`".into()));
         }
+        if profile == Profile::OcspSigning {
+            return Err(Error::Policy(
+                "OCSP signing certificates are issued only by `notario-server ocsp init`".into(),
+            ));
+        }
         if req.days == 0 || req.days > profile.max_days() {
             return Err(Error::Policy(format!(
                 "validity must be between 1 and {} days for {profile}",
@@ -305,17 +329,9 @@ impl CertificateAuthority {
             Profile::CodeSigning => {
                 params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
             }
-            Profile::Timestamping => unreachable!("refused above"),
+            Profile::Timestamping | Profile::OcspSigning => unreachable!("refused above"),
         }
-        if let Some(crl) = &urls.crl_url {
-            params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
-        }
-        if let Some(aia) = &urls.issuer_cert_url {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                der::OID_AIA,
-                der::authority_info_access(std::slice::from_ref(aia)),
-            ));
-        }
+        urls.apply(&mut params, true);
         validity(&mut params, self.clamp_days(req.days));
         let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
         let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
@@ -345,15 +361,36 @@ impl CertificateAuthority {
         let mut eku = CustomExtension::from_oid_content(der::OID_EKU, der::seq(&[der::oid(der::OID_TIME_STAMPING)]));
         eku.set_criticality(true);
         params.custom_extensions.push(eku);
-        if let Some(crl) = &urls.crl_url {
-            params.crl_distribution_points = vec![CrlDistributionPoint { uris: vec![crl.clone()] }];
+        urls.apply(&mut params, true);
+        validity(&mut params, self.clamp_days(days));
+        let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
+        let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;
+        Issued::from_cert(cert)
+    }
+
+    /// Issue the OCSP responder's delegated certificate (RFC 6960, section 4.2.2.2):
+    /// digitalSignature, the EKU OCSPSigning and id-pkix-ocsp-nocheck. It carries no OCSP URL:
+    /// with nocheck, clients never ask about it.
+    pub fn issue_ocsp_signing(&self, subject: &Subject, spki_der: &[u8], days: u32, urls: &CaUrls) -> Result<Issued> {
+        let profile = Profile::OcspSigning;
+        if days == 0 || days > profile.max_days() {
+            return Err(Error::Policy(format!(
+                "validity must be between 1 and {} days for {profile}",
+                profile.max_days()
+            )));
         }
-        if let Some(aia) = &urls.issuer_cert_url {
-            params.custom_extensions.push(CustomExtension::from_oid_content(
-                der::OID_AIA,
-                der::authority_info_access(std::slice::from_ref(aia)),
-            ));
+        if subject.common_name.trim().is_empty() {
+            return Err(Error::Policy("common name is required".into()));
         }
+        let mut params = CertificateParams::default();
+        params.distinguished_name = subject.to_dn();
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.use_authority_key_identifier_extension = true;
+        params.serial_number = Some(random_serial());
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
+        params.custom_extensions.push(CustomExtension::from_oid_content(der::OID_OCSP_NOCHECK, vec![0x05, 0x00]));
+        urls.apply(&mut params, false);
         validity(&mut params, self.clamp_days(days));
         let pk = SubjectPublicKeyInfo::from_der(spki_der)?;
         let cert = self.signed(params.signed_by(&pk, &self.issuer()?))?;

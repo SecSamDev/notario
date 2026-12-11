@@ -16,6 +16,10 @@ server {
 }
 ```
 
+If the CA runs an OCSP responder (`/api/v1/ca` lists `urls.ocsp`), staple its answer so clients
+needn't ask it: add `ssl_stapling on; ssl_stapling_verify on;`, a `resolver`, and
+`ssl_trusted_certificate` pointing at the root and intermediate.
+
 ## Apache httpd
 
 ```apache

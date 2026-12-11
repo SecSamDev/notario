@@ -111,7 +111,8 @@ endpoints added in the web UI, every few hours. `status` is:
 
 `chain_complete: false` means the server sends the leaf without the intermediate: configure it
 with `fullchain.pem`. `tls_version` and `kx_group` are what the last successful scan negotiated;
-`post_quantum` is true for a hybrid ML-KEM group such as `X25519MLKEM768` (null before a scan). `needs_attention` is true for anything other than a clean `ok` (unless the
+`post_quantum` is true for a hybrid ML-KEM group such as `X25519MLKEM768` (null before a scan).
+`ocsp_stapled` says whether the server stapled an OCSP response. `needs_attention` is true for anything other than a clean `ok` (unless the
 endpoint is muted).
 
 ### Audit events

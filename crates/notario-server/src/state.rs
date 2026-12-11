@@ -24,6 +24,13 @@ pub struct Inner {
     pub tsa: Option<notario_core::tsa::Tsa>,
     /// Timestamps signed at once (`tsa.max_concurrent`).
     pub tsa_slots: tokio::sync::Semaphore,
+    /// The OCSP responder (`None` until `ocsp init` has created it).
+    pub ocsp: Option<notario_core::ocsp::Responder>,
+    /// OCSP responses signed at once (`ocsp.max_concurrent`).
+    pub ocsp_slots: tokio::sync::Semaphore,
+    /// Signed OCSP responses to requests without a nonce, by request body. Cleared on every
+    /// revocation.
+    pub ocsp_cache: crate::ocsp::Cache,
     /// Code signatures made at once (`codesign::MAX_CONCURRENT`).
     pub sign_slots: tokio::sync::Semaphore,
     /// Serialises CRL generation.
@@ -56,6 +63,16 @@ impl Deref for AppState {
 }
 
 impl Inner {
+    /// The URLs written into new certificates: CRL, issuer and, once the responder is set up
+    /// and `[ocsp] aia` is on, OCSP.
+    pub fn ca_urls(&self) -> notario_core::CaUrls {
+        let mut urls = self.cfg.ca_urls();
+        if self.ocsp.is_some() && self.cfg.ocsp.aia {
+            urls.ocsp_url = Some(format!("{}/ocsp", self.cfg.http_base()));
+        }
+        urls
+    }
+
     pub fn intermediate_pem(&self) -> &str {
         self.ca.cert_pem()
     }

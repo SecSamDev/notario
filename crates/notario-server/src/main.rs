@@ -16,6 +16,7 @@ mod jobs;
 mod keystore;
 mod metrics;
 mod notify;
+mod ocsp;
 mod oidc;
 mod paths;
 mod public;
@@ -32,7 +33,7 @@ mod web;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::Config;
-use keystore::SshCaKind;
+use keystore::{Delegate, SshCaKind};
 use notario_core::{CertificateAuthority, KeyAlgorithm, Subject, inspect, keys};
 use paths::{DataDir, write_private};
 use state::{AppState, Inner};
@@ -182,6 +183,78 @@ struct TsaInitArgs {
     replace: bool,
 }
 
+#[derive(clap::Args)]
+struct OcspInitArgs {
+    /// Key type: ecdsa-p256 (default: small, fast responses; the intermediate is ECDSA, so
+    /// every client that trusts it handles ECDSA), ecdsa-p384, rsa3072, rsa4096.
+    #[arg(long, default_value = "ecdsa-p256")]
+    key_type: KeyAlgorithm,
+    /// Common name of the responder certificate.
+    #[arg(long, default_value = "OCSP Responder")]
+    name: String,
+    /// Certificate validity in days (at most 2 years, and never past the intermediate). Clients
+    /// never check this certificate for revocation (id-pkix-ocsp-nocheck), so keep it short.
+    #[arg(long, default_value_t = 365)]
+    days: u32,
+    /// Keep the key in a file sealed with master.key, even when the intermediate is on a token.
+    #[arg(long, conflicts_with = "pkcs11_module")]
+    file: bool,
+    /// Generate the key on this PKCS#11 module's token. Default: the intermediate's token when
+    /// it is on one, otherwise a file.
+    #[arg(long, requires = "pkcs11_token")]
+    pkcs11_module: Option<PathBuf>,
+    /// Label of the PKCS#11 token.
+    #[arg(long)]
+    pkcs11_token: Option<String>,
+    /// File with the token PIN, written to config.toml.
+    #[arg(long)]
+    pkcs11_pin_file: Option<PathBuf>,
+    /// Label of the key pair on the token. Default: `notario-ocsp-<date>`, so a replacement
+    /// never collides with the key it replaces.
+    #[arg(long)]
+    key_label: Option<String>,
+    /// Replace an existing responder: a new key and certificate. The old files are kept as
+    /// `ocsp.key.old-<serial>` and `ocsp.crt.old-<serial>`; responses the old key signed expire
+    /// within `[ocsp] validity_hours`.
+    #[arg(long)]
+    replace: bool,
+}
+
+/// What `tsa init` and `ocsp init` share.
+struct DelegateInit {
+    key_type: KeyAlgorithm,
+    name: String,
+    days: u32,
+    file: bool,
+    pkcs11_module: Option<PathBuf>,
+    pkcs11_token: Option<String>,
+    pkcs11_pin_file: Option<PathBuf>,
+    key_label: Option<String>,
+    replace: bool,
+}
+
+macro_rules! delegate_init_from {
+    ($t:ty) => {
+        impl From<$t> for DelegateInit {
+            fn from(a: $t) -> Self {
+                DelegateInit {
+                    key_type: a.key_type,
+                    name: a.name,
+                    days: a.days,
+                    file: a.file,
+                    pkcs11_module: a.pkcs11_module,
+                    pkcs11_token: a.pkcs11_token,
+                    pkcs11_pin_file: a.pkcs11_pin_file,
+                    key_label: a.key_label,
+                    replace: a.replace,
+                }
+            }
+        }
+    };
+}
+delegate_init_from!(TsaInitArgs);
+delegate_init_from!(OcspInitArgs);
+
 #[derive(Subcommand)]
 enum SigningKeyCmd {
     /// Generate a managed code-signing key and issue its certificate. The key never leaves the
@@ -255,6 +328,14 @@ enum TsaCmd {
     /// Create the timestamp authority: a key (file or PKCS#11) and a certificate from the
     /// intermediate with the critical timeStamping EKU. Restart the server after.
     Init(TsaInitArgs),
+}
+
+#[derive(Subcommand)]
+enum OcspCmd {
+    /// Create the OCSP responder: a key (file or PKCS#11) and a delegated certificate from the
+    /// intermediate (EKU OCSPSigning, id-pkix-ocsp-nocheck). Restart the server after; new
+    /// certificates then name it in their AIA.
+    Init(OcspInitArgs),
 }
 
 #[derive(Subcommand)]
@@ -342,6 +423,11 @@ enum Cmd {
     Tsa {
         #[command(subcommand)]
         cmd: TsaCmd,
+    },
+    /// The OCSP responder (/ocsp).
+    Ocsp {
+        #[command(subcommand)]
+        cmd: OcspCmd,
     },
     /// Managed code-signing keys: generated and kept on the server, never downloadable.
     SigningKey {
@@ -628,7 +714,8 @@ fn main() -> Result<()> {
         Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
         Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
         Cmd::Ssh { cmd: SshCmd::Init(a) } => rt.block_on(ssh_init(&data, a)),
-        Cmd::Tsa { cmd: TsaCmd::Init(a) } => rt.block_on(tsa_init(&data, a)),
+        Cmd::Tsa { cmd: TsaCmd::Init(a) } => rt.block_on(delegate_init(&data, Delegate::Tsa, a.into())),
+        Cmd::Ocsp { cmd: OcspCmd::Init(a) } => rt.block_on(delegate_init(&data, Delegate::Ocsp, a.into())),
         Cmd::SigningKey { cmd } => rt.block_on(signing_key(&data, cmd)),
     }
 }
@@ -986,17 +1073,17 @@ async fn signing_key(data: &DataDir, cmd: SigningKeyCmd) -> Result<()> {
     Ok(())
 }
 
-async fn tsa_init(data: &DataDir, a: TsaInitArgs) -> Result<()> {
+/// `tsa init` and `ocsp init`: a key (file or token) and a certificate from the intermediate.
+async fn delegate_init(data: &DataDir, role: Delegate, a: DelegateInit) -> Result<()> {
     let s = load_state(data).await?;
-    if let Some(old) = &s.tsa
-        && !a.replace
-    {
-        bail!(
-            "the timestamp authority is already set up; use --replace to make a new one\nTSA: {}",
-            keystore::describe_tsa(data, Some(old))
-        );
+    let (current, current_line) = match role {
+        Delegate::Tsa => (s.tsa.as_ref().map(|t| t.cert_der()), keystore::describe_tsa(data, s.tsa.as_ref())),
+        Delegate::Ocsp => (s.ocsp.as_ref().map(|r| r.cert_der()), keystore::describe_ocsp(data, s.ocsp.as_ref())),
+    };
+    if current.is_some() && !a.replace {
+        bail!("the {} is already set up; use --replace to make a new one\n{current_line}", role.what());
     }
-    let old_cfg = s.cfg.keys.tsa.clone();
+    let old_cfg = role.key_config(&s.cfg).clone();
     let mut new_cfg = if a.file {
         config::KeyConfig::default()
     } else if let Some(module) = a.pkcs11_module {
@@ -1016,9 +1103,9 @@ async fn tsa_init(data: &DataDir, a: TsaInitArgs) -> Result<()> {
     let (key, software) = if new_cfg.backend == config::KeyBackend::Pkcs11 {
         let today = time::OffsetDateTime::now_utc().date();
         new_cfg.key_label = Some(a.key_label.clone().unwrap_or_else(|| {
-            format!("notario-tsa-{}{:02}{:02}", today.year(), u8::from(today.month()), today.day())
+            format!("notario-{}-{}{:02}{:02}", role.name(), today.year(), u8::from(today.month()), today.day())
         }));
-        (keystore::generate_tsa_on_token(&new_cfg, a.key_type)?, None)
+        (keystore::generate_delegate_on_token(&new_cfg, role, a.key_type)?, None)
     } else {
         let kp = a.key_type.generate()?;
         let copy = keys::load_pkcs8_der(&kp.serialize_der())?;
@@ -1026,19 +1113,29 @@ async fn tsa_init(data: &DataDir, a: TsaInitArgs) -> Result<()> {
     };
     let subject =
         Subject { common_name: a.name.clone(), organization: s.ca.info().organization.clone(), ..Default::default() };
-    let issued = s.ca.issue_timestamping(
-        &subject,
-        &notario_core::PublicKeyData::subject_public_key_info(&key),
-        a.days,
-        &s.cfg.ca_urls(),
-    )?;
-    let tsa = notario_core::tsa::Tsa::new(key, &issued.der, &[s.ca.cert_der().to_vec()], &s.cfg.tsa.policy_oid)
-        .context("checking the new TSA certificate")?;
+    let spki = notario_core::PublicKeyData::subject_public_key_info(&key);
+    let urls = s.ca_urls();
+    let (issued, backend, extra) = match role {
+        Delegate::Tsa => {
+            let issued = s.ca.issue_timestamping(&subject, &spki, a.days, &urls)?;
+            let tsa = notario_core::tsa::Tsa::new(key, &issued.der, &[s.ca.cert_der().to_vec()], &s.cfg.tsa.policy_oid)
+                .context("checking the new TSA certificate")?;
+            let line = keystore::describe_tsa(data, Some(&tsa));
+            (issued, tsa.key().backend(), (serde_json::json!({ "policy": tsa.policy() }), line))
+        }
+        Delegate::Ocsp => {
+            let issued = s.ca.issue_ocsp_signing(&subject, &spki, a.days, &urls)?;
+            let r = notario_core::ocsp::Responder::new(key, &issued.der, s.ca.cert_der())
+                .context("checking the new OCSP responder certificate")?;
+            let line = keystore::describe_ocsp(data, Some(&r));
+            (issued, r.key().backend(), (serde_json::json!({}), line))
+        }
+    };
 
     let mut replaced = None;
-    if let Some(old) = &s.tsa {
-        let serial = inspect::parse_der(old.cert_der())?.serial;
-        for p in [data.tsa_cert(), data.tsa_key()] {
+    if let Some(old) = current {
+        let serial = inspect::parse_der(old)?.serial;
+        for p in [role.cert_path(data), role.key_path(data)] {
             if p.exists() {
                 let to =
                     p.with_file_name(format!("{}.old-{serial}", p.file_name().unwrap_or_default().to_string_lossy()));
@@ -1048,32 +1145,41 @@ async fn tsa_init(data: &DataDir, a: TsaInitArgs) -> Result<()> {
         replaced = Some(serial);
     }
     if let Some(kp) = &software {
-        keystore::write_sealed_tsa_key(data, &s.vault, kp)?;
+        keystore::write_sealed_delegate_key(data, &s.vault, role, kp)?;
     }
     if new_cfg != old_cfg {
-        Config::set_key_configs(&data.config(), &[("tsa", &new_cfg)])?;
+        Config::set_key_configs(&data.config(), &[(role.name(), &new_cfg)])?;
     }
-    std::fs::write(data.tsa_cert(), &issued.pem)?;
-    s.record_tsa_cert(&issued).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-    cli_audit(
-        &s.db,
-        "tsa.create",
-        &issued.info.serial,
-        serde_json::json!({
-            "subject": issued.info.subject,
-            "backend": tsa.key().backend(),
-            "key_type": a.key_type.as_str(),
-            "policy": tsa.policy(),
-            "replaced": replaced,
-        }),
-    )
-    .await;
+    std::fs::write(role.cert_path(data), &issued.pem)?;
+    let profile = match role {
+        Delegate::Tsa => notario_core::Profile::Timestamping,
+        Delegate::Ocsp => notario_core::Profile::OcspSigning,
+    };
+    s.record_delegate_cert(&issued, profile).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut detail = serde_json::json!({
+        "subject": issued.info.subject,
+        "backend": backend,
+        "key_type": a.key_type.as_str(),
+        "replaced": replaced,
+    });
+    if let (Some(d), Some(more)) = (detail.as_object_mut(), extra.0.as_object()) {
+        d.extend(more.clone());
+    }
+    cli_audit(&s.db, &format!("{}.create", role.name()), &issued.info.serial, detail).await;
     if let Some(old) = &replaced {
-        println!("Replaced the TSA certificate {old} (its files are kept as *.old-{old}; it is not revoked).");
+        println!(
+            "Replaced the {} certificate {old} (its files are kept as *.old-{old}; it is not revoked).",
+            role.label()
+        );
     }
+    let path = match role {
+        Delegate::Tsa => "tsa",
+        Delegate::Ocsp => "ocsp",
+    };
     println!(
-        "TSA:            {}\nURL:            {}/tsa (also over HTTPS)\nRestart the server to start answering.",
-        keystore::describe_tsa(data, Some(&tsa)),
+        "{:<16}{}\nURL:            {}/{path} (also over HTTPS)\nRestart the server to start answering.",
+        format!("{}:", role.name().to_uppercase()),
+        extra.1,
         s.cfg.http_base()
     );
     Ok(())
@@ -1122,6 +1228,8 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
     let ssh = keystore::load_ssh_cas(data, &cfg, &vault)?;
     let tsa = keystore::load_tsa(data, &cfg, &vault, ca.cert_der())?;
     let tsa_slots = tokio::sync::Semaphore::new(cfg.tsa.max_concurrent as usize);
+    let ocsp = keystore::load_ocsp(data, &cfg, &vault, ca.cert_der())?;
+    let ocsp_slots = tokio::sync::Semaphore::new(cfg.ocsp.max_concurrent as usize);
     let db = db::open(&data.db()).await?;
     let acme = acme::AcmeState::new(&cfg.acme)?;
     let oidc =
@@ -1138,6 +1246,9 @@ async fn load_state(data: &DataDir) -> Result<AppState> {
         tsa_slots,
         sign_slots: tokio::sync::Semaphore::new(codesign::MAX_CONCURRENT),
         tsa,
+        ocsp,
+        ocsp_slots,
+        ocsp_cache: Default::default(),
         crl_lock: tokio::sync::Mutex::new(()),
         krl_lock: tokio::sync::Mutex::new(()),
         scan_lock: tokio::sync::Mutex::new(()),
@@ -1173,6 +1284,7 @@ async fn status(data: &DataDir) -> Result<()> {
         println!("SSH {} CA:    {}", kind.as_str(), keystore::describe_ssh(kind, s.ssh.get(kind)));
     }
     println!("TSA:            {}", keystore::describe_tsa(&s.data, s.tsa.as_ref()));
+    println!("OCSP:           {}", keystore::describe_ocsp(&s.data, s.ocsp.as_ref()));
     println!(
         "Certificates:   {} active, {} expiring within 30 days, {} expired, {} revoked",
         st.active, st.expiring, st.expired, st.revoked
@@ -1503,6 +1615,8 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
         data.ssh_host_ca_key(),
         data.tsa_key(),
         data.tsa_cert(),
+        data.ocsp_key(),
+        data.ocsp_cert(),
     ] {
         if p.exists() {
             tar.append_path_with_name(&p, p.file_name().unwrap())?;
@@ -1526,6 +1640,7 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
                 ("the SSH user CA key", &c.keys.ssh_user),
                 ("the SSH host CA key", &c.keys.ssh_host),
                 ("the timestamp authority key", &c.keys.tsa),
+                ("the OCSP responder key", &c.keys.ocsp),
             ]
             .into_iter()
             .filter(|(_, k)| on_token(k))
@@ -1541,7 +1656,7 @@ async fn backup(data: &DataDir, out: &std::path::Path) -> Result<()> {
     if !token_keys.is_empty() {
         println!(
             "On a PKCS#11 token and NOT in the backup: {}.\n\
-             Losing the token means a new intermediate (signed by the offline root), new SSH CAs and a new TSA.",
+             Losing the token means a new intermediate (signed by the offline root), new SSH CAs, a new TSA and OCSP responder.",
             token_keys.join(", ")
         );
     }

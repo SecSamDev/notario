@@ -15,6 +15,8 @@ cover installing and running Notario.
   on a PKCS#11 token), with certificates whose key can't be downloaded.
 - [Timestamp authority](timestamping.md): RFC 3161 timestamps at `/tsa` for code signing and
   `openssl ts`, setting it up and rotating it.
+- [Revocation](revocation.md): the CRL and the OCSP responder at `/ocsp`, which clients check
+  which, and OCSP stapling.
 
 ## Running it
 

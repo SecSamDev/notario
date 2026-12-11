@@ -67,6 +67,8 @@ pub struct Classification {
     /// Negotiated TLS version and key-exchange group (None when the handshake failed).
     pub tls_version: Option<String>,
     pub kx_group: Option<String>,
+    /// Whether the server stapled an OCSP response (None when the handshake failed).
+    pub ocsp_stapled: Option<bool>,
 }
 
 impl Classification {
@@ -82,6 +84,7 @@ impl Classification {
             chain_complete: None,
             tls_version: None,
             kx_group: None,
+            ocsp_stapled: None,
         }
     }
 }
@@ -131,6 +134,7 @@ pub fn classify(
         chain_complete: None,
         tls_version: None,
         kx_group: None,
+        ocsp_stapled: None,
     };
     if inspect::verify_signed_by(leaf, ca_der).is_err() {
         c.status = Status::Foreign;
@@ -174,8 +178,12 @@ pub fn classify(
 
 /// Accepts any certificate: the scanner reports what it sees, it never trusts it.
 /// Handshake signatures are still checked, so the server must hold the certificate's key.
+/// It notes whether the server stapled an OCSP response: rustls shows it only here.
 #[derive(Debug)]
-struct ObserveOnly(Arc<rustls::crypto::CryptoProvider>);
+struct ObserveOnly {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    stapled: std::sync::atomic::AtomicBool,
+}
 
 impl ServerCertVerifier for ObserveOnly {
     fn verify_server_cert(
@@ -183,9 +191,10 @@ impl ServerCertVerifier for ObserveOnly {
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        self.stapled.store(!ocsp_response.is_empty(), std::sync::atomic::Ordering::Relaxed);
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -194,7 +203,7 @@ impl ServerCertVerifier for ObserveOnly {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
     fn verify_tls13_signature(
         &self,
@@ -202,26 +211,25 @@ impl ServerCertVerifier for ObserveOnly {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
-fn connector() -> tokio_rustls::TlsConnector {
-    static C: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    C.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .expect("aws-lc-rs supports the default protocol versions")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ObserveOnly(provider)))
-            .with_no_client_auth();
-        tokio_rustls::TlsConnector::from(Arc::new(cfg))
-    })
-    .clone()
+/// A connector for one probe, with its own verifier so the stapling flag is that probe's.
+fn connector() -> (tokio_rustls::TlsConnector, Arc<ObserveOnly>) {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    let provider = PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())).clone();
+    let verifier = Arc::new(ObserveOnly { provider: provider.clone(), stapled: Default::default() });
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    (tokio_rustls::TlsConnector::from(Arc::new(cfg)), verifier)
 }
 
 /// What a successful handshake showed.
@@ -233,6 +241,8 @@ pub struct Probed {
     pub tls_version: Option<String>,
     /// The key-exchange group, e.g. "X25519MLKEM768" (hybrid post-quantum) or "X25519".
     pub kx_group: Option<String>,
+    /// The server stapled an OCSP response.
+    pub ocsp_stapled: bool,
 }
 
 /// Is this key-exchange group post-quantum (ML-KEM, alone or in a hybrid)?
@@ -275,7 +285,8 @@ pub async fn probe(host: &str, port: u16, sni: &str, timeout: Duration) -> Resul
     let name = if sni.is_empty() { host_ip } else { sni };
     let server_name =
         ServerName::try_from(name.to_string()).map_err(|_| format!("'{name}' is not a valid TLS server name"))?;
-    let tls = tokio::time::timeout(timeout, connector().connect(server_name, stream))
+    let (connector, verifier) = connector();
+    let tls = tokio::time::timeout(timeout, connector.connect(server_name, stream))
         .await
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
@@ -285,6 +296,7 @@ pub async fn probe(host: &str, port: u16, sni: &str, timeout: Duration) -> Resul
         chain: certs.iter().map(|c| c.as_ref().to_vec()).collect(),
         tls_version: conn.protocol_version().map(version_name),
         kx_group: conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name())),
+        ocsp_stapled: verifier.stapled.load(std::sync::atomic::Ordering::Relaxed),
     })
 }
 
@@ -308,6 +320,7 @@ pub struct Endpoint {
     pub chain_complete: Option<bool>,
     pub tls_version: Option<String>,
     pub kx_group: Option<String>,
+    pub ocsp_stapled: Option<bool>,
     pub last_scan_at: Option<i64>,
     pub last_change_at: Option<i64>,
     pub created_at: i64,
@@ -353,8 +366,8 @@ impl Endpoint {
 }
 
 const COLS: &str = "id, host, port, sni, source, muted, status, detail, observed_sha256, observed_serial, \
-    observed_subject, observed_issuer, observed_not_after, chain_complete, tls_version, kx_group, last_scan_at, \
-    last_change_at, created_at";
+    observed_subject, observed_issuer, observed_not_after, chain_complete, tls_version, kx_group, ocsp_stapled, \
+    last_scan_at, last_change_at, created_at";
 
 pub async fn list(db: &Db) -> Result<Vec<Endpoint>> {
     Ok(sqlx::query_as::<_, Endpoint>(sqlx::AssertSqlSafe(format!(
@@ -502,7 +515,7 @@ async fn successor(db: &Db, row: &CertRow) -> Result<Option<String>> {
 // ------------------------------------------------------------------ running scans
 
 async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Probed, String>) -> Classification {
-    let Probed { chain, tls_version, kx_group } = match result {
+    let Probed { chain, tls_version, kx_group, ocsp_stapled } = match result {
         Ok(p) => p,
         Err(msg) => return Classification::unreachable(msg),
     };
@@ -526,6 +539,7 @@ async fn evaluate(state: &AppState, e: &Endpoint, result: Result<Probed, String>
     let mut c = classify(&chain, &e.host, state.ca.cert_der(), row.as_ref(), next.as_deref(), now());
     c.tls_version = tls_version;
     c.kx_group = kx_group;
+    c.ocsp_stapled = Some(ocsp_stapled);
     c
 }
 
@@ -535,7 +549,7 @@ async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()>
     sqlx::query(
         "UPDATE endpoints SET status = ?, detail = ?, observed_sha256 = ?, observed_serial = ?, observed_subject = ?,
            observed_issuer = ?, observed_not_after = ?, chain_complete = ?, tls_version = ?, kx_group = ?,
-           last_scan_at = ?,
+           ocsp_stapled = ?, last_scan_at = ?,
            last_change_at = CASE WHEN ? THEN ? ELSE last_change_at END
          WHERE id = ?",
     )
@@ -549,6 +563,7 @@ async fn store(state: &AppState, e: &Endpoint, c: &Classification) -> Result<()>
     .bind(c.chain_complete)
     .bind(&c.tls_version)
     .bind(&c.kx_group)
+    .bind(c.ocsp_stapled)
     .bind(t)
     .bind(changed)
     .bind(t)
@@ -726,6 +741,11 @@ mod tests {
 
     /// A one-connection TLS server on localhost that offers only `groups`; returns its port.
     async fn tls_server(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> u16 {
+        tls_server_stapling(groups, vec![]).await
+    }
+
+    /// Like [`tls_server`], stapling `ocsp` (when not empty) to the handshake.
+    async fn tls_server_stapling(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>, ocsp: Vec<u8>) -> u16 {
         use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
         let ca = ca("Scanner Test CA");
         let key = KeyAlgorithm::EcdsaP256.generate().unwrap();
@@ -743,9 +763,10 @@ mod tests {
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(
+            .with_single_cert_with_ocsp(
                 vec![CertificateDer::from(der)],
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                ocsp,
             )
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
@@ -772,6 +793,18 @@ mod tests {
         let p = probe("127.0.0.1", classical, "localhost", Duration::from_secs(5)).await.unwrap();
         assert_eq!(p.kx_group.as_deref(), Some("secp256r1"));
         assert!(!is_post_quantum("secp256r1") && !is_post_quantum("X25519"));
+    }
+
+    #[tokio::test]
+    async fn probe_reports_ocsp_stapling() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let port = tls_server(vec![kx_group::X25519]).await;
+        let p = probe("127.0.0.1", port, "localhost", Duration::from_secs(5)).await.unwrap();
+        assert!(!p.ocsp_stapled);
+        // The scanner never parses the stapled bytes, so any non-empty response will do.
+        let port = tls_server_stapling(vec![kx_group::X25519], vec![0x30, 0x03, 0x0a, 0x01, 0x00]).await;
+        let p = probe("127.0.0.1", port, "localhost", Duration::from_secs(5)).await.unwrap();
+        assert!(p.ocsp_stapled);
     }
 
     #[tokio::test]

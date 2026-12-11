@@ -26,6 +26,7 @@ fn urls() -> CaUrls {
     CaUrls {
         issuer_cert_url: Some("http://ca.lan/ca/intermediate.crt".into()),
         crl_url: Some("http://ca.lan/crl/intermediate.crl".into()),
+        ocsp_url: None,
     }
 }
 

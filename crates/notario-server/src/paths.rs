@@ -46,6 +46,14 @@ impl DataDir {
     pub fn tsa_cert(&self) -> PathBuf {
         self.0.join("tsa.crt")
     }
+    /// OCSP responder key, sealed with `master.key` (when it is not on a token).
+    pub fn ocsp_key(&self) -> PathBuf {
+        self.0.join("ocsp.key")
+    }
+    /// OCSP responder certificate (PEM), issued by the intermediate.
+    pub fn ocsp_cert(&self) -> PathBuf {
+        self.0.join("ocsp.crt")
+    }
     pub fn tls_dir(&self) -> PathBuf {
         self.0.join("tls")
     }

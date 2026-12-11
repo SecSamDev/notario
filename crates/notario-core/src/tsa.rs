@@ -336,15 +336,29 @@ pub enum Outcome {
     Rejected(Refusal),
 }
 
-/// How the TSA key signs: the CMS digest and signature algorithms that go with it.
+/// How a TSA or OCSP key signs: the digest and signature algorithms that go with it.
 #[derive(Debug, Clone, Copy)]
-enum KeyAlg {
+pub(crate) enum KeyAlg {
     EcdsaP256,
     EcdsaP384,
     Rsa,
 }
 
 impl KeyAlg {
+    /// The algorithm for `key`, or `None` for a key type these services don't sign with.
+    pub(crate) fn of(key: &CaKey) -> Option<Self> {
+        let alg = key.algorithm();
+        if *alg == PKCS_ECDSA_P256_SHA256 {
+            Some(KeyAlg::EcdsaP256)
+        } else if *alg == PKCS_ECDSA_P384_SHA384 {
+            Some(KeyAlg::EcdsaP384)
+        } else if *alg == PKCS_RSA_SHA256 {
+            Some(KeyAlg::Rsa)
+        } else {
+            None
+        }
+    }
+
     fn digest_oid(self) -> ObjectIdentifier {
         match self {
             KeyAlg::EcdsaP256 | KeyAlg::Rsa => OID_SHA256,
@@ -359,7 +373,7 @@ impl KeyAlg {
         }
     }
 
-    fn signature_alg(self) -> AlgorithmIdentifierOwned {
+    pub(crate) fn signature_alg(self) -> AlgorithmIdentifierOwned {
         match self {
             KeyAlg::EcdsaP256 => AlgorithmIdentifierOwned { oid: OID_ECDSA_SHA256, parameters: None },
             KeyAlg::EcdsaP384 => AlgorithmIdentifierOwned { oid: OID_ECDSA_SHA384, parameters: None },
@@ -395,16 +409,7 @@ impl Tsa {
     /// `cert_der` must be a timestamping certificate for `key`; `chain` holds the certificates
     /// above it (the intermediate) to include in tokens. `policy` is a dotted OID.
     pub fn new(key: CaKey, cert_der: &[u8], chain: &[Vec<u8>], policy: &str) -> Result<Self> {
-        let alg = key.algorithm();
-        let alg = if *alg == PKCS_ECDSA_P256_SHA256 {
-            KeyAlg::EcdsaP256
-        } else if *alg == PKCS_ECDSA_P384_SHA384 {
-            KeyAlg::EcdsaP384
-        } else if *alg == PKCS_RSA_SHA256 {
-            KeyAlg::Rsa
-        } else {
-            return Err(Error::Key("the TSA key must be ECDSA P-256, P-384 or RSA".into()));
-        };
+        let alg = KeyAlg::of(&key).ok_or_else(|| Error::Key("the TSA key must be ECDSA P-256, P-384 or RSA".into()))?;
         let policy = ObjectIdentifier::new(policy)
             .map_err(|e| Error::Policy(format!("TSA policy '{policy}' is not an OID: {e}")))?;
         let cert = Certificate::from_der(cert_der).map_err(x509)?;
