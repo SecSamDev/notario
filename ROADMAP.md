@@ -156,7 +156,15 @@ Later candidates, not scheduled:
     - **Key:** the SHA-256 as plain lowercase hex (`external::key`, which also accepts the colon form); the first `source` is kept on later sightings. `upsert` reports "new" by checking before the insert (a timestamp comparison failed for two sightings within one second).
     - **Web:** `/external` and `/external/{sha256}`, linked from the Endpoints page instead of the nav (the nav already wraps at 1280 px).
     - **Notify:** a separate digest section and `external[]` in JSON webhooks; sent-once per threshold under kind `external`. `notify run` prints the external count only when there is one, so its existing output is unchanged.
-  - [ ] Slice 4: tamper-evident audit log.
+  - [x] Slice 4: tamper-evident audit log. Done 2026-12-11. Full e2e 406 checks green with Docker (section 22; SoftHSM skipped), under the shared heavy-gate lock. Changes from §4 below:
+    - **No process mutex:** every write is one `BEGIN IMMEDIATE` transaction (`audit_chain::insert`), which serialises the server and `notario-server` commands alike. Ids are explicit (`max(head, anchor) + 1`), so they never restart after retention empties the table.
+    - **Hash:** SHA-256 over the previous hex hash, `\n`, and the JSON array `[id, ts, actor, client_ip, action, target, outcome, detail]` with `detail` as stored text. Checkpoint timestamps are over SHA-256 of `notario-audit-checkpoint\n<id>\n<hash>`; `tsa::request_for_sha256` and `tsa::verify_response` in core.
+    - **Backfill:** at serve start and inside every write (a partial index on unhashed rows keeps that cheap), so binaries older than 0.8 writing to the same database don't break the chain.
+    - **Retention changed:** deletes the leading run of events older than the cutoff (by id), not every old `ts`; an old-dated event in the middle waits. In CHANGELOG under Changed.
+    - **Verify** reports a missing-id gap, an event that doesn't chain, a checkpoint whose event is gone or different, and a timestamp that doesn't verify against the current intermediate (so checkpoints from before an intermediate rotation show as problems). The result is kept in `audit_chain` for the Audit page (administrators) and `notario_audit_chain_ok`.
+    - **SIEM:** forwarded events carry `notario.hash`. Follow-up in the usiem repo: alert when hourly `audit.checkpoint` events stop, or a `notario.hash` changes for an `event.id`.
+    - **Found while testing:** not every byte of a timestamp token is signed (CMS `digestAlgorithms`, the carried intermediate), so the tamper test flips only signed parts.
+- [ ] **0.8.0 before release:** the upgrade test from the khorinis backup `notario-20261208-155030-0.7.0-signing` (the 0.7.0 TSA key and `myrtana` signing key must load; migrations 0017-0020 apply; the audit backfill completes and `audit verify` is intact); `certutil -verify -urlfetch` against the OCSP URL on the win11 VM; SoftHSM runs of e2e sections 10 (TSA/OCSP on a token); the screenshots for `/external` and the Audit page badge.
 
 Notes for later slices:
 

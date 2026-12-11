@@ -70,21 +70,20 @@ pub async fn record(db: &Db, actor: &Actor, action: &str, target: Option<&str>, 
         }
     }
     let detail = if detail.is_null() { None } else { Some(detail.to_string()) };
-    let r = sqlx::query(
-        "INSERT INTO audit_events (ts, actor, client_ip, action, target, outcome, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    let r = crate::audit_chain::insert(
+        db,
+        now(),
+        &actor.who,
+        ip.as_deref(),
+        action,
+        target,
+        outcome.as_str(),
+        detail.as_deref(),
     )
-    .bind(now())
-    .bind(&actor.who)
-    .bind(ip)
-    .bind(action)
-    .bind(target)
-    .bind(outcome.as_str())
-    .bind(detail)
-    .execute(db)
     .await;
     match r {
         Ok(_) => crate::forward::wake(),
-        Err(e) => tracing::error!("writing audit event {action} failed: {e}"),
+        Err(e) => tracing::error!("writing audit event {action} failed: {e:#}"),
     }
 }
 
@@ -98,6 +97,8 @@ pub struct Event {
     pub target: Option<String>,
     pub outcome: String,
     pub detail: Option<String>,
+    /// Its link in the hash chain (audit_chain.rs).
+    pub hash: Option<String>,
 }
 
 impl Event {
@@ -223,7 +224,7 @@ fn nonempty(s: &Option<String>) -> Option<&str> {
 
 pub async fn list(db: &Db, f: &Filter) -> anyhow::Result<Vec<Event>> {
     let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT id, ts, actor, client_ip, action, target, outcome, detail FROM audit_events WHERE 1=1",
+        "SELECT id, ts, actor, client_ip, action, target, outcome, detail, hash FROM audit_events WHERE 1=1",
     );
     if let Some(a) = nonempty(&f.action) {
         qb.push(" AND action LIKE ").push_bind(format!("{}%", like_escape(a))).push(" ESCAPE '\\'");
@@ -259,10 +260,10 @@ fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
-/// Delete events older than `days`. Returns the number of rows removed.
+/// Delete events older than `days`, keeping the hash chain verifiable (audit_chain.rs). Returns
+/// the number of rows removed.
 pub async fn purge(db: &Db, days: u32) -> anyhow::Result<u64> {
-    let cutoff = now() - i64::from(days) * 86400;
-    Ok(sqlx::query("DELETE FROM audit_events WHERE ts < ?").bind(cutoff).execute(db).await?.rows_affected())
+    crate::audit_chain::purge_before(db, now() - i64::from(days) * 86400).await
 }
 
 #[cfg(test)]
@@ -349,7 +350,14 @@ mod tests {
         let none = list(&db, &Filter { action: Some("cert_".into()), limit: 100, ..Default::default() }).await.unwrap();
         assert!(none.is_empty());
 
+        // Retention deletes from the front of the log (audit_chain.rs): an old event in the
+        // middle waits for the ones before it.
         sqlx::query("UPDATE audit_events SET ts = ts - 400 * 86400 WHERE action = 'auth.login'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(purge(&db, 365).await.unwrap(), 0);
+        sqlx::query("UPDATE audit_events SET ts = ts - 400 * 86400 WHERE id = (SELECT MIN(id) FROM audit_events)")
             .execute(&db)
             .await
             .unwrap();

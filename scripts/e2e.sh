@@ -1727,5 +1727,36 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$W
   && [ "$("${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=external." | jq '[.[].action] | (index("external.import") != null) and (index("external.mute") != null) and (index("external.delete") != null)')" = true ] \
   && ok "delete, and import, mute and delete are audited" || fail "external delete or audit"
 
+# 22. Tamper-evident audit log: the hash chain, checkpoints timestamped by the TSA, tampering found
+sq() { python3 -I -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1], timeout=10); r=c.execute(sys.argv[2], sys.argv[3:]).fetchall(); c.commit(); print("\n".join("|".join(str(x) for x in row) for row in r))' "$D/notario.db" "$@"; }
+[ "$(sq 'SELECT COUNT(*) FROM audit_events WHERE hash IS NULL')" = 0 ] && [ "$(sq 'SELECT COUNT(*) FROM audit_events')" -gt 100 ] \
+  && ok "every audit event is in the hash chain" || fail "unhashed audit events"
+"$SRV" --data-dir "$D" audit checkpoint > "$W/cp.txt" && contains 'timestamped' < "$W/cp.txt" \
+  && [ -n "$(sq 'SELECT id FROM audit_checkpoints WHERE tst IS NOT NULL LIMIT 1')" ] \
+  && ok "audit checkpoint: the head of the chain, timestamped by this server's TSA" || fail "audit checkpoint $(cat "$W/cp.txt")"
+"$SRV" --data-dir "$D" audit verify > "$W/av1.txt" && contains '^Audit log intact: [0-9]* events up to #[0-9]*, [0-9]* checkpoints ([0-9]* timestamped)' < "$W/av1.txt" \
+  && ok "audit verify: the chain and the checkpoint verify" || fail "audit verify $(cat "$W/av1.txt")"
+"${C[@]}" -b "$CJ" "$U/audit" | contains 'chain intact' && curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" | contains '^notario_audit_chain_ok 1$' \
+  && "${C[@]}" "${AUTH[@]}" "$U/api/v1/audit?action=audit.checkpoint" | jq -e '.[0].detail.timestamped == true' >/dev/null \
+  && ok "the Audit page and the metrics show the result; audit.checkpoint is an audit event (forwarded to the SIEM)" || fail "audit chain status"
+# Someone with the database edits an old event: the chain no longer matches from there.
+VID=$(sq "SELECT id FROM audit_events WHERE action = 'cert.revoke' ORDER BY id LIMIT 1")
+VACTOR=$(sq "SELECT actor FROM audit_events WHERE id = ?" "$VID")
+sq "UPDATE audit_events SET actor = 'web:mallory' WHERE id = ?" "$VID" >/dev/null
+! "$SRV" --data-dir "$D" audit verify > "$W/av2.txt" 2>&1 && contains "event #$VID (cert.revoke) does not match the chain" < "$W/av2.txt" \
+  && ok "audit verify finds an edited event" || fail "audit verify after an edit $(cat "$W/av2.txt")"
+"${C[@]}" -b "$CJ" "$U/audit" | contains 'chain broken' && curl -fsS -H "Authorization: Bearer e2e-metrics-token" "http://127.0.0.1:$MET/metrics" | contains '^notario_audit_chain_ok 0$' \
+  && ok "a broken chain shows on the Audit page and in the metrics" || fail "broken chain status"
+sq "UPDATE audit_events SET actor = ? WHERE id = ?" "$VACTOR" "$VID" >/dev/null
+"$SRV" --data-dir "$D" audit verify >/dev/null && ok "restoring the event makes the chain verify again" || fail "audit verify after restoring"
+# Or cuts off the newest events: the checkpoint still names them.
+"$SRV" --data-dir "$D" audit checkpoint >/dev/null
+CPID=$(sq 'SELECT MAX(last_event_id) FROM audit_checkpoints')
+sq "DELETE FROM audit_events WHERE id >= ?" "$CPID" >/dev/null
+# (If the running server writes an event meanwhile, it takes the deleted id, and the checkpoint
+# finds a different event there instead.)
+! "$SRV" --data-dir "$D" audit verify > "$W/av3.txt" 2>&1 && contains -E 'events were deleted|is not the event it timestamped' < "$W/av3.txt" \
+  && ok "audit verify finds events deleted from the end (by the checkpoint)" || fail "audit verify after a cut $(cat "$W/av3.txt")"
+
 echo
 echo "$pass checks passed. Work dir: $W  (server log: $W/server.log)"

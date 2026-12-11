@@ -33,11 +33,22 @@ All notable changes to this project are documented here. The format follows
   webhooks), until muted. Also `GET /api/v1/external[/{sha256}]`, mute and delete, `notario
   external list`, audit `external.discover|import|mute|unmute|delete`, and the gauge
   `notario_external_certificates_expiring{days}`. Migration `0019_external_certs`.
+- A tamper-evident audit log. Each event's `hash` chains it to the one before, so changing,
+  inserting or deleting events breaks the chain. Every hour a checkpoint of the newest event is
+  timestamped by the server's own TSA and logged as `audit.checkpoint`, and forwarded events
+  carry `notario.hash`, so the SIEM keeps copies the database can't rewrite.
+  `notario-server audit verify` checks the chain and the checkpoints (the server does it daily;
+  the result is on the Audit page and in `notario_audit_chain_ok`), and `audit checkpoint` makes
+  one now. Retention keeps the chain verifiable. Events from before 0.8 are added to the chain at
+  the first start (migration `0020_audit_chain`).
 - The endpoint scanner records whether each endpoint staples an OCSP response (`ocsp_stapled` in
   the API, an **OCSP stapled** badge on the Endpoints page; migration `0018_endpoint_ocsp`).
 
 ### Changed
 
+- Audit retention deletes from the front of the log: the oldest events up to the first one still
+  within `retention_days`. An event dated earlier in the middle (a skewed clock) now waits until
+  the events before it go too.
 - The intermediate's CRL has a critical Issuing Distribution Point with `onlyContainsUserCerts`.
   It names this server's CRL URL, plus every other CRL distribution point of a certificate that
   hasn't expired (up to 8), so certificates issued under an earlier host name still match it.

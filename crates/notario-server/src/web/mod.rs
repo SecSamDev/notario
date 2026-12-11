@@ -1316,6 +1316,8 @@ struct AuditPage {
     prev: Option<String>,
     next: Option<String>,
     retention_days: u32,
+    /// The last hash chain verification: when, intact, summary (administrators only).
+    chain: Option<(String, bool, String)>,
 }
 
 async fn audit_page(State(s): State<AppState>, u: WebUser, Query(q): Query<AuditQuery>) -> WebResult {
@@ -1346,6 +1348,11 @@ async fn audit_page(State(s): State<AppState>, u: WebUser, Query(q): Query<Audit
         prev,
         next,
         retention_days: s.cfg.audit.retention_days,
+        chain: if u.principal.sees_everything(Scope::Audit) {
+            crate::audit_chain::last_result(&s.db).await?.map(|(t, ok, d)| (db::fmt_ts(t), ok, d))
+        } else {
+            None
+        },
     }))
 }
 

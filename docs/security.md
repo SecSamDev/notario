@@ -13,6 +13,10 @@
   anything is signed (the parser is fuzzed). Signing runs at most `tsa.max_concurrent` at a
   time. The TSA key can only sign timestamps: its certificate's only extended key usage is
   `timeStamping`, marked critical.
+- **Audit log:** a hash chain, checkpointed hourly with a timestamp from Notario's own TSA, and
+  each event's hash goes to the SIEM. Someone with write access to the database can rewrite the
+  chain itself; the SIEM's copies and the timestamped checkpoints are what show it (`notario-server
+  audit verify`, see [Monitoring](monitoring.md#a-tamper-evident-audit-log)).
 - **OCSP responder:** `/ocsp` is public, like the CRL. Requests are at most 4 KiB and 10
   certificates, must be strict DER, and are parsed before anything is looked up or signed (the
   parser is fuzzed). Signing runs at most `ocsp.max_concurrent` at a time, and answers to

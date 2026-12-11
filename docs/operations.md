@@ -5,6 +5,9 @@
   database snapshot (which includes the sealed managed signing keys).
   Treat the file like the key. Keep the offline `root/` directory backed up separately. Keys
   on a PKCS#11 token are not in the backup, and `backup` lists them.
+- **Check the audit log:** `notario-server audit verify` checks the hash chain and the hourly
+  checkpoints (the server also does it daily). See
+  [Monitoring](monitoring.md#a-tamper-evident-audit-log).
 - **Reset the admin password:** `notario-server user set-password admin` (it ends that user's
   sessions). If the admin also lost their second factor: `notario-server user reset-mfa admin`.
   Users and teams: see [Users and teams](users-and-teams.md).

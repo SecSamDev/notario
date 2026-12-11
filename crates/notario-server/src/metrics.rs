@@ -214,6 +214,21 @@ pub async fn render(s: &AppState) -> anyhow::Result<String> {
         out.sample(name, &[("days", d.to_string())], crate::external::count_expiring(&s.db, i64::from(*d)).await?);
     }
 
+    if let Some((at, ok, _)) = crate::audit_chain::last_result(&s.db).await? {
+        out.gauge(
+            "notario_audit_chain_ok",
+            "1 if the last audit log verification found the hash chain intact.",
+            &[],
+            i64::from(ok),
+        );
+        out.gauge(
+            "notario_audit_chain_verified_timestamp_seconds",
+            "When the audit log's hash chain was last verified.",
+            &[],
+            at,
+        );
+    }
+
     if let Some(crl) = db::get_crl(&s.db).await? {
         out.gauge("notario_crl_number", "Number of the current CRL.", &[], crl.crl_number);
         out.gauge(

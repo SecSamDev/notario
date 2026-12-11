@@ -3,6 +3,7 @@
 mod acme;
 mod api;
 mod audit;
+mod audit_chain;
 mod authz;
 mod clientip;
 mod codesign;
@@ -445,6 +446,15 @@ enum AuditCmd {
         #[arg(long)]
         set: Option<i64>,
     },
+    /// Check the hash chain from the oldest event kept, and every checkpoint and its timestamp.
+    /// Exits with an error when anything was changed or deleted.
+    Verify {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Checkpoint the head of the chain now (the server does it every hour), timestamped by
+    /// this server's TSA when it has one.
+    Checkpoint,
 }
 
 #[derive(Subcommand)]
@@ -716,6 +726,8 @@ fn main() -> Result<()> {
         }),
         Cmd::Backup { out } => rt.block_on(backup(&data, &out)),
         Cmd::Audit { cmd: AuditCmd::ForwardCursor { set } } => rt.block_on(forward_cursor(&data, set)),
+        Cmd::Audit { cmd: AuditCmd::Verify { json } } => rt.block_on(audit_verify(&data, json)),
+        Cmd::Audit { cmd: AuditCmd::Checkpoint } => rt.block_on(audit_checkpoint(&data)),
         Cmd::Ssh { cmd: SshCmd::Init(a) } => rt.block_on(ssh_init(&data, a)),
         Cmd::Tsa { cmd: TsaCmd::Init(a) } => rt.block_on(delegate_init(&data, Delegate::Tsa, a.into())),
         Cmd::Ocsp { cmd: OcspCmd::Init(a) } => rt.block_on(delegate_init(&data, Delegate::Ocsp, a.into())),
@@ -1307,6 +1319,41 @@ async fn status(data: &DataDir) -> Result<()> {
     Ok(())
 }
 
+async fn audit_verify(data: &DataDir, json: bool) -> Result<()> {
+    let s = load_state(data).await?;
+    let rep = audit_chain::verify(&s.db, s.ca.cert_der()).await?;
+    audit_chain::store_result(&s.db, &rep).await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!("Audit log {}", rep.summary());
+        println!("Chain:          events #{} to #{} (anchor #{})", rep.anchor_id + 1, rep.head_id, rep.anchor_id);
+        println!("Head:           {}", rep.head_hash);
+        for p in &rep.problems {
+            println!("PROBLEM:        {p}");
+        }
+    }
+    if !rep.ok() {
+        bail!("the audit log was changed: compare with the copy in the SIEM (notario.hash, audit.checkpoint)");
+    }
+    Ok(())
+}
+
+async fn audit_checkpoint(data: &DataDir) -> Result<()> {
+    let s = load_state(data).await?;
+    match audit_chain::checkpoint(&s).await? {
+        Some(cp) => println!(
+            "Checkpoint {}: events up to #{}, head {}{}",
+            cp.id,
+            cp.last_event_id,
+            cp.head_hash,
+            if cp.tst.is_some() { ", timestamped" } else { " (no TSA: not timestamped)" }
+        ),
+        None => println!("Nothing new since the last checkpoint."),
+    }
+    Ok(())
+}
+
 async fn forward_cursor(data: &DataDir, set: Option<i64>) -> Result<()> {
     let cfg = Config::load(&data.config())?;
     let db = db::open(&data.db()).await?;
@@ -1672,6 +1719,10 @@ async fn serve(data: DataDir) -> Result<()> {
     let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(data.tls_cert(), data.tls_key()).await?;
     let _ = state.tls.set(tls_config.clone());
     state.current_crl().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    match audit_chain::backfill(&state.db).await? {
+        0 => {}
+        n => tracing::info!("added {n} audit events to the hash chain"),
+    }
     let forwarder = if state.cfg.audit.forward.enabled {
         Some(forward::Sender::new(&state.cfg.audit.forward, &state.root_der).context("audit.forward")?)
     } else {

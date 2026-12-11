@@ -45,6 +45,9 @@ pub fn spawn(state: AppState) {
             if let Err(e) = crate::codesign::sweep(&state).await {
                 tracing::error!("signing request housekeeping failed: {e:#}");
             }
+            if let Err(e) = crate::audit_chain::checkpoint(&state).await {
+                tracing::error!("audit checkpoint failed: {e:#}");
+            }
             if n.is_multiple_of(24) {
                 if let Err(e) = crate::acme::cleanup(&state).await {
                     tracing::error!("ACME cleanup failed: {e:#}");
@@ -55,6 +58,22 @@ pub fn spawn(state: AppState) {
                         tracing::info!("purged {n} audit events older than {} days", state.cfg.audit.retention_days)
                     }
                     Err(e) => tracing::error!("audit purge failed: {e:#}"),
+                }
+                match crate::audit_chain::verify(&state.db, state.ca.cert_der()).await {
+                    Ok(rep) => {
+                        if rep.ok() {
+                            tracing::info!("audit log {}", rep.summary());
+                        } else {
+                            tracing::error!("audit log {}", rep.summary());
+                            for p in &rep.problems {
+                                tracing::error!("audit log: {p}");
+                            }
+                        }
+                        if let Err(e) = crate::audit_chain::store_result(&state.db, &rep).await {
+                            tracing::error!("storing the audit verification failed: {e:#}");
+                        }
+                    }
+                    Err(e) => tracing::error!("audit log verification failed: {e:#}"),
                 }
                 let int_days = (state.ca.info().not_after - time::OffsetDateTime::now_utc()).whole_days();
                 if let Some(tsa) = &state.tsa

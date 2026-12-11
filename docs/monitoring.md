@@ -24,6 +24,7 @@ scrape_configs:
 | `notario_build_info{version,key_backend}` | Version, and whether the intermediate key is a `file` or on `pkcs11` |
 | `notario_certificates{state}` | active, expiring (30 days), expired, revoked |
 | `notario_certificates_expiring{days}` | Active certificates expiring within each `notify.expiry_days` |
+| `notario_external_certificates_expiring{days}` | Certificates from other CAs, not muted, expiring (or expired) within each `notify.expiry_days` |
 | `notario_crl_next_update_timestamp_seconds`, `notario_crl_this_update_timestamp_seconds`, `notario_crl_number` | The current CRL |
 | `notario_ca_not_after_timestamp_seconds{ca}` | Expiry of `root`, `intermediate` and the `server`'s own certificate |
 | `notario_endpoints{status}` | Unmuted endpoints by last scan result (`pending` = not scanned yet) |
@@ -31,7 +32,9 @@ scrape_configs:
 | `notario_certificates_issued_total{kind,profile,source}` | Certificates signed since start |
 | `notario_timestamps_total{outcome}` | RFC 3161 requests answered: `granted`, or the refusal (`badAlg`, `badDataFormat`, `unacceptedPolicy`, `systemFailure`, …). See [Timestamp authority](timestamping.md) |
 | `notario_signatures_total{outcome}` | Signing API requests: `signed`, `pending`, `denied`, `refused`, `expired`, `failed`. See [Managed signing keys](code-signing.md) |
-| `notario_signing_duration_seconds{op}`, `notario_signing_errors_total{op}` | Signing latency and failures (`leaf`, `crl`). A slow or failing token shows here |
+| `notario_signing_duration_seconds{op}`, `notario_signing_errors_total{op}` | Signing latency and failures (`leaf`, `crl`, `ocsp`, …). A slow or failing token shows here |
+| `notario_ocsp_responses_total{status}` | OCSP answers: `good`, `revoked`, `unknown` per certificate asked about, `cached`, or the error status. See [Revocation](revocation.md) |
+| `notario_audit_chain_ok`, `notario_audit_chain_verified_timestamp_seconds` | Whether the last audit log verification found the hash chain intact, and when it ran (below) |
 | `notario_audit_events_total{action,outcome}` | Every audit event: logins, refusals, revocations, `notify.failed`, … |
 | `notario_acme_errors_total{type}` | ACME errors by RFC 8555 type |
 | `notario_http_requests_total{area,code}` | Responses by area (`api`, `acme`, `web`, `public`) and status class |
@@ -102,3 +105,31 @@ keys:
 - **rsyslog / syslog-ng / other SIEMs:** any RFC 5425 receiver works (rsyslog `imtcp` with the
   `gtls` stream driver, syslog-ng `syslog(transport(tls))`).
 - In Docker, mount `ca_file` (and the client certificate) into the container.
+
+## A tamper-evident audit log
+
+Since 0.8 the audit log is a hash chain: each event's `hash` is SHA-256 over the previous event's
+hash and the event itself. Changing, inserting or deleting an event breaks the chain from there.
+Someone who can write to the database could recompute the whole chain, so two copies are kept
+outside it:
+
+- **Every forwarded event carries its hash** as `notario.hash`. The SIEM's copy shows what the
+  database said at the time.
+- **Every hour a checkpoint** records the newest event's id and hash, timestamped by Notario's
+  own [TSA](timestamping.md) when it is set up, and logs it as an `audit.checkpoint` event (so the
+  SIEM gets it too). A checkpoint that names an event the log no longer has, or a different one,
+  shows the end of the log was cut or rewritten.
+
+`notario-server audit verify [--json]` walks the chain from the oldest event kept and checks
+every checkpoint and its timestamp, and exits non-zero if anything is wrong. The server runs it
+daily: the result is on the **Audit** page (for administrators) and in `notario_audit_chain_ok`.
+`notario-server audit checkpoint` makes a checkpoint now.
+
+- **Retention** deletes from the front of the log and remembers the last deleted event's hash, so
+  what is kept still verifies.
+- **Upgrading from 0.7:** events written before 0.8 are added to the chain at the first start. The
+  chain only proves what happened after that.
+- **SIEM rules worth having:** an `audit.checkpoint` every hour (alert when they stop), and a
+  `notario.hash` that never changes for the same `event.id`.
+- A checkpoint timestamped under an earlier intermediate doesn't verify against the current one
+  and is reported; keep the old intermediate's certificate to check those by hand.

@@ -3,9 +3,12 @@
 {% block content %}
 <h1>Audit log</h1>
 <p class="muted">Issuance, revocation, key downloads, logins, users, teams, tokens, EAB keys, ACME accounts and notifications.{% if !ctx.is_admin %} You see the events about your teams.{% endif %} Events are kept for {{ retention_days }} days.</p>
+{% if let Some((when, ok, detail)) = chain %}
+<p class="small"><span class="badge {% if *ok %}valid{% else %}revoked{% endif %}">{% if *ok %}chain intact{% else %}chain broken{% endif %}</span> Hash chain checked {{ when }}: {{ detail }}{% if !*ok %} Run <code>notario-server audit verify</code> and compare with the SIEM's copy.{% endif %}</p>
+{% endif %}
 <form method="get" action="/audit" class="filters">
   <select name="action">
-    {% for (val, label) in [("", "Any action"), ("cert.", "Certificates"), ("key.", "Key downloads"), ("pfx.", "PFX downloads"), ("auth.", "Logins"), ("token.", "API tokens"), ("eab.", "EAB keys"), ("acme.", "ACME accounts"), ("endpoint.", "Endpoints"), ("user.", "Users"), ("team.", "Teams"), ("access.denied", "Refused requests"), ("notify.", "Notifications"), ("backup.", "Backups")] %}
+    {% for (val, label) in [("", "Any action"), ("cert.", "Certificates"), ("key.", "Key downloads"), ("pfx.", "PFX downloads"), ("auth.", "Logins"), ("token.", "API tokens"), ("eab.", "EAB keys"), ("acme.", "ACME accounts"), ("endpoint.", "Endpoints"), ("user.", "Users"), ("team.", "Teams"), ("access.denied", "Refused requests"), ("notify.", "Notifications"), ("backup.", "Backups"), ("external.", "Other CAs' certificates"), ("audit.", "Audit checkpoints")] %}
     <option value="{{ val }}" {% if q.action == *val %}selected{% endif %}>{{ label }}</option>
     {% endfor %}
   </select>

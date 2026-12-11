@@ -107,7 +107,7 @@ async fn advance(db: &Db, from: i64, to: i64) -> Result<()> {
 
 async fn batch(db: &Db, after: i64) -> Result<Vec<Event>> {
     Ok(sqlx::query_as(
-        "SELECT id, ts, actor, client_ip, action, target, outcome, detail
+        "SELECT id, ts, actor, client_ip, action, target, outcome, detail, hash
          FROM audit_events WHERE id > ? ORDER BY id LIMIT ?",
     )
     .bind(after)
@@ -194,6 +194,11 @@ fn body(e: &Event, hostname: &str) -> String {
     }
     if let Some(t) = target {
         put("notario.target", t.into());
+    }
+    // The event's link in the hash chain: the SIEM's copy is what makes rewriting the
+    // database's chain detectable.
+    if let Some(h) = &e.hash {
+        put("notario.hash", h.clone().into());
     }
     put("host.name", hostname.into());
     put("service.name", "notario".into());
@@ -416,6 +421,7 @@ mod tests {
             target: Some("ABCD".into()),
             outcome: outcome.into(),
             detail,
+            hash: Some("ab".repeat(32)),
         }
     }
 
@@ -436,6 +442,7 @@ mod tests {
         assert_eq!(b["event.id"], "42");
         assert_eq!(b["event.dataset"], "notario.audit");
         assert_eq!(b["event.action"], "cert.issue");
+        assert_eq!(b["notario.hash"], "ab".repeat(32));
         assert_eq!(b["event.outcome"], "success");
         assert_eq!(b["user.name"], "alice");
         assert_eq!(b["notario.actor"], "web:alice");

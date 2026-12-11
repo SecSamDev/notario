@@ -558,6 +558,107 @@ impl Tsa {
     }
 }
 
+/// A DER `TimeStampReq` for a SHA-256 hash, asking for the certificates. For Notario's own
+/// use: the audit log checkpoints timestamp their head hash this way.
+pub fn request_for_sha256(digest: &[u8; 32]) -> Result<Vec<u8>> {
+    TimeStampReq {
+        version: 1,
+        message_imprint: MessageImprint {
+            hash_algorithm: AlgorithmIdentifierOwned { oid: OID_SHA256, parameters: None },
+            hashed_message: OctetString::new(digest.to_vec()).map_err(x509)?,
+        },
+        req_policy: None,
+        nonce: None,
+        cert_req: true,
+        extensions: None,
+    }
+    .to_der()
+    .map_err(x509)
+}
+
+/// Check a `TimeStampResp` this or an earlier TSA of the same intermediate issued: granted, for
+/// the SHA-256 `digest`, signed by a timestamping certificate in the token that `issuer_der`
+/// (the intermediate) signed. Returns the time it states. Bounded like requests: the caller
+/// reads it from its own database, but a tampered one must fail cleanly, never panic.
+pub fn verify_response(resp: &[u8], digest: &[u8; 32], issuer_der: &[u8]) -> Result<OffsetDateTime> {
+    use aws_lc_rs::signature;
+    const MAX_RESPONSE: usize = 64 * 1024;
+    if resp.len() > MAX_RESPONSE {
+        return Err(Error::Policy("the timestamp response is too large".into()));
+    }
+    let r = TimeStampResp::from_der(resp).map_err(x509)?;
+    if r.status.status != 0 {
+        return Err(Error::Policy("the timestamp was not granted".into()));
+    }
+    let token = r.time_stamp_token.ok_or_else(|| Error::Policy("no timestamp token".into()))?;
+    if token.content_type != OID_SIGNED_DATA {
+        return Err(Error::Policy("the token is not SignedData".into()));
+    }
+    let sd = token.content.decode_as::<SignedData>().map_err(x509)?;
+    if sd.encap_content_info.econtent_type != OID_CT_TST_INFO {
+        return Err(Error::Policy("the token does not hold a TSTInfo".into()));
+    }
+    let tst_der = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| Error::Policy("the token has no content".into()))?
+        .decode_as::<OctetString>()
+        .map_err(x509)?;
+    let tst = TstInfo::from_der(tst_der.as_bytes()).map_err(x509)?;
+    if tst.message_imprint.hash_algorithm.oid != OID_SHA256 || tst.message_imprint.hashed_message.as_bytes() != digest {
+        return Err(Error::Policy("the token is for another hash".into()));
+    }
+    let si = sd.signer_infos.0.get(0).ok_or_else(|| Error::Policy("the token has no signer".into()))?;
+    let SignerIdentifier::IssuerAndSerialNumber(sid) = &si.sid else {
+        return Err(Error::Policy("the signer is not named by issuer and serial".into()));
+    };
+    let cert = sd
+        .certificates
+        .as_ref()
+        .and_then(|set| {
+            set.0.iter().find_map(|c| match c {
+                CertificateChoices::Certificate(c)
+                    if c.tbs_certificate().issuer() == &sid.issuer
+                        && c.tbs_certificate().serial_number() == &sid.serial_number =>
+                {
+                    Some(c.clone())
+                }
+                _ => None,
+            })
+        })
+        .ok_or_else(|| Error::Policy("the token does not carry its signer's certificate".into()))?;
+    let cert_der = cert.to_der().map_err(x509)?;
+    crate::inspect::verify_signed_by(&cert_der, issuer_der)?;
+    match cert.tbs_certificate().get_extension::<ExtendedKeyUsage>().map_err(x509)? {
+        Some((_, eku)) if eku.0.contains(&OID_KP_TIME_STAMPING) => {}
+        _ => return Err(Error::Policy("the signer is not a timestamping certificate".into())),
+    }
+    let attrs = si.signed_attrs.as_ref().ok_or_else(|| Error::Policy("the token has no signed attributes".into()))?;
+    let md = attrs
+        .iter()
+        .find(|a| a.oid == OID_MESSAGE_DIGEST)
+        .and_then(|a| a.values.get(0))
+        .ok_or_else(|| Error::Policy("the token has no message digest".into()))?
+        .decode_as::<OctetString>()
+        .map_err(x509)?;
+    let (alg, computed): (&'static dyn signature::VerificationAlgorithm, Vec<u8>) = match si.signature_algorithm.oid {
+        OID_ECDSA_SHA256 => (&signature::ECDSA_P256_SHA256_ASN1, Sha256::digest(tst_der.as_bytes()).to_vec()),
+        OID_ECDSA_SHA384 => (&signature::ECDSA_P384_SHA384_ASN1, Sha384::digest(tst_der.as_bytes()).to_vec()),
+        OID_SHA256_RSA => (&signature::RSA_PKCS1_2048_8192_SHA256, Sha256::digest(tst_der.as_bytes()).to_vec()),
+        other => return Err(Error::Policy(format!("unsupported signature algorithm {other}"))),
+    };
+    if md.as_bytes() != computed {
+        return Err(Error::Policy("the message digest does not match the TSTInfo".into()));
+    }
+    let key = cert.tbs_certificate().subject_public_key_info().subject_public_key.raw_bytes();
+    signature::UnparsedPublicKey::new(alg, key)
+        .verify(&attrs.to_der().map_err(x509)?, si.signature.as_bytes())
+        .map_err(|_| Error::Policy("the token's signature does not verify".into()))?;
+    OffsetDateTime::from_unix_timestamp(tst.gen_time.to_unix_duration().as_secs() as i64)
+        .map_err(|e| Error::Policy(format!("the token's time: {e}")))
+}
+
 fn rejection(r: Refusal) -> (Vec<u8>, Outcome) {
     let resp = TimeStampResp {
         status: PkiStatusInfo {
@@ -812,6 +913,38 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_requests_verify() {
+        for alg in [KeyAlgorithm::EcdsaP256, KeyAlgorithm::EcdsaP384, KeyAlgorithm::Rsa2048] {
+            let s = setup(alg);
+            let digest = [0x5a; 32];
+            let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+            let (resp, outcome) = s.tsa.respond(&request_for_sha256(&digest).unwrap(), now);
+            assert!(matches!(outcome, Outcome::Granted { .. }), "{outcome:?}");
+            assert_eq!(verify_response(&resp, &digest, &s.int_der).unwrap(), now);
+            // Another hash, another intermediate, a changed byte: refused.
+            assert!(verify_response(&resp, &[0x5b; 32], &s.int_der).is_err());
+            assert!(verify_response(&resp, &digest, &setup(KeyAlgorithm::EcdsaP256).int_der).is_err());
+            // What the signature covers must not change: every byte of the TSTInfo, the TSA
+            // certificate, and the signature at the end. (The digestAlgorithms set and the copy
+            // of the intermediate are not signed; verification uses the trusted intermediate.)
+            let sd = signed_data(&resp);
+            let tst = sd.encap_content_info.econtent.as_ref().unwrap().decode_as::<OctetString>().unwrap();
+            let covered = [tst.as_bytes().to_vec(), s.tsa.cert_der().to_vec()];
+            for part in &covered {
+                let at = resp.windows(part.len()).position(|w| w == part.as_slice()).expect("part in the response");
+                for i in (at..at + part.len()).step_by(3) {
+                    let mut bad = resp.clone();
+                    bad[i] ^= 0x01;
+                    assert!(verify_response(&bad, &digest, &s.int_der).is_err(), "byte {i} changed");
+                }
+            }
+            let mut bad = resp.clone();
+            *bad.last_mut().unwrap() ^= 0x01;
+            assert!(verify_response(&bad, &digest, &s.int_der).is_err(), "signature changed");
+        }
     }
 
     #[test]
